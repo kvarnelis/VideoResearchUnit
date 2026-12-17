@@ -509,6 +509,48 @@ void testCycle() {
 	}
 }
 
+void testBusTypeChanges() {
+	constexpr int bus = 32;
+	videoBusClear(bus);
+	std::atomic<bool> done{false};
+	std::thread writer([&] {
+		for (int i = 1; i <= 200000; ++i) {
+			VideoParams a;
+			a.frequency = a.levelC = static_cast<float>(i);
+			videoBusPublish(bus, a);
+			FocusParams b;
+			b.focus = b.mix = static_cast<float>(-i);
+			videoBusPublishFocus(bus, i, b);
+			if ((i & 31) == 0) std::this_thread::yield();
+		}
+		done.store(true);
+	});
+	VideoBusNode node;
+	int torn = 0;
+	do {
+		if (!videoBusReadNode(bus, node)) continue;
+		if (node.type == VideoBusNodeType::Generator) {
+			if (node.generator.frequency <= 0 || node.generator.frequency != node.generator.levelC ||
+					node.sourceBusId != 0 || node.focus.focus != FocusParams{}.focus) ++torn;
+		}
+		else if (node.type == VideoBusNodeType::Focus) {
+			if (node.sourceBusId <= 0 || node.focus.focus != -node.sourceBusId ||
+					node.focus.mix != node.focus.focus || node.generator.levelC != 0.f) ++torn;
+		}
+		else ++torn;
+	} while (!done.load());
+	writer.join();
+	check(torn == 0, "changing node types keeps the tag, routing and active controls together");
+	videoBusPublishExternalFrame(bus, 43);
+	check(videoBusReadNode(bus, node) && node.externalFrameId == 43 && node.sourceBusId == 0,
+		"the smallest node leaves no stale source id");
+	videoBusPublishScopeTrace(bus, 17, ScopeTraceParams{});
+	check(videoBusReadNode(bus, node) && node.scopeTraceSlotId == 17 && node.externalFrameId == 0,
+		"Scope Trace keeps its slot when replacing an external source");
+	videoBusClear(bus);
+	check(!videoBusReadNode(bus, node) && node.type == VideoBusNodeType::Empty, "clearing resets the bus header");
+}
+
 void testSeqlock() {
 	std::printf("seqlock snapshot\n");
 	const int bus = 40;
@@ -6295,6 +6337,12 @@ void testInverseMap() {
 	check(!inverseMapSource(m, 9, 9, 0.f, 4.f, x, y), "inverse map black rejects outside");
 	m.edge = static_cast<int>(InverseMapEdge::Wrap);
 	check(inverseMapSource(m, 9, 9, 0.f, 4.f, x, y) && std::abs(x-4.5f) < 0.001f, "inverse map wrap is positive");
+	m = makeInverseMap(1280, 960, 1.f, 0.f, 0.f, 0.f, InverseMapEdge::Wrap);
+	m.centreX = m.centreY = 0.f;
+	check(inverseMapSource(m, 1280, 960, -1e-6f, -1e-6f, x, y) && wrapSeam(x, 1280) == 0.f && wrapSeam(y, 960) == 0.f,
+		"Rotator: a wrapped coordinate rounded to the extent reads the origin on both axes");
+	check(inverseMapSource(m, 1280, 960, -0.25f, -0.75f, x, y) && wrapSeam(x, 1280) == 1279.75f && wrapSeam(y, 960) == 959.25f,
+		"Rotator: fractional coordinates across the seam still interpolate");
 }
 
 void testFeedbackAccumulates() {
@@ -10044,6 +10092,7 @@ int main(int argc, char** argv) {
 	testBusMixer();
 	testCycle();
 	testSeqlock();
+	testBusTypeChanges();
 	testNoFlashUnderWriterContention();
 	testSlotAllocation();
 	testSignalRingRetry();

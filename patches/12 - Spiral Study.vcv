@@ -1,0 +1,349 @@
+{
+  "version": "2.6.6",
+  "zoom": 1.0,
+  "gridOffset": [
+    0.0,
+    0.0
+  ],
+  "modules": [
+    {
+      "id": 1,
+      "plugin": "VideoResearchUnit",
+      "model": "Ramps",
+      "version": "2.8.0",
+      "params": [
+        {
+          "id": 0,
+          "value": 0
+        },
+        {
+          "id": 1,
+          "value": 0.77
+        },
+        {
+          "id": 3,
+          "value": 0.6666666666666666
+        },
+        {
+          "id": 4,
+          "value": 1
+        },
+        {
+          "id": 5,
+          "value": 0.58
+        },
+        {
+          "id": 7,
+          "value": 0.6666666666666666
+        },
+        {
+          "id": 8,
+          "value": 1
+        }
+      ],
+      "pos": [
+        0,
+        0
+      ]
+    },
+    {
+      "id": 2,
+      "plugin": "VideoResearchUnit",
+      "model": "Colorizer",
+      "version": "2.8.0",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.65
+        },
+        {
+          "id": 1,
+          "value": 0.53
+        },
+        {
+          "id": 2,
+          "value": 0.8
+        },
+        {
+          "id": 3,
+          "value": 0.07
+        },
+        {
+          "id": 4,
+          "value": 0.16
+        },
+        {
+          "id": 5,
+          "value": 0.75
+        },
+        {
+          "id": 6,
+          "value": 0.85
+        },
+        {
+          "id": 7,
+          "value": 1.0
+        },
+        {
+          "id": 8,
+          "value": 0.9
+        }
+      ],
+      "pos": [
+        14,
+        0
+      ]
+    },
+    {
+      "id": 3,
+      "plugin": "VideoResearchUnit",
+      "model": "Shapes",
+      "version": "2.8.0",
+      "params": [
+        {
+          "id": 0,
+          "value": 7
+        },
+        {
+          "id": 1,
+          "value": 0.12
+        },
+        {
+          "id": 2,
+          "value": 0.61
+        },
+        {
+          "id": 3,
+          "value": 0.55
+        },
+        {
+          "id": 7,
+          "value": 0.12
+        },
+        {
+          "id": 12,
+          "value": 0.69
+        }
+      ],
+      "pos": [
+        26,
+        0
+      ]
+    },
+    {
+      "id": 4,
+      "plugin": "VideoResearchUnit",
+      "model": "DualLfoChaos",
+      "version": "2.8.0",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.20637232568938227
+        },
+        {
+          "id": 1,
+          "value": 0.63
+        },
+        {
+          "id": 2,
+          "value": 0.28461397014044404
+        },
+        {
+          "id": 3,
+          "value": 0.85
+        }
+      ],
+      "pos": [
+        40,
+        0
+      ]
+    },
+    {
+      "id": 5,
+      "plugin": "VideoResearchUnit",
+      "model": "ScanProcessor",
+      "version": "2.8.0",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.17
+        },
+        {
+          "id": 1,
+          "value": 0.095
+        },
+        {
+          "id": 2,
+          "value": 0.81
+        },
+        {
+          "id": 3,
+          "value": 0.13
+        },
+        {
+          "id": 4,
+          "value": 0.79
+        },
+        {
+          "id": 6,
+          "value": 0.27
+        },
+        {
+          "id": 8,
+          "value": 1
+        },
+        {
+          "id": 9,
+          "value": 0.29
+        },
+        {
+          "id": 10,
+          "value": 0.52
+        },
+        {
+          "id": 11,
+          "value": 0.18
+        },
+        {
+          "id": 12,
+          "value": 46
+        },
+        {
+          "id": 13,
+          "value": 0.063
+        },
+        {
+          "id": 31,
+          "value": 0.25
+        },
+        {
+          "id": 33,
+          "value": 4
+        },
+        {
+          "id": 34,
+          "value": 0.012
+        },
+        {
+          "id": 35,
+          "value": 0
+        },
+        {
+          "id": 36,
+          "value": 1
+        },
+        {
+          "id": 39,
+          "value": 1.05
+        },
+        {
+          "id": 61,
+          "value": 0.33
+        }
+      ],
+      "pos": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": 6,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.0",
+      "params": [],
+      "pos": [
+        39,
+        1
+      ]
+    },
+    {
+      "id": 7,
+      "plugin": "Core",
+      "model": "Notes",
+      "version": "2.6.6",
+      "params": [],
+      "pos": [
+        48,
+        0
+      ],
+      "data": {
+        "text": "The stripes on Display B wrap around a spiral. The star on C pulls the lines up. A shows both.\nTurn ANGLE to rotate the spiral. Click WRAP to try TRACE. The beam now picks up the colours it passes over.\nTry RAYS and RINGS on the sweep selector, then vary COUNT and SPOT. Turn LIFT to zero to see the path."
+      }
+    }
+  ],
+  "cables": [
+    {
+      "id": 1,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 2,
+      "inputId": 0,
+      "color": "#8b4ade"
+    },
+    {
+      "id": 2,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 0,
+      "color": "#3695ef"
+    },
+    {
+      "id": 3,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 9,
+      "color": "#ffb437"
+    },
+    {
+      "id": 4,
+      "outputModuleId": 4,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 31,
+      "color": "#00b56e"
+    },
+    {
+      "id": 5,
+      "outputModuleId": 4,
+      "outputId": 1,
+      "inputModuleId": 3,
+      "inputId": 7,
+      "color": "#f3374b"
+    },
+    {
+      "id": 6,
+      "outputModuleId": 4,
+      "outputId": 1,
+      "inputModuleId": 1,
+      "inputId": 4,
+      "color": "#00b56e"
+    },
+    {
+      "id": 7,
+      "outputModuleId": 5,
+      "outputId": 0,
+      "inputModuleId": 6,
+      "inputId": 0,
+      "color": "#3695ef"
+    },
+    {
+      "id": 8,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 6,
+      "inputId": 1,
+      "color": "#8b4ade"
+    },
+    {
+      "id": 9,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 6,
+      "inputId": 2,
+      "color": "#ffb437"
+    }
+  ]
+}

@@ -52,3 +52,10 @@ inline bool inverseMapSource(const InverseMap& m, int width, int height, float x
 	}
 	return true;
 }
+
+// A tiny negative coordinate plus the extent can round to exactly the extent.
+// At the interpolation seam this belongs to pixel zero, never to a pixel outside the image.
+// Apply the guard only where sampling crosses the seam. The ordinary bilinear reader clamps.
+inline float wrapSeam(float position, int size) {
+	return position >= 0.f && position < size ? position : 0.f;
+}

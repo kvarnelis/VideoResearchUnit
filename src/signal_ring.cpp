@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 #include "video_clock.hpp"
 
@@ -77,19 +78,30 @@ void SignalRing::reset() {
 	stampCount.store(0, std::memory_order_release);
 }
 
-void SignalRing::copyRange(uint64_t start, int count, SignalWindow& out) const {
-	out.channels = kSignalRingChannels;
+void SignalRing::copyRange(uint64_t start, int count, SignalWindow& out, const std::atomic<float>* aux) const {
+	out.channels = aux ? kYokeSignalChannels : kSignalRingChannels;
 	out.length = count;
 	out.fieldWindow = false;
 	out.startFraction = 0.0;
 	out.field = 0;
-	out.data.resize(static_cast<size_t>(kSignalRingChannels) * static_cast<size_t>(count));
+	out.data.resize(static_cast<size_t>(out.channels) * static_cast<size_t>(count));
 	for (int ch = 0; ch < kSignalRingChannels; ++ch) {
-		const size_t channelBase = static_cast<size_t>(ch) * kSignalRingCapacity;
+		const auto* source = samples + static_cast<size_t>(ch) * kSignalRingCapacity;
 		float* dst = out.data.data() + static_cast<size_t>(ch) * static_cast<size_t>(count);
 		for (int i = 0; i < count; ++i) {
 			const size_t index = static_cast<size_t>((start + static_cast<uint64_t>(i)) & (kCapacity - 1));
-			dst[i] = samples[channelBase + index].load(std::memory_order_relaxed);
+			dst[i] = source[index].load(std::memory_order_relaxed);
+		}
+	}
+	if (aux) {
+		// The Yoke writes all ten values for a sample together. Unpack them
+		// here so the renderer still sees one contiguous span per channel.
+		for (int i = 0; i < count; ++i) {
+			const size_t index = static_cast<size_t>((start + i) & (kCapacity - 1));
+			const auto* extra = aux + index * kYokeAuxChannels;
+			for (int ch = 0; ch < kYokeAuxChannels; ++ch) {
+				out.data[static_cast<size_t>(kSignalRingChannels + ch) * count + i] = extra[ch].load(std::memory_order_relaxed);
+			}
 		}
 	}
 }
@@ -134,7 +146,7 @@ bool SignalRing::readFrame(SignalWindow& out, double periodSeconds) const {
 	return true;
 }
 
-bool SignalRing::readField(SignalWindow& out, int lines) const {
+bool SignalRing::readField(SignalWindow& out, int lines, const std::atomic<float>* aux) const {
 	const float sr = rate.load(std::memory_order_relaxed);
 	if (!(sr > 0.f) || lines < 1) {
 		return false;
@@ -170,20 +182,22 @@ bool SignalRing::readField(SignalWindow& out, int lines) const {
 		return false;
 	}
 
-	copyRange(static_cast<uint64_t>(baseIndex), length, out);
+	copyRange(static_cast<uint64_t>(baseIndex), length, out, aux);
+	out.audioSeconds = (static_cast<int64_t>(written) + offset) / static_cast<double>(sr);
 	out.framePeriodSamples = 0;
 	out.framePeriodSeconds = clock.fieldSeconds();
 	out.sampleRate = sr;
 	out.fieldWindow = true;
 	out.startFraction = std::max(0.0, startFrame - static_cast<double>(baseFrame));
 	out.field = n;
-	if (writes.load(std::memory_order_acquire) > static_cast<uint64_t>(baseIndex) + kCapacity) {
+	if (writes.load(std::memory_order_acquire) > static_cast<uint64_t>(baseIndex) + kCapacity ||
+			origin.load(std::memory_order_acquire) != first || frameOffset.load(std::memory_order_relaxed) != offset) {
 		return false;
 	}
 	return true;
 }
 
-bool SignalRing::readSince(int64_t afterFrame, int maxCount, SignalWindow& out) const {
+bool SignalRing::readSince(int64_t afterFrame, int maxCount, SignalWindow& out, const std::atomic<float>* aux) const {
 	const float sr = rate.load(std::memory_order_relaxed);
 	if (!(sr > 0.f) || maxCount < 1) {
 		return false;
@@ -202,11 +216,12 @@ bool SignalRing::readSince(int64_t afterFrame, int maxCount, SignalWindow& out) 
 		return false;
 	}
 	const int count = static_cast<int>(static_cast<int64_t>(written) - start);
-	copyRange(static_cast<uint64_t>(start), count, out);
+	copyRange(static_cast<uint64_t>(start), count, out, aux);
 	out.framePeriodSamples = 0;
 	out.sampleRate = sr;
 	out.firstFrame = start + offset;
-	if (writes.load(std::memory_order_acquire) > static_cast<uint64_t>(start) + kCapacity) {
+	if (writes.load(std::memory_order_acquire) > static_cast<uint64_t>(start) + kCapacity ||
+			origin.load(std::memory_order_acquire) != first || frameOffset.load(std::memory_order_relaxed) != offset) {
 		return false;
 	}
 	return true;
@@ -275,6 +290,14 @@ bool SignalRing::readTriggered(int count, SignalWindow& out) const {
 namespace {
 SignalRing rings[kSignalRingSlotCount];
 VideoSlotAllocator<kSignalRingSlotCount> slotIds;
+// Allocate once, on first use by a Yoke, while the slot has a single owner.
+// A released slot can be reused during a render, so its backing store lives
+// until plugin unload. A stale reader never sees a dangling pointer.
+struct YokeBank {
+	std::unique_ptr<std::atomic<float>[]> storage;
+	std::atomic<std::atomic<float>*> published {nullptr};
+};
+YokeBank yokeAux[kSignalRingSlotCount];
 
 bool validSlot(int slotId) {
 	return slotId >= 1 && slotId <= kSignalRingSlotCount;
@@ -283,6 +306,17 @@ bool validSlot(int slotId) {
 
 int signalRingAllocate() {
 	return slotIds.claim(0);
+}
+
+int signalRingAllocateYoke() {
+	const int id = signalRingAllocate();
+	if (id == 0) return 0;
+	YokeBank& bank = yokeAux[id - 1];
+	if (!bank.storage) {
+		bank.storage = std::make_unique<std::atomic<float>[]>(kYokeAuxChannels * kSignalRingCapacity);
+		bank.published.store(bank.storage.get(), std::memory_order_release);
+	}
+	return id;
 }
 
 int signalRingTryAllocate() {
@@ -328,12 +362,31 @@ void signalRingPushAt(int slotId, const float* values, int64_t frame) {
 	}
 }
 
-bool signalRingReadField(int slotId, SignalWindow& out, int lines) {
-	return validSlot(slotId) && rings[slotId - 1].readField(out, lines);
+void signalRingPushYokeAt(int slotId, const float* values, const float* aux, int64_t frame) {
+	if (!validSlot(slotId)) return;
+	SignalRing& ring = rings[slotId - 1];
+	auto* bank = yokeAux[slotId - 1].published.load(std::memory_order_acquire);
+	if (!bank) return;
+	// Keep this sample's ten stores adjacent on the audio thread.
+	// A channel-major bank would put them 128 KiB apart.
+	const size_t index = ring.writeCount() & (kCapacity - 1);
+	for (int ch = 0; ch < kYokeAuxChannels; ++ch) {
+		bank[index * kYokeAuxChannels + ch].store(aux[ch], std::memory_order_relaxed);
+	}
+	// pushAt publishes both banks with a single release store.
+	ring.pushAt(values, frame);
 }
 
-bool signalRingReadSince(int slotId, int64_t afterFrame, int maxCount, SignalWindow& out) {
-	return validSlot(slotId) && rings[slotId - 1].readSince(afterFrame, maxCount, out);
+bool signalRingReadField(int slotId, SignalWindow& out, int lines, bool yoke) {
+	if (!validSlot(slotId)) return false;
+	const auto* aux = yoke ? yokeAux[slotId - 1].published.load(std::memory_order_acquire) : nullptr;
+	return (!yoke || aux) && rings[slotId - 1].readField(out, lines, aux);
+}
+
+bool signalRingReadSince(int slotId, int64_t afterFrame, int maxCount, SignalWindow& out, bool yoke) {
+	if (!validSlot(slotId)) return false;
+	const auto* aux = yoke ? yokeAux[slotId - 1].published.load(std::memory_order_acquire) : nullptr;
+	return (!yoke || aux) && rings[slotId - 1].readSince(afterFrame, maxCount, out, aux);
 }
 
 bool signalRingReadLatest(int slotId, int count, SignalWindow& out) {

@@ -417,11 +417,39 @@ void testFieldAgreement() {
 }
 
 // ---- the ring across threads (this is the part `make tsan` runs): one writer stamping frames, one reader taking fields ----
+void testYokeWrap() {
+	const int slot = signalRingAllocateYoke();
+	signalRingSetSampleRate(slot, 48000.f);
+	constexpr int end = kSignalRingCapacity + 96;
+	auto value = [](int frame, int ch) { return static_cast<float>(frame * kYokeSignalChannels + ch); };
+	for (int f = 0; f < end; ++f) {
+		float v[kYokeSignalChannels];
+		for (int ch = 0; ch < kYokeSignalChannels; ++ch) v[ch] = value(f, ch);
+		signalRingPushYokeAt(slot, v, v + kSignalRingChannels, f);
+	}
+	SignalWindow w;
+	auto matches = [&](int first) {
+		if (w.channels != kYokeSignalChannels || first >= kSignalRingCapacity || first + w.length <= kSignalRingCapacity)
+			return false;
+		for (int ch = 0; ch < w.channels; ++ch)
+			for (int i = 0; i < w.length; ++i)
+				if (w.data[ch * w.length + i] != value(first + i, ch)) return false;
+		return true;
+	};
+	constexpr int start = kSignalRingCapacity - 16;
+	check(signalRingReadSince(slot, start - 1, end - start, w, true) && w.firstFrame == start && w.length == end - start && matches(start),
+		"a slow Yoke slice keeps all channels in order across the ring boundary");
+	const vclock::Clock clock(48000.0, kLines);
+	check(signalRingReadField(slot, w, kLines, true) && matches(static_cast<int>(std::floor(clock.fieldStartFrame(w.field) + vclock::kSnap))),
+		"a complete Yoke field keeps all channels in order across the ring boundary");
+	signalRingRelease(slot);
+}
+
 void testRingThreads() {
 	std::printf("video clock: one writer, one reader, no torn windows\n");
 	const double rate = 48000.0;
 	const vclock::Clock clock(rate, kLines);
-	const int slot = signalRingAllocate();
+	const int slot = signalRingAllocateYoke();
 	signalRingSetSampleRate(slot, static_cast<float>(rate));
 	std::atomic<bool> done {false};
 	const int64_t total = 600000;
@@ -430,7 +458,10 @@ void testRingThreads() {
 			// A gap in the frame numbers half way, as when a module is bypassed and brought back: the ring restarts.
 			const int64_t frame = f < total / 2 ? f : f + 5000;
 			float v[kSignalRingChannels] = {static_cast<float>(frame), 0.f, 0.f, 0.f};
-			signalRingPushAt(slot, v, frame);
+			float aux[kYokeAuxChannels] {};
+			aux[0] = -v[0];
+			aux[kYokeAuxChannels - 1] = v[0] + 1.f;
+			signalRingPushYokeAt(slot, v, aux, frame);
 		}
 		done.store(true);
 	});
@@ -438,13 +469,15 @@ void testRingThreads() {
 	long bad = 0;
 	SignalWindow w;
 	while (!done.load()) {
-		if (!signalRingReadField(slot, w, kLines)) {
+		if (!signalRingReadField(slot, w, kLines, true)) {
 			continue;
 		}
 		++reads;
-		bool ok = w.fieldWindow && w.length == static_cast<int>(std::floor(clock.samplesPerField())) + 3;
+		bool ok = w.channels == kYokeSignalChannels && w.fieldWindow && w.length == static_cast<int>(std::floor(clock.samplesPerField())) + 3;
 		for (int i = 1; i < w.length && ok; ++i) {
-			ok = w.data[static_cast<size_t>(i)] == w.data[0] + static_cast<float>(i);  // consecutive frames: not torn
+			ok = w.data[static_cast<size_t>(i)] == w.data[0] + static_cast<float>(i);  // consecutive frames
+			ok &= w.data[kSignalRingChannels * w.length + i] == -w.data[i] &&
+				w.data[(kYokeSignalChannels - 1) * w.length + i] == w.data[i] + 1.f;
 		}
 		const double top = static_cast<double>(w.data[0]) + w.startFraction;
 		ok = ok && std::fabs(top - clock.fieldStartFrame(w.field)) < 1e-6;
@@ -459,6 +492,7 @@ void testRingThreads() {
 }  // namespace
 
 int main(int argc, char** argv) {
+	testYokeWrap();
 	if (argc > 1 && std::string(argv[1]) == "thread") {
 		testRingThreads();
 		std::printf("video_clock_test (thread): %d checks, %d failed\n", checks, failures);

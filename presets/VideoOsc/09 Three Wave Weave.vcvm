@@ -1,0 +1,99 @@
+{
+  "plugin": "VideoResearchUnit",
+  "model": "VideoOsc",
+  "version": "2.8.1",
+  "params": [
+    {
+      "id": 0,
+      "value": 4.169925
+    },
+    {
+      "id": 1,
+      "value": 0.08
+    },
+    {
+      "id": 2,
+      "value": 0.08
+    },
+    {
+      "id": 3,
+      "value": 0.33333333
+    },
+    {
+      "id": 4,
+      "value": 6
+    },
+    {
+      "id": 5,
+      "value": 1
+    },
+    {
+      "id": 6,
+      "value": 1
+    },
+    {
+      "id": 7,
+      "value": 1
+    },
+    {
+      "id": 8,
+      "value": 3.80735492
+    },
+    {
+      "id": 9,
+      "value": 0.75
+    },
+    {
+      "id": 10,
+      "value": 1
+    },
+    {
+      "id": 11,
+      "value": 0
+    },
+    {
+      "id": 12,
+      "value": 1
+    },
+    {
+      "id": 13,
+      "value": 1
+    },
+    {
+      "id": 14,
+      "value": 0.35
+    },
+    {
+      "id": 15,
+      "value": 3
+    },
+    {
+      "id": 16,
+      "value": 0.65
+    },
+    {
+      "id": 17,
+      "value": 0
+    },
+    {
+      "id": 18,
+      "value": 3.39231742
+    },
+    {
+      "id": 19,
+      "value": 0.4
+    },
+    {
+      "id": 20,
+      "value": 0
+    },
+    {
+      "id": 21,
+      "value": 0.45
+    },
+    {
+      "id": 22,
+      "value": 0.8
+    }
+  ]
+}

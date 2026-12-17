@@ -13,7 +13,7 @@
 #include "display_select.hpp"
 #include "video_bus.hpp"
 #include "video_external_frame.hpp"
-#include "render_service.hpp"
+#include "video_probe_feed.hpp"
 #include "video_graph_renderer.hpp"
 
 #include <algorithm>
@@ -32,6 +32,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <tuple>
 #include <vector>
 
 Plugin* pluginInstance = nullptr;
@@ -317,7 +318,7 @@ std::vector<RealModel> realModels() {
 		{"Feedback", modelFeedback}, {"FreezeFrame", modelFreezeFrame}, {"DualLfoChaos", modelDualLfoChaos},
 		{"OneVoltCvOut", modelOneVoltCvOut}, {"Rotator", modelRotator}, {"Focus", modelFocus}, {"FrameDelay", modelFrameDelay}, {"ScanSync", modelScanSync}, {"Shapes", modelShapes},
 		{"VideoMixer", modelVideoMixer}, {"Octoscillator", modelOctoscillator}, {"VectorOsc", modelVectorOsc},
-		{"VideoProbe", modelVideoProbe},
+		{"VideoProbe", modelVideoProbe}, {"Raster", modelRaster},
 	};
 }
 
@@ -338,12 +339,40 @@ struct Options {
 	int fps = 60;
 	bool precision = false;  // turn the plugin setting "Full precision between modules" on
 	bool hash = false;  // print an FNV-1a hash of every displayed picture, and the render tick times
+	bool profile = false;
 	int spin = 0;       // busy-spinning background threads, imitating Rack's audio engine threads
 	bool threadMode = false;  // drive the render service's thread-mode tick (synchronously) instead of the UI-driven one
 };
 
+// The offline tool renders synchronously, including in --thread-mode. Each callback covers
+// one real graph evaluation. Taps of an already drawn bus do not count as extra renders.
+struct Timing {
+	int calls = 0;
+	double total = 0.0;
+	double peak = 0.0;
+};
+using ProfileKey = std::tuple<int, int, int, VideoBusNodeType>;
+std::map<ProfileKey, Timing> timings;
+
+void measureNode(int bus, VideoBusNodeType type, int width, int height, double ms) {
+	Timing& t = timings[{width, height, bus, type}];
+	++t.calls;
+	t.total += ms;
+	t.peak = std::max(t.peak, ms);
+}
+
+const char* nodeName(VideoBusNodeType type) {
+	static constexpr const char* names[] = {
+		"Empty", "VideoOsc", "DeflectionYoke", "LineField", "ExternalFrame", "ScopeTrace",
+		"ColorLab", "Keyer", "BusMixer", "WaveShaper", "FreezeFrame", "ScanProcessor", "Colorizer",
+		"Ramps", "Feedback", "Rotator", "Shapes", "VideoMixer", "Focus", "FrameDelay", "Raster"
+	};
+	const size_t i = static_cast<size_t>(type);
+	return i < std::size(names) ? names[i] : "Unknown";
+}
+
 void usage() {
-	std::fprintf(stderr, "usage: vru-render-patch PATCH.vcv --out DIR [--seconds 2] [--frames 4] [--size 640x480] [--seed 1] [--fps 60] [--thread-mode] [--precision]\n");
+	std::fprintf(stderr, "usage: vru-render-patch PATCH.vcv --out DIR [--seconds 2] [--frames 4] [--size 640x480] [--seed 1] [--fps 60] [--thread-mode] [--precision] [--profile] [--hash] [--spin N]\n");
 }
 
 bool parseArgs(int argc, char** argv, Options& o) {
@@ -388,6 +417,9 @@ bool parseArgs(int argc, char** argv, Options& o) {
 		}
 		else if (a == "--hash") {
 			o.hash = true;
+		}
+		else if (a == "--profile") {
+			o.profile = true;
 		}
 		else if (a == "--spin") {
 			const char* v = need("--spin");
@@ -461,6 +493,7 @@ int main(int argc, char** argv) {
 	}
 
 	std::vector<std::unique_ptr<Node>> nodes;
+	std::vector<std::unique_ptr<video_probe::PictureFeed>> probeFeeds;
 	std::map<int64_t, Node*> byId;
 	std::vector<std::string> report;
 	std::vector<std::unique_ptr<VideoBusOwner>> cardBuses;
@@ -493,6 +526,12 @@ int main(int argc, char** argv) {
 			if (json_t* dj = json_object_get(mj, "data")) {
 				n->selectedInput = displayClampInput(static_cast<int>(json_integer_value(json_object_get(dj, "selectedInput"))));
 			}
+			// THRU carries the selected cable's voltage. The fallback picture on
+			// an open A input belongs to this Display alone.
+			n->step = [](Node& self) {
+				const int i = self.selectedInput;
+				self.out[0] = videoThruVoltage(self.inConnected[i], self.in[i]);
+			};
 			n->status = name + ": Display (rendered by the tool, selected input " + std::string(1, 'A' + n->selectedInput) + ")";
 		}
 		else if (isVru && real.count(n->model)) {
@@ -518,7 +557,8 @@ int main(int argc, char** argv) {
 			n->module->onSampleRateChange(e);
 			n->status = name + ": real module";
 			if (n->model == "VideoProbe") {
-				n->status += " (its picture sampler only updates while Rack draws the widget, so its outputs stay 0 V)";
+				probeFeeds.push_back(std::make_unique<video_probe::PictureFeed>(n->module));
+				n->status += " (320 x 240 picture sampler)";
 			}
 		}
 		else if (isVru && (n->model == "VideoPlayer" || n->model == "SyphonIn")) {
@@ -721,12 +761,13 @@ int main(int argc, char** argv) {
 	static uint64_t renderTick = 0;
 	static double renderTime = 0.0;
 	renderService().clear();
+	if (opt.profile) VideoGraphRenderer::setProfileSink(measureNode);
 	renderService().setFullPrecision(opt.precision);
 	renderService().setTickSource([]() -> uint64_t { return renderTick; });
+	renderService().setTimeSource([]() -> double { return renderTime; });
 	if (opt.threadMode) {
 		// The render thread's tick, run synchronously: every round, each Display registers its bus (what step() does),
 		// one thread tick renders everything registered in one pass per size, and the Display reads the finished picture.
-		renderService().setTimeSource([]() -> double { return renderTime; });
 		renderService().setThreadAutoStart(false);
 		renderService().setThreadMode(true);
 	}
@@ -782,6 +823,7 @@ int main(int argc, char** argv) {
 		if (capture || s % renderEvery == 0) {
 			++renderTick;
 			renderTime = static_cast<double>(s) / kSampleRate;
+			for (auto& feed : probeFeeds) feed->step();
 			auto busOf = [](DisplayRun& d) {
 				const int input = d.node->selectedInput;
 				const bool connected = d.node->inConnected[input] != 0;
@@ -795,6 +837,7 @@ int main(int argc, char** argv) {
 				renderService().runTickForTest();
 				tickMs.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tick0).count());
 			}
+			for (auto& feed : probeFeeds) feed->frame();
 			for (DisplayRun& d : displays) {
 				const int busId = busOf(d);
 				const RenderService::Result picture = opt.threadMode ? renderService().frame(&d, busId, opt.width, opt.height) : renderService().frame(busId, opt.width, opt.height);
@@ -836,12 +879,16 @@ int main(int argc, char** argv) {
 	for (std::thread& t : spinners) {
 		t.join();
 	}
-	if (opt.hash && !tickMs.empty()) {
+	VideoGraphRenderer::setProfileSink(nullptr);
+	std::string tickReport;
+	if ((opt.hash || opt.profile) && !tickMs.empty()) {
 		std::vector<double> v = tickMs;
 		std::sort(v.begin(), v.end());
 		double sum = 0;
 		for (double x : v) sum += x;
-		std::printf("TICK n=%zu mean %.2f median %.2f p95 %.2f max %.2f ms\n", v.size(), sum / v.size(), v[v.size() / 2], v[v.size() * 95 / 100], v.back());
+		char line[192];
+		std::snprintf(line, sizeof line, "TICK n=%zu mean %.2f median %.2f p95 %.2f max %.2f ms", v.size(), sum / v.size(), v[v.size() / 2], v[v.size() * 95 / 100], v.back());
+		tickReport = line;
 	}
 	// Report.
 	std::vector<std::string> lines;
@@ -864,6 +911,17 @@ int main(int argc, char** argv) {
 		lines.push_back(l);
 	}
 	lines.push_back("PNG files written: " + std::to_string(written));
+	if (!tickReport.empty()) lines.push_back(tickReport);
+	if (opt.profile) {
+		lines.push_back("Node times exclude upstream renders. Counts include the first render.");
+		for (const auto& [key, t] : timings) {
+			const auto [w, h, bus, type] = key;
+			char line[192];
+			std::snprintf(line, sizeof line, "NODE %dx%d bus %d %s n=%d mean %.3f max %.3f ms",
+				w, h, bus, nodeName(type), t.calls, t.total / t.calls, t.peak);
+			lines.push_back(line);
+		}
+	}
 	std::string text;
 	for (const std::string& l : lines) {
 		text += l + "\n";
@@ -874,6 +932,7 @@ int main(int argc, char** argv) {
 		rf << text;
 	}
 
+	probeFeeds.clear();
 	for (auto& np : nodes) {
 		delete np->module;
 	}

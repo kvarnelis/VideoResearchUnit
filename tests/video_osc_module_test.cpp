@@ -57,6 +57,37 @@ int main() {
 	};
 
 
+	// The panel preview must resolve the same FM source as the output bus.
+	{
+		V m;
+		VideoBusOwner source;
+		VideoParams ramp;
+		ramp.pattern = static_cast<int>(VideoPattern::Grayscale);
+		videoBusPublish(source.id(), ramp);
+		m.inputs[VideoOsc::FM_INPUT].channels = 1;
+		m.inputs[VideoOsc::FM_INPUT].setVoltage(source.voltage());
+		m.params[VideoOsc::FEEDBACK_PARAM].setValue(0.f);
+		VideoPreviewWidget preview;
+		preview.module = &m;
+		for (auto pattern : {VideoPattern::Oscillator, VideoPattern::BarsAndRows}) {
+			m.params[VideoOsc::PATTERN_PARAM].setValue(static_cast<int>(pattern));
+			m.params[VideoOsc::FM_AMOUNT_PARAM].setValue(0.f);
+			m.process(args);
+			const auto dry = preview.picture();
+			m.params[VideoOsc::FM_AMOUNT_PARAM].setValue(1.f);
+			m.process(args);
+			const auto wet = preview.picture();
+			VideoGraphRenderer reference;
+			const auto& expected = reference.renderBus(m.videoBus.id(), preview.imageWidth, preview.imageHeight);
+			check(dry.signal && wet.signal && *dry.pixels != *wet.pixels, "FM changes the panel picture");
+			check(wet.signal && *wet.pixels == expected, "the preview matches the resolved FM bus at panel size");
+		}
+		for (int pattern : {1, 2, 3, 4, 5, 7}) {
+			m.params[VideoOsc::PATTERN_PARAM].setValue(pattern);
+			check(published(m).fmBusId == 0, "fixed patterns and snow ignore the FM graph");
+		}
+	}
+
 	// A: +1 V doubles the cycles, -1 V halves them, 0 V and unpatched leave them alone.
 	{
 		V m;

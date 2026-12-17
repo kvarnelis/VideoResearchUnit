@@ -1,5 +1,6 @@
 #include "plugin.hpp"
 #include "panel_style.hpp"
+#include "three_way_switch.hpp"
 #include "octoscillator_math.hpp"
 
 struct Octoscillator : Module {
@@ -105,9 +106,10 @@ struct OctoscillatorWidget : ModuleWidget {
 		const char* top[] = {"SPEED", "SPREAD", "RELATE", "LEVEL", "RANGE", "SPEED", "RELATE", "RESET"};
 		for (int i = 0; i < 8; ++i) {
 			const float x = rowX(W, 8, i, 20.32f);
-			addKnobLabel(this, Vec(x, 27.f), top[i], i < 4 ? R_KNOB : R_JACK);
+			if (i != 4) addKnobLabel(this, Vec(x, 27.f), top[i], i < 4 ? R_KNOB : R_JACK);
 			if (i < 4) addParam(createParamCentered<RoundBlackKnob>(mm2px(Vec(x, 27.f)), module, i));
-			else if (i == 4) addParam(createParamCentered<CKSSThree>(mm2px(Vec(x, 27.f)), module, Octoscillator::RANGE_PARAM));
+			else if (i == 4) addThreeWaySwitch(this, module, Vec(x, 27.f), Octoscillator::RANGE_PARAM,
+				top[i], {"±5 V", "0–5 V", "±1 V"}, 13.2f);
 			else addInput(createInputCentered<PJ301MPort>(mm2px(Vec(x, 27.f)), module, i - 5));
 			addChild(createPanelText(Vec(x - 3.f, 37.f), std::to_string(i + 1), NUMBER_MM));
 			addChild(createLightCentered<SmallLight<GreenRedLight>>(mm2px(Vec(x + 3.f, 37.f)), module, Octoscillator::MOTION_LIGHTS + i * 2));

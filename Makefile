@@ -1,7 +1,6 @@
 RACK_DIR ?= ./Rack-SDK
 
-SLUG = VideoResearchUnit
-VERSION = 2.1.0
+# Rack-SDK/plugin.mk reads SLUG and VERSION from plugin.json.
 
 # Platform choice comes from the compiler's target (the Rack SDK's arch.mk: ARCH_MAC, ARCH_LIN or
 # ARCH_WIN), not from the host's uname, so a cross build from a Mac (for example mingw for Windows)
@@ -73,9 +72,15 @@ endif
 
 DISTRIBUTABLES += $(wildcard res/*)
 DISTRIBUTABLES += docs/VIDEO-BUS.md docs/vru_bus_v2_example.hpp include/vru_bus.h include/vru_bus_client.hpp include/LICENSE-MIT
-DISTRIBUTABLES += presets/VideoOsc presets/DeflectionYoke presets/LineField presets/OneVoltCvOut presets/ScopeTrace presets/ColorLab presets/Keyer presets/BusMixer presets/WaveShaper presets/FreezeFrame presets/DualLfoChaos presets/Rotator presets/Shapes presets/VideoMixer presets/Focus presets/VectorOsc presets/VideoProbe presets/FrameDelay presets/Octoscillator
+DISTRIBUTABLES += presets/VideoOsc presets/DeflectionYoke presets/ScanProcessor presets/LineField presets/OneVoltCvOut presets/ScopeTrace presets/ColorLab presets/Keyer presets/BusMixer presets/WaveShaper presets/FreezeFrame presets/DualLfoChaos presets/Rotator presets/Shapes presets/VideoMixer presets/Focus presets/VectorOsc presets/VideoProbe presets/FrameDelay presets/Octoscillator
 
 include $(RACK_DIR)/plugin.mk
+
+ifdef ARCH_MAC
+# AppleDouble sidecars in the tar archive break the framework signature when
+# Rack extracts them as ordinary files alongside the sealed headers.
+dist: export COPYFILE_DISABLE = 1
+endif
 
 # Offline checks for the video bus, renderer, Freeze Frame, Bus Mixer and slot allocators.
 # Needs no Rack SDK. Proof PNGs go to build/bus_test_proofs (or pass a directory: make test TEST_PROOF_DIR=...).
@@ -129,11 +134,25 @@ build/render_pool_stress_test_tsan: tests/render_pool_stress_test.cpp $(API_CORE
 	mkdir -p build
 	$(CXX) -std=c++17 -O1 -g -fsanitize=thread -Wall -Wextra -Wno-unused-parameter -Isrc -Iinclude tests/render_pool_stress_test.cpp $(API_CORE_SOURCES) -pthread -o $@
 
-tsan: build/vru_bus_api_service_test_tsan build/render_pool_stress_test_tsan build/video_clock_test_tsan build/raster_scan_test_tsan
+RECORDER_HANDOFF_SOURCES = tests/display_recording_handoff_test.cpp src/display_recorder.cpp
+RECORDER_HANDOFF_HEADERS = src/display_recorder.hpp src/audio_ring.hpp
+
+build/display_recording_handoff_test: $(RECORDER_HANDOFF_SOURCES) $(RECORDER_HANDOFF_HEADERS)
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -Isrc $(RECORDER_HANDOFF_SOURCES) -pthread -o $@
+
+build/display_recording_handoff_test_tsan: $(RECORDER_HANDOFF_SOURCES) $(RECORDER_HANDOFF_HEADERS)
+	mkdir -p build
+	$(CXX) -std=c++17 -O1 -g -fsanitize=thread -Isrc $(RECORDER_HANDOFF_SOURCES) -pthread -o $@
+
+tsan: build/display_recording_handoff_test_tsan build/vru_bus_api_service_test_tsan build/render_pool_stress_test_tsan build/video_clock_test_tsan build/raster_scan_test_tsan
+	./build/display_recording_handoff_test_tsan
 	./build/vru_bus_api_service_test_tsan
 	./build/render_pool_stress_test_tsan
 	./build/video_clock_test_tsan thread
 	./build/raster_scan_test_tsan thread
+	$(TEST_MIXER_TSAN_RUN)
+	$(TEST_BEAM_TSAN_RUN)
 
 # Version 2 of the interface: layout, float read, tick, native size, bad arguments, both service modes.
 build/vru_bus_api_precision_test: tests/vru_bus_api_precision_test.cpp $(API_CORE_SOURCES) include/vru_bus.h $(wildcard src/*.hpp)
@@ -378,22 +397,43 @@ endif
 ifeq ($(shell uname -s),Darwin)
 RENDER_MODULE_SOURCES = $(filter-out src/Display.cpp src/VideoPlayer.cpp src/SyphonIn.cpp src/SyphonOut.cpp,$(wildcard src/[A-Z]*.cpp))
 RENDER_CORE_SOURCES = src/video_bus.cpp src/video_graph_renderer.cpp src/video_engine.cpp src/freeze_frame_store.cpp src/frame_ring.cpp src/video_external_frame.cpp src/signal_ring.cpp src/crt_beam.cpp src/render_service.cpp src/display_png.cpp src/shapes_gpu.cpp
-RENDER_OBJ_DIR = build/render-obj
-RENDER_OBJECTS = $(patsubst src/%.cpp,$(RENDER_OBJ_DIR)/%.o,$(RENDER_MODULE_SOURCES) $(RENDER_CORE_SOURCES)) $(RENDER_OBJ_DIR)/vru_render_patch.o
-RENDER_CXXFLAGS = -std=c++17 -O2 -I$(RACK_DIR)/include -I$(RACK_DIR)/dep/include -Isrc
+RENDER_OBJECTS = $(patsubst src/%.cpp,build/render-obj/%.o,$(RENDER_MODULE_SOURCES) $(RENDER_CORE_SOURCES)) build/render-obj/vru_render_patch.o
+RENDER_OPT ?= -O2
+RENDER_CXXFLAGS = -std=c++17 $(RENDER_OPT) -I$(RACK_DIR)/include -I$(RACK_DIR)/dep/include -Isrc
 
-$(RENDER_OBJ_DIR)/%.o: src/%.cpp $(wildcard src/*.hpp)
-	@mkdir -p $(RENDER_OBJ_DIR)
+# Keep the optimized benchmark objects separate from the strict test build, even
+# when both targets are requested together.
+build/bench-obj/%.o: RENDER_OPT = -O3 -funsafe-math-optimizations
+build/render-obj/%.o: src/%.cpp $(wildcard src/*.hpp)
+	@mkdir -p $(@D)
 	$(CXX) $(RENDER_CXXFLAGS) -c $< -o $@
 
-$(RENDER_OBJ_DIR)/vru_render_patch.o: tools/vru_render_patch.cpp $(wildcard src/*.hpp)
-	@mkdir -p $(RENDER_OBJ_DIR)
+build/bench-obj/%.o: src/%.cpp $(wildcard src/*.hpp)
+	@mkdir -p $(@D)
+	$(CXX) $(RENDER_CXXFLAGS) -c $< -o $@
+
+build/render-obj/vru_render_patch.o build/bench-obj/vru_render_patch.o: tools/vru_render_patch.cpp $(wildcard src/*.hpp)
+	@mkdir -p $(@D)
 	$(CXX) $(RENDER_CXXFLAGS) -c $< -o $@
 
 build/vru-render-patch: $(RENDER_OBJECTS)
-	$(CXX) $(RENDER_OBJECTS) -L$(RACK_DIR) -lRack -pthread $(if $(filter Darwin,$(shell uname -s)),-framework OpenGL,) -o $@
+build/vru-render-bench: $(RENDER_OBJECTS:build/render-obj/%=build/bench-obj/%)
+build/vru-render-patch build/vru-render-bench:
+	$(CXX) $^ -L$(RACK_DIR) -lRack -pthread -framework OpenGL -o $@
 
 render-patch: build/vru-render-patch
+.PHONY: render-bench
+render-bench: build/vru-render-bench
+
+# The release compiler can place a bar boundary one pixel away from the strict build.
+# Pin the Apple silicon release result using the same objects as the benchmark.
+ifeq ($(ARCH_NAME),mac-arm64)
+build/card_render_test: tests/card_render_test.cpp build/bench-obj/video_engine.o build/bench-obj/signal_ring.o
+	$(CXX) -std=c++17 -O3 -funsafe-math-optimizations -Isrc $^ -pthread -o $@
+test: build/card_render_test
+TEST_CARD_RUN = ./build/card_render_test
+endif
+
 TEST_RENDER_DEP = build/vru-render-patch
 TEST_RENDER_RUN = DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" python3 tests/render_patch_test.py ./build/vru-render-patch
 .PHONY: render-patch
@@ -428,11 +468,34 @@ build/octoscillator_test: tests/octoscillator_test.cpp src/octoscillator_math.hp
 
 # Headless integration with Rack's real Module/Port/JSON implementation (macOS SDK).
 ifeq ($(shell uname -s),Darwin)
-build/octoscillator_module_test: tests/octoscillator_module_test.cpp src/Octoscillator.cpp src/octoscillator_math.hpp src/lorenz.hpp src/panel_style.hpp
+# Run after packaging, against an unpacked build. Leave dist and the Rack user folder alone.
+RACK_RESOURCES ?= /Applications/VCV Rack 2 Pro.app/Contents/Resources
+.PHONY: test-package
+test-package: build/beam_panel_test build/vru_bus_dylib_test
+	@test -f "$(VRU_DIR)/plugin.dylib" || { echo "Set VRU_DIR to an unpacked VideoResearchUnit directory."; exit 1; }
+	mkdir -p build/panel-test-user
+	DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" ./build/beam_panel_test "$(VRU_DIR)" "$(RACK_RESOURCES)"
+	DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" ./build/vru_bus_dylib_test "$(VRU_DIR)/plugin.dylib"
+
+build/beam_panel_test: tests/beam_panel_test.cpp src/three_way_switch.hpp src/panel_style.hpp
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -I$(RACK_DIR)/include -I$(RACK_DIR)/dep/include $< -L$(RACK_DIR) -lRack -o $@
+
+build/octoscillator_module_test: tests/octoscillator_module_test.cpp src/Octoscillator.cpp src/octoscillator_math.hpp src/lorenz.hpp src/panel_style.hpp src/three_way_switch.hpp
 	mkdir -p build
 	$(CXX) -std=c++17 -O2 -I$(RACK_DIR)/include -I$(RACK_DIR)/dep/include -Isrc $< -L$(RACK_DIR) -lRack -o $@
 TEST_OCT_MODULE_DEP = build/octoscillator_module_test
 TEST_OCT_MODULE_RUN = DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" ./build/octoscillator_module_test
+
+build/video_mixer_module_test build/video_mixer_module_test_tsan: tests/video_mixer_module_test.cpp src/VideoMixer.cpp src/video_bus.cpp $(wildcard src/*.hpp)
+	mkdir -p build
+	$(CXX) -std=c++17 $(MIXER_TEST_FLAGS) -I$(RACK_DIR)/include -I$(RACK_DIR)/dep/include -Isrc $< src/video_bus.cpp -L$(RACK_DIR) -lRack -pthread -o $@
+build/video_mixer_module_test: MIXER_TEST_FLAGS = -O2
+build/video_mixer_module_test_tsan: MIXER_TEST_FLAGS = -O1 -g -fsanitize=thread
+test: build/video_mixer_module_test
+tsan: build/video_mixer_module_test_tsan
+TEST_MIXER_MODULE_RUN = DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" ./build/video_mixer_module_test
+TEST_MIXER_TSAN_RUN = DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" ./build/video_mixer_module_test_tsan
 
 SCOPE_MODULE_SOURCES = src/video_bus.cpp src/video_graph_renderer.cpp src/video_engine.cpp src/freeze_frame_store.cpp src/frame_ring.cpp src/video_external_frame.cpp src/signal_ring.cpp src/crt_beam.cpp
 build/scope_trace_module_test: tests/scope_trace_module_test.cpp src/ScopeTrace.cpp $(SCOPE_MODULE_SOURCES) $(wildcard src/*.hpp)
@@ -444,11 +507,22 @@ build/feedback_module_test: tests/feedback_module_test.cpp src/Feedback.cpp $(SC
 build/scan_sync_module_test: tests/scan_sync_module_test.cpp src/ScanSync.cpp src/DeflectionYoke.cpp $(SCOPE_MODULE_SOURCES) $(wildcard src/*.hpp)
 	mkdir -p build
 	$(CXX) -std=c++17 -O2 -I$(RACK_DIR)/include -I$(RACK_DIR)/dep/include -Isrc tests/scan_sync_module_test.cpp $(SCOPE_MODULE_SOURCES) -L$(RACK_DIR) -lRack -o $@
-TEST_SYNC_MODULE_DEP = build/scan_sync_module_test
-TEST_SYNC_MODULE_RUN = DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" ./build/scan_sync_module_test
-build/video_osc_module_test: tests/video_osc_module_test.cpp src/VideoOsc.cpp src/video_osc_audio.hpp $(SCOPE_MODULE_SOURCES) $(wildcard src/*.hpp)
+BEAM_TESTS = build/deflection_drive_test build/scan_processor_module_test
+BEAM_TSAN_TESTS = $(addsuffix _tsan,$(BEAM_TESTS))
+$(BEAM_TESTS): BEAM_TEST_FLAGS = -O2
+$(BEAM_TSAN_TESTS): BEAM_TEST_FLAGS = -O1 -g -fsanitize=thread
+build/deflection_drive_test build/deflection_drive_test_tsan: tests/deflection_drive_test.cpp src/DeflectionYoke.cpp
+build/scan_processor_module_test build/scan_processor_module_test_tsan: tests/scan_processor_module_test.cpp src/ScanProcessor.cpp src/ScanSync.cpp
+$(BEAM_TESTS) $(BEAM_TSAN_TESTS): $(SCOPE_MODULE_SOURCES) $(wildcard src/*.hpp)
 	mkdir -p build
-	$(CXX) -std=c++17 -O2 -I$(RACK_DIR)/include -I$(RACK_DIR)/dep/include -Isrc tests/video_osc_module_test.cpp $(SCOPE_MODULE_SOURCES) -L$(RACK_DIR) -lRack -o $@
+	$(CXX) -std=c++17 $(BEAM_TEST_FLAGS) -I$(RACK_DIR)/include -I$(RACK_DIR)/dep/include -Isrc $(filter tests/%.cpp,$^) $(SCOPE_MODULE_SOURCES) -L$(RACK_DIR) -lRack -pthread -o $@
+tsan: $(BEAM_TSAN_TESTS)
+TEST_BEAM_TSAN_RUN = export DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" && ./build/deflection_drive_test_tsan && ./build/scan_processor_module_test_tsan
+TEST_SYNC_MODULE_DEP = build/scan_sync_module_test $(BEAM_TESTS)
+TEST_SYNC_MODULE_RUN = export DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" && ./build/scan_sync_module_test && ./build/deflection_drive_test && ./build/scan_processor_module_test
+build/video_osc_module_test: tests/video_osc_module_test.cpp src/VideoOsc.cpp src/video_osc_audio.hpp src/render_service.cpp $(SCOPE_MODULE_SOURCES) $(wildcard src/*.hpp)
+	mkdir -p build
+	$(CXX) -std=c++17 -O2 -I$(RACK_DIR)/include -I$(RACK_DIR)/dep/include -Isrc tests/video_osc_module_test.cpp src/render_service.cpp $(SCOPE_MODULE_SOURCES) -L$(RACK_DIR) -lRack -o $@
 TEST_VIDEOOSC_MODULE_DEP = build/video_osc_module_test
 TEST_VIDEOOSC_MODULE_RUN = DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" ./build/video_osc_module_test
 TEST_FEEDBACK_MODULE_DEP = build/feedback_module_test
@@ -467,13 +541,17 @@ TEST_V2_CLIENT_DEP =
 TEST_V2_CLIENT_RUN = @echo "vru_bus_client_test skipped: needs the macOS Rack SDK."
 endif
 
-test: $(TEST_SYNC_MODULE_DEP) $(TEST_VIDEOOSC_MODULE_DEP) $(TEST_OCT_MODULE_DEP) $(TEST_SCOPE_MODULE_DEP) $(TEST_FEEDBACK_MODULE_DEP) build/octoscillator_test build/vector_osc_test build/video_probe_test build/raster_scan_test build/bus_test build/shapes_test build/video_clock_test build/focus_test build/frame_delay_test build/picture_mod_test build/feedback_fade_test build/precision_test build/pointwise_table_test build/render_derive_test build/demo_patch_render_test build/video_player_test build/video_player_engine_test build/vru_bus_api_test build/vru_bus_api_golden_test build/vru_bus_api_service_test build/render_pool_stress_test build/vru_bus_api_v2_test build/vru_bus_api_precision_test build/vru_bus_v1_header_test $(TEST_V2_CLIENT_DEP) build/vru_bus_dylib_test $(API_TEST_DYLIB) $(TEST_SYPHON_DEP) $(TEST_DISPLAY_DEP) $(TEST_RENDER_DEP)
+test: build/display_recording_handoff_test $(TEST_SYNC_MODULE_DEP) $(TEST_VIDEOOSC_MODULE_DEP) $(TEST_OCT_MODULE_DEP) $(TEST_SCOPE_MODULE_DEP) $(TEST_FEEDBACK_MODULE_DEP) build/octoscillator_test build/vector_osc_test build/video_probe_test build/raster_scan_test build/bus_test build/shapes_test build/video_clock_test build/focus_test build/frame_delay_test build/picture_mod_test build/feedback_fade_test build/precision_test build/pointwise_table_test build/render_derive_test build/demo_patch_render_test build/video_player_test build/video_player_engine_test build/vru_bus_api_test build/vru_bus_api_golden_test build/vru_bus_api_service_test build/render_pool_stress_test build/vru_bus_api_v2_test build/vru_bus_api_precision_test build/vru_bus_v1_header_test $(TEST_V2_CLIENT_DEP) build/vru_bus_dylib_test $(API_TEST_DYLIB) $(TEST_SYPHON_DEP) $(TEST_DISPLAY_DEP) $(TEST_RENDER_DEP)
+	./build/display_recording_handoff_test
 	./build/octoscillator_test
 	./build/vector_osc_test
 	./build/video_probe_test
 	./build/raster_scan_test
 	$(TEST_VIDEOOSC_MODULE_RUN)
+	python3 tests/space_vru_panels_test.py
 	python3 scripts/check-video-osc-panel.py
+	python3 scripts/check-panel.py --header src/deflection_yoke_layout.hpp --width kYokePanelWidth --macro YOKE_LAYOUT --title "DEFLECTION YOKE"
+	python3 scripts/check-panel.py --header src/scan_processor_layout.hpp --width kScanProcessorPanelWidth --macro SCAN_PROCESSOR_LAYOUT --title "SCAN PROCESSOR" --preview kScanReadout
 	python3 scripts/check-panel.py --header src/scan_sync_layout.hpp --width kScanSyncPanelWidth --macro SCAN_SYNC_LAYOUT --title "SCAN SYNC"
 	python3 scripts/check-panel.py --header src/raster_layout.hpp --width kRasterPanelWidth --macro RASTER_LAYOUT --title RASTER
 	python3 scripts/check-panel.py --header src/rotator_layout.hpp --width kRotatorPanelWidth --macro ROTATOR_LAYOUT --title ROTATOR
@@ -483,6 +561,7 @@ test: $(TEST_SYNC_MODULE_DEP) $(TEST_VIDEOOSC_MODULE_DEP) $(TEST_OCT_MODULE_DEP)
 	$(TEST_SYNC_MODULE_RUN)
 	$(TEST_SCOPE_MODULE_RUN)
 	$(TEST_FEEDBACK_MODULE_RUN)
+	$(TEST_MIXER_MODULE_RUN)
 	./build/bus_test $(TEST_PROOF_DIR)
 	./build/shapes_test $(TEST_PROOF_DIR)
 	./build/video_clock_test
@@ -508,6 +587,7 @@ test: $(TEST_SYNC_MODULE_DEP) $(TEST_VIDEOOSC_MODULE_DEP) $(TEST_OCT_MODULE_DEP)
 	@if [ -f plugin.dylib ]; then DYLD_LIBRARY_PATH="$(abspath $(RACK_DIR))" ./build/vru_bus_dylib_test ./plugin.dylib; fi
 	$(TEST_SYPHON_RUN)
 	$(TEST_DISPLAY_RUN)
+	$(TEST_CARD_RUN)
 	$(TEST_RENDER_RUN)
 
 # Picture check for the numbered demo patches: every LFO-modulated destination at the ends of its swing must
@@ -527,7 +607,7 @@ release-extras:
 	mkdir -p dist
 	rm -f $(RELEASE_EXTRAS_ZIP)
 	rm -rf build/release-extras && mkdir -p "build/release-extras/VideoResearchUnit demos/clip"
-	cp patches/[0-9]*.vcv "build/release-extras/VideoResearchUnit demos/"
+	cp patches/[0-9]*\ -\ *.vcv "patches/70s V slow tide.vcv" "build/release-extras/VideoResearchUnit demos/"
 	cp release-extras/muybridge-horse-in-motion.mp4 release-extras/CREDITS.md "build/release-extras/VideoResearchUnit demos/clip/"
 	cp release-extras/README-demo-clip.txt "build/release-extras/VideoResearchUnit demos/README.txt"
 	cd build/release-extras && zip -q -X -r ../../$(RELEASE_EXTRAS_ZIP) "VideoResearchUnit demos"

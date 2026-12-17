@@ -1,8 +1,10 @@
 #include "plugin.hpp"
 #include "panel_style.hpp"
+#include "three_way_switch.hpp"
 #include "video_bus.hpp"
 #include "video_mixer_math.hpp"
 
+#include <atomic>
 #include <cmath>
 
 // TIME is stored 0..1 and shown as the seconds a whole take lasts, 0.02 s to 20 s.
@@ -84,7 +86,8 @@ struct VideoMixer : Module {
 	dsp::SchmittTrigger cutTrigger, autoTrigger, nextTrigger;
 	int colorStates[kVideoMixerInputs] = {0, 0, 0, 0};
 	dsp::BooleanTrigger cutButton, autoButton, nextButton;
-	bool allAverages = false;  // ALL mode divides by the number of patched pictures instead of adding them
+	// Written by the menu, sampled independently of the other controls by the audio thread.
+	std::atomic<bool> allAverages{false};
 
 	VideoMixer() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
@@ -212,7 +215,7 @@ struct VideoMixer : Module {
 		const bool allMode = params[ALL_PARAM].getValue() > 0.5f;
 		p.mode = allMode ? 3 : static_cast<int>(clamp(std::round(params[MODE_PARAM].getValue()), 0.f, 2.f));
 		for (int i = 0; i < kVideoMixerInputs; ++i) p.level[i] = params[LEVEL_PARAM + i].getValue();
-		p.average = allAverages;
+		p.average = allAverages.load(std::memory_order_relaxed);
 		p.soft = params[SOFT_PARAM].getValue();
 		p.black = cv(BLACK_PARAM, BLACK_INPUT, 0.f, 1.f);
 		p.sat = cv(SAT_PARAM, SAT_INPUT, 0.f, 1.f);
@@ -261,7 +264,7 @@ struct VideoMixer : Module {
 		json_object_set_new(rootJ, "next", json_integer(state.next));
 		json_object_set_new(rootJ, "flipped", json_boolean(state.flipped));
 		json_object_set_new(rootJ, "armed", json_boolean(state.armed));
-		json_object_set_new(rootJ, "allAverages", json_boolean(allAverages));
+		json_object_set_new(rootJ, "allAverages", json_boolean(allAverages.load(std::memory_order_relaxed)));
 		return rootJ;
 	}
 	void dataFromJson(json_t* rootJ) override {
@@ -274,7 +277,7 @@ struct VideoMixer : Module {
 		}
 		if (json_t* j = json_object_get(rootJ, "flipped")) state.flipped = json_is_true(j);
 		if (json_t* j = json_object_get(rootJ, "armed")) state.armed = json_is_true(j);
-		if (json_t* j = json_object_get(rootJ, "allAverages")) allAverages = json_is_true(j);
+		if (json_t* j = json_object_get(rootJ, "allAverages")) allAverages.store(json_is_true(j), std::memory_order_relaxed);
 	}
 };
 
@@ -384,12 +387,8 @@ struct VideoMixerWidget : ModuleWidget {
 		addJack(module, Vec(C[3], 101.f), "SHIFT", VideoMixer::SHIFT_INPUT);
 
 		// Transition. The MODE lever is a three-position switch: WIPE up, ADD in the middle, DISSOLVE down.
-		const Vec mode(C[4], 31.f);
-		addKnobLabel(this, mode, "MODE", 4.8f);
-		static const char* modeWords[] = {"WIPE", "ADD", "DISSOLVE"};
-		for (int j = 0; j < 3; ++j)
-			addChild(createPanelTextAt(Vec(mode.x + TOGGLE_WORD_DX_MM, mode.y + (j - 1) * LINE_PITCH_MM), modeWords[j], NOTE_MM, NVG_ALIGN_LEFT));
-		addParam(createParamCentered<CKSSThree>(mm2px(mode), module, VideoMixer::MODE_PARAM));
+		addThreeWaySwitch(this, module, Vec((C[4] + C[5]) * 0.5f, 31.f), VideoMixer::MODE_PARAM,
+			"MODE", {"DISSOLVE", "ADD", "WIPE"}, 19.f);
 		// ALL: a lit latch under the MODE switch, left of the FADER label and above the CV jack.
 		addLatch(module, Vec(C[4], 44.5f), "ALL", VideoMixer::ALL_PARAM, VideoMixer::ALL_LIGHT);
 		addJack(module, Vec(C[6], 31.f), "PATTERN", VideoMixer::PATTERN_INPUT);
@@ -434,15 +433,17 @@ struct VideoMixerWidget : ModuleWidget {
 		addPlatedOutput<PJ301MPort>(this, Vec(C[10], 120.f), "BUS", module, VideoMixer::VIDEO_BUS_OUTPUT);
 	}
 
+	static ui::MenuItem* averageMenuItem(VideoMixer* mixer) {
+		return createBoolMenuItem("ALL mode averages instead of adds", "",
+			[mixer]() { return mixer->allAverages.load(std::memory_order_relaxed); },
+			[mixer](bool average) { mixer->allAverages.store(average, std::memory_order_relaxed); });
+	}
+
 	void appendContextMenu(ui::Menu* menu) override {
 		VideoMixer* mixer = dynamic_cast<VideoMixer*>(module);
 		if (!mixer) return;
 		menu->addChild(new MenuSeparator);
-		menu->addChild(createCheckMenuItem("ALL mode averages instead of adds", "", [=]() {
-			return mixer->allAverages;
-		}, [=]() {
-			mixer->allAverages = !mixer->allAverages;
-		}));
+		menu->addChild(averageMenuItem(mixer));
 	}
 };
 

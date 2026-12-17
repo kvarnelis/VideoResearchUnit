@@ -624,25 +624,22 @@ void testAudioPieces() {
 	routeAudio(0, 0.25f, -0.5f, l, r);
 	CHECK(l == 0.f && r == 0.f);
 
-	// The ring: order, overflow drops and counts and never blocks, a new owner starts empty and the old
-	// owner gets nothing.
+	// The ring preserves stereo pairs and their order across overflow and wraparound.
 	AudioRing ring(16);
 	CHECK(ring.capacity() == 16);
-	const std::uint64_t first = ring.claim();
+	float out[64];
+	CHECK(ring.pop(out, 10) == 0);
 	for (int i = 0; i < 16; i++)
 		CHECK(ring.push(static_cast<float>(i), static_cast<float>(-i)));
 	CHECK(!ring.push(99.f, 99.f));
 	CHECK(!ring.push(99.f, 99.f));
 	CHECK(ring.dropped() == 2);
-	float out[64];
-	CHECK(ring.pop(first, out, 10) == 10);
+	CHECK(ring.pop(out, 10) == 10);
 	CHECK(out[0] == 0.f && out[1] == 0.f && out[18] == 9.f && out[19] == -9.f);
 	CHECK(ring.push(100.f, 101.f));  // room again after the pop
-	const std::uint64_t second = ring.claim();
-	CHECK(ring.pop(first, out, 10) == 0);
-	CHECK(ring.pop(second, out, 10) == 0);  // claim() discarded what was queued
-	CHECK(ring.push(7.f, 8.f));
-	CHECK(ring.pop(second, out, 10) == 1 && out[0] == 7.f && out[1] == 8.f);
+	CHECK(ring.pop(out, 10) == 7);
+	CHECK(out[0] == 10.f && out[1] == -10.f && out[12] == 100.f && out[13] == 101.f);
+	CHECK(ring.pop(out, 10) == 0);
 }
 
 struct AudioRun {
@@ -707,6 +704,7 @@ void testRecordingWithAudio(const std::string& stem) {
 		CHECK(run.state == SessionState::Finished);
 		CHECK(run.stats.hasAudio);
 		CHECK(run.stats.audioDropped == 0);
+		CHECK(run.stats.audioFrames == static_cast<std::uint64_t>(run.pushed));
 		Movie movie;
 		CHECK(readMovie(run.path, movie));
 		CHECK(movie.completed);

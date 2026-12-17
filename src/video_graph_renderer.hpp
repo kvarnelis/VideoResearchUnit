@@ -8,6 +8,8 @@
 #include "video_external_frame.hpp"
 #include "scope_timebase.hpp"
 #include "signal_ring.hpp"
+#include "beam_capture.hpp"
+#include "scan_visibility.hpp"
 #include "crt_beam.hpp"
 #include "video_frame.hpp"
 
@@ -20,9 +22,9 @@
 // Renders a bus graph to RGBA on the calling (UI) thread. See docs/architecture.md,
 // "Renderer recursion and cycles".
 //
-// renderBus() walks the graph from the requested bus down to its generators. Each level
-// of the walk writes its inputs into scratch frames owned by that depth, so a nested render
-// never overwrites a frame that a parent still needs. Results are swapped, not copied.
+// Each bus renders directly into its own frame. Consumers borrow the same const picture
+// until the pass ends, including when the bus feeds several roots. Only the pictures leaving
+// the graph need independent storage.
 //
 // A Frame Delay (VRU-27) is a leaf of the walk: it returns a stored past picture of its source and does not walk
 // into the source, so a loop that goes through one is not a cycle and does not count toward kMaxDepth. Its source
@@ -36,7 +38,11 @@ public:
 	// Lets tests/bus_test.cpp call the private Scope Trace window reader directly.
 	friend struct VideoGraphRendererTestAccess;
 
-	VideoGraphRenderer();
+	VideoGraphRenderer() = default;
+
+	// Optional instrumentation for synchronous offline renders. Exclusive time excludes child nodes.
+	using ProfileSink = void (*)(int bus, VideoBusNodeType type, int width, int height, double ms);
+	static void setProfileSink(ProfileSink sink);
 
 	enum class Status { Ok, Empty, Cycle, Contended };
 
@@ -46,9 +52,9 @@ public:
 
 	// Several root buses in ONE pass (see src/render_service.hpp). beginPass() starts a pass: stateful nodes
 	// (generators, Feedback, Freeze Frame, Scope Trace, the CRT beam nodes) advance at most once in it, however many
-	// roots reach them. renderBusInPass() renders one root into `out` (a swap, so `out` takes the picture and its old
-	// storage becomes scratch) and returns how it went; `out` is left alone unless the result is Ok. Every root of
-	// the pass is also kept as a finished tap, so a later root that reads it copies it instead of drawing it again.
+	// roots reach them. renderBusInPass() renders one root into `out`
+	// and returns how it went; `out` is left alone unless the result is Ok. Every root of
+	// the pass is also kept as a finished tap, so a later root that reads it borrows it instead of drawing it again.
 	// hasSignal(), hasCycle() and wasContended() describe the last root. The last-good hold is the caller's job.
 	void beginPass();
 	// Full precision between modules (docs/architecture.md, "Precision"). Off (the default): every picture a node
@@ -84,41 +90,38 @@ public:
 
 private:
 	static constexpr int kMaxDepth = 16;
-	// Scratch frames per recursion depth. Bus Mixer: 0 = source, 1 = bus B, 2 = matte. Video Mixer: 0 = live,
-	// 1 = next, 2 = pattern, 3 = key, 4 = matte. Video Mixer ALL: 0 to 3 = pictures A to D, 4 = key, 5 = matte.
-	static constexpr int kSlotsPerDepth = 6;
-
-	Status renderNode(int busId, int width, int height, int depth, Frame& out);
+	Status renderNode(int busId, int width, int height, int depth, const Frame*& result);
 	// Picture as modulation: draws the modulation bus at this node's size and fills modLuma (see the definition).
-	Status renderModulation(int ownBusId, int modBusId, float amount, int width, int height, int depth, int slot, const float*& luma);
+	Status renderModulation(int ownBusId, int modBusId, float amount, int width, int height, int depth, const float*& luma);
 	Status renderNodeBody(int busId, const VideoBusNode& node, int width, int height, int depth, Frame& out);
 	// Frame Delay: the stored picture `frames` ticks old, resampled to this size, or black when none is that old.
 	void renderFrameDelayLeaf(const FrameDelayParams& params, Frame& out, int width, int height);
 	// After a root has rendered: draws the source of every Frame Delay the pass met and stores it (once per tick).
 	void drawDelaySources(int width, int height);
-	Frame& scratch(int depth, int index) {
-		return pool[static_cast<size_t>(depth * kSlotsPerDepth + index)];
-	}
+	// Called after all children have rendered. Only one widening buffer is needed per renderer.
+	const Frame& floatInput(const Frame& src);
+	Frame widened;
+	double profileChildren = 0.0;
 
 	bool renderScopeTraceFrame(int busId, int width, int height, int scopeTraceSlotId, const ScopeTraceParams& params, Frame& out);
 	// Fills out with the window to draw. Oscilloscope and Dual start it at a trigger (see scopeFindTrigger).
 	bool readScopeWindow(int scopeTraceSlotId, const ScopeTraceParams& params, SignalWindow& out);
 	void depositScopeTrace(crt::EnergyField& energy, int width, int height, const ScopeTraceParams& params, const SignalWindow& window);
-	void renderDeflectionYokeFrame(int busId, Frame& src, Frame& out, int width, int height, const DeflectionYokeParams& params);
-	void renderScanProcessorFrame(int busId, Frame& src, Frame* liftSrc, Frame& out, int width, int height, const ScanProcessorParams& params);
-	void renderLineFieldFrame(Frame& src, Frame& out, int width, int height, const LineFieldParams& params);
-	void renderColorizerFrame(Frame& src, Frame& out, int width, int height, const ColorizerParams& params);
-	void renderColorLabFrame(Frame& src, Frame& out, int width, int height, const ColorLabParams& params, const float* modLuma = nullptr);
-	void renderKeyerFrame(Frame& src, Frame& out, int width, int height, const KeyerParams& params, const float* modLuma = nullptr);
+	void renderDeflectionYokeFrame(int busId, const Frame& src, Frame& out, int width, int height, const DeflectionYokeParams& params, const Frame* const mod[2]);
+	void renderScanProcessorFrame(int busId, const Frame& src, const Frame* liftSrc, Frame& out, int width, int height, const ScanProcessorParams& params);
+	void renderLineFieldFrame(const Frame& src, Frame& out, int width, int height, const LineFieldParams& params);
+	void renderColorizerFrame(const Frame& src, Frame& out, int width, int height, const ColorizerParams& params);
+	void renderColorLabFrame(const Frame& src, Frame& out, int width, int height, const ColorLabParams& params, const float* modLuma = nullptr);
+	void renderKeyerFrame(const Frame& src, Frame& out, int width, int height, const KeyerParams& params, const float* modLuma = nullptr);
 	void renderBusMixerFrame(const Frame& a, const Frame& b, const Frame* matte, Frame& out, int width, int height, const BusMixerParams& params);
-	void renderWaveShaperFrame(Frame& src, Frame& out, int width, int height, const WaveShaperParams& params);
-	void renderFreezeFrame(Frame& src, Frame& out, int width, int height, const FreezeFrameParams& params);
-	void renderFeedbackFrame(Frame& src, Frame& out, int width, int height, const FeedbackParams& params);
+	void renderWaveShaperFrame(const Frame& src, Frame& out, int width, int height, const WaveShaperParams& params);
+	void renderFreezeFrame(const Frame& src, Frame& out, int width, int height, const FreezeFrameParams& params);
+	void renderFeedbackFrame(const Frame& src, Frame& out, int width, int height, const FeedbackParams& params);
 	void toneMapOutput(const crt::EnergyField& energy, float k, Frame& out, int width, int height);
 	bool readFeedbackHistory(int slotId);
 	void feedbackHistoryAsOutput(Frame& out, int width, int height);
-	void renderFocusFrame(Frame& src, Frame& out, int width, int height, const FocusParams& params);
-	void renderRotatorFrame(Frame& src, Frame& out, int width, int height, const RotatorParams& params);
+	void renderFocusFrame(const Frame& src, Frame& out, int width, int height, const FocusParams& params);
+	void renderRotatorFrame(const Frame& src, Frame& out, int width, int height, const RotatorParams& params);
 	Status renderVideoMixerNode(const VideoMixerParams& params, int width, int height, int depth, Frame& out);
 	void renderVideoMixerFrame(const Frame* onAir, const Frame* next, const Frame* pattern, const Frame* key, const Frame* matte, Frame& out, int width, int height, const VideoMixerParams& params, const Frame* const* pictures = nullptr);
 	void resampleInto(const std::vector<unsigned char>& src, int srcWidth, int srcHeight, Frame& out, int width, int height);
@@ -145,10 +148,10 @@ private:
 	static void sampleBilinearF(const std::vector<float>& frame, int width, int height, float x, float y, float* out);
 
 	std::array<std::unique_ptr<PreviewVideoEngine>, kVideoBusCount + 1> generatorEngines;
-	std::array<uint64_t, kVideoBusCount + 1> generatorPass {};
+	std::array<const Frame*, kVideoBusCount + 1> tap {};
 	std::array<bool, kVideoBusCount + 1> onStack {};
 	// One finished picture per bus for the current pass (shared taps). A bus that two inputs read is rendered once;
-	// the later tap copies this frame. memoHeight is how many levels the bus's own subtree reaches below it, so a
+	// both taps read this frame. memoHeight is how many levels the bus's own subtree reaches below it, so a
 	// reuse still honours kMaxDepth exactly as a fresh render would. The frames keep their capacity between passes.
 	std::array<Frame, kVideoBusCount + 1> memo;
 	std::array<uint64_t, kVideoBusCount + 1> memoPass {};
@@ -166,13 +169,10 @@ private:
 	int delayJobCount = 0;
 	int delayJobNext = 0;  // jobs before this index have had their source drawn in this pass
 	std::array<uint64_t, kVideoBusCount + 1> delayQueued {};
-	Frame delaySource;  // scratch for drawing a delay's source
 	FrameRingFrame delayPrev;
 	int deepest = 0;  // deepest level the walk has reached since it was last reset in renderNode
 	uint64_t passId = 0;
-	bool memoizeRoots = false;  // renderBusInPass: the top bus of a root is kept as a tap too
 
-	std::vector<Frame> pool;
 	std::vector<float> modLuma;  // brightness of the modulation picture, one value per pixel (renderModulation)
 	RampsGeometry rampsGeometry;  // Ramps' ANGLE coordinates at this renderer's picture size (renderRamps)
 	// Bus Mixer's table for byte pictures with no matte (renderBusMixerFrame): the output byte for every pair of input
@@ -182,7 +182,6 @@ private:
 	int busMixerTableMode = 0;
 	float busMixerTableMix = 0.f;
 	bool busMixerTableValid = false;
-	Frame work;
 	Frame none;
 	Frame lastGood;
 	int lastGoodBus = 0;
@@ -199,22 +198,20 @@ private:
 	std::vector<float> feedbackPrevF;
 	std::vector<float> feedbackResampledF;
 	std::vector<float> feedbackOutF;
-	// Focus scratch: three planar float pictures (R, G, B planes of width x height each), a padded line and a
-	// column sum. Sized on the first frame and when the picture size changes, never per frame.
+	// Focus scratch: three planar float pictures (R, G, B planes of width x height each), private padded rows
+	// per job and a running sum per channel and column. Sized on the first frame and when the picture size changes, never per frame.
 	std::vector<float> focusPlanes[3];
-	std::vector<float> focusLine;
+	std::vector<float> focusRows;
 	std::vector<float> focusColumn;
-	std::vector<float> focusRowA;
-	std::vector<float> focusRowB;
 	ExternalVideoFrame externalFrame;
 	// CRT beam state (see crt_beam.hpp). Each beam node on a bus (Scope Trace, DeflectionYoke) has its own
 	// energy field: it decays once per render and takes new beam energy on top, so persistence is a
 	// per-node trail. Kept per renderer, so Display and Syphon Out each have their own trails.
 	struct BeamState {
 		crt::EnergyField energy;
-		Frame display;      // last composed frame, reused when the same node renders twice in a pass
-		uint64_t pass = 0;
 		bool hasBeam = false;
+		BeamCapture capture;
+		double lastExposure = -1.0;
 		uint32_t scopeClearSerial = 0;  // Scope Trace RESET counter last seen (see ScopeTraceParams)
 	};
 	std::array<BeamState, kVideoBusCount + 1> beam;
@@ -233,9 +230,16 @@ private:
 		float z;
 	};
 	std::vector<ScopePoint> scopePoints;
-	SignalWindow wobbleSignal;
+	SignalWindow beamWindow;
+	crt::EnergyField beamDraw;
+	std::array<std::vector<float>, 2> yokeMap;
 	// DeflectionYoke scratch: scanline colours (lines x width x RGB), beam landing corners per scanline
 	// (x, y), and the vertical extent of each scanline's corners (min, max).
+	// A row band only visits the short sections of a beam stroke that can reach it.
+	// Yoke and Scan Processor run sequentially, so they share this storage.
+	std::vector<std::array<float, 2>> strokeBounds;
+	std::array<std::vector<float>, 4> coilSamples;
+	std::vector<float> wobbleSums;
 	std::vector<float> wobbleColour;
 	std::vector<std::array<float, 2>> wobbleCorners;
 	std::vector<std::array<float, 2>> wobbleBounds;
@@ -254,7 +258,8 @@ private:
 	crt::EnergyField scanField;
 	std::vector<ScanProcessorPoint> scanProcessorPoints;
 	std::vector<std::array<float, 2>> scanProcessorBounds;
-	SignalWindow scanProcessorSignal;
+	std::vector<float> scanDepth;  // projected z, only when shaping the scan
+	scan_surface::Visibility scanVisibility;
 
 	std::atomic<bool> fullPrecision{false};  // the setting, as last set
 	bool passFloat = false;                  // the setting as beginPass() read it: this pass's picture format

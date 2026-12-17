@@ -22,6 +22,10 @@
 // Channels 0..3. Each module gives them its own meaning: DeflectionYokeSignalChannel and ScanProcessorSignalChannel
 // in video_engine.hpp; Scope Trace pushes X, Y and Z in channels 0..2.
 constexpr int kSignalRingChannels = 4;
+// The Yoke writes a side bank with the same index and commit stamp. Other modules
+// keep their four-channel captures, and a Yoke still uses just one of the 64 slots.
+constexpr int kYokeAuxChannels = 10;  // H/V/zoom/S phase or external drive, four gains, Z and blank
+constexpr int kYokeSignalChannels = kSignalRingChannels + kYokeAuxChannels;
 constexpr int kSignalRingCapacity = 1 << 15;  // samples per channel (power of two)
 constexpr int kSignalRingSlotCount = 64;
 constexpr double kRasterFrameRate = 60.0;     // nominal frames per second
@@ -43,6 +47,7 @@ struct SignalWindow {
 	// `field` is the clock's field number. fieldWindow is false for every other kind of window.
 	bool fieldWindow = false;
 	double startFraction = 0.0;
+	double audioSeconds = 0.0;  // most recent audio stamp when a field was acquired
 	int64_t field = 0;
 	// readSince() windows: the audio frame of data[0] (data[i] is frame firstFrame + i).
 	int64_t firstFrame = 0;
@@ -87,11 +92,11 @@ public:
 	// (n + 1) x spf, spf fractional, and the window holds those samples plus the margin to interpolate at
 	// the ends, with startFraction saying where the field starts inside the first. Needs the writer's frame
 	// numbers (pushAt; a ring fed by push() counts its own samples as frames). False until a field is complete.
-	bool readField(SignalWindow& out, int lines) const;
+	bool readField(SignalWindow& out, int lines, const std::atomic<float>* aux = nullptr) const;
 	// Reader side. The samples stamped with frames after `afterFrame`, up to `maxCount` of the newest, with out.firstFrame
 	// set (data[i] is frame firstFrame + i). False when there is nothing newer (or the writer wrapped onto the copy).
 	// For a reader that paints each slice as it arrives (Raster at SLOW above x1) and so never needs a whole picture.
-	bool readSince(int64_t afterFrame, int maxCount, SignalWindow& out) const;
+	bool readSince(int64_t afterFrame, int maxCount, SignalWindow& out, const std::atomic<float>* aux = nullptr) const;
 	// Reader side. Newest `count` samples (fewer is not returned: false if not enough).
 	bool readLatest(int count, SignalWindow& out) const;
 	// Writer side. Stamps the newest written sample as a trigger point (call after push()).
@@ -116,7 +121,7 @@ private:
 	std::atomic<uint64_t> stamps[kSignalRingTriggerHistory] {};
 	std::atomic<uint64_t> stampCount {0};
 
-	void copyRange(uint64_t start, int count, SignalWindow& out) const;
+	void copyRange(uint64_t start, int count, SignalWindow& out, const std::atomic<float>* aux = nullptr) const;
 };
 
 // Per-module rings, claimed in the constructor and released in the destructor (UI/construction
@@ -126,6 +131,8 @@ private:
 // Returns 0 from allocate when all kSignalRingSlotCount slots are in use. Slot 0 is not a ring: every
 // function below ignores it, so a module that got 0 runs but records nothing.
 int signalRingAllocate();
+// Construction only. Reserves the auxiliary Yoke bank for this slot.
+int signalRingAllocateYoke();
 // signalRingAllocate() for the audio thread: never waits. Returns 0 when no slot is free or the pool is
 // busy at that instant, so a module whose constructor got 0 can call it again from process().
 int signalRingTryAllocate();
@@ -136,8 +143,9 @@ void signalRingClear(int slotId);
 bool signalRingReadFrame(int slotId, SignalWindow& out, double periodSeconds = kRasterFramePeriod);
 // Clock-stamped push (audio thread) and the field read that goes with it. See SignalRing::pushAt, readField.
 void signalRingPushAt(int slotId, const float* values, int64_t frame);
-bool signalRingReadField(int slotId, SignalWindow& out, int lines);
-bool signalRingReadSince(int slotId, int64_t afterFrame, int maxCount, SignalWindow& out);
+void signalRingPushYokeAt(int slotId, const float* values, const float* aux, int64_t frame);
+bool signalRingReadField(int slotId, SignalWindow& out, int lines, bool yoke = false);
+bool signalRingReadSince(int slotId, int64_t afterFrame, int maxCount, SignalWindow& out, bool yoke = false);
 bool signalRingReadLatest(int slotId, int count, SignalWindow& out);
 // Trigger stamps: the writer (audio thread) marks the sample it just pushed; the reader takes a
 // window that starts there. See SignalRing::markTrigger and readTriggered.

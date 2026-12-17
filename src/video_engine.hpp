@@ -1,6 +1,9 @@
 #pragma once
 
 #include "crt_beam.hpp"
+#include "beam_response.hpp"
+#include "yoke_drive.hpp"
+#include "scan_surface.hpp"
 #include "signal_ring.hpp"
 #include "video_clock.hpp"
 #include "video_frame.hpp"
@@ -219,6 +222,13 @@ struct DeflectionYokeParams {
 	// raster onto a line, both 0 onto a point (see docs/architecture.md, "DeflectionYoke").
 	float hSize = 1.f;
 	float vSize = 1.f;
+	int slow = 1;
+	yoke_drive::Params drive;
+	beam_response::Params beam;
+	float compensation = 1.f;  // share of the automatic collapse gain, 0 = raw light
+	float retrace = 0.f;
+	int modBus[2] {};
+	float modAmount[2] {};
 };
 
 // Scan Processor deflection, blank and beam Z are computed at audio rate in the module and stored in its signal
@@ -238,7 +248,7 @@ struct ScanProcessorParams {
 	float hWidth = 1.f;      // horizontal scale (-2..2): negative mirrors the picture about hPos
 	float vPos = 0.f;        // vertical offset (-1..1)
 	float vHeight = 1.f;     // vertical scale (0..2): 0 collapses every line onto one thin line
-	int lines = 128;         // scanlines: 128, 256, 525 or 1050 (the field rate follows the count)
+	int lines = 128;         // 8..1050, or the original four presets
 	float intensity = 0.6f;  // beam energy scale
 	bool rotate = false;     // ROTATE 90: swap the axes so the lines run vertically
 	bool color = false;      // beam colour from the source (true) or a green/white phosphor (false)
@@ -247,6 +257,10 @@ struct ScanProcessorParams {
 	float glow = 0.25f;      // glow (bloom) amount, 0..2
 	int signalSlotId = 0;    // signal ring holding the ScanProcessorSignalChannel values; 0 = none
 	int liftBusId = 0;       // LIFT IN: bus whose luma supplies the lift; 0 = the main picture lifts itself
+	int slow = 1;
+	float spot = 0.22f;
+	scan_surface::Params view;
+	beam_response::Params beam;
 };
 
 struct LineFieldParams {
@@ -378,25 +392,19 @@ public:
 	// fmLuma: width x height values in 0..1, the brightness of the FM IN picture at each pixel (Video Oscillator only;
 	// see VideoParams::fmAmount). nullptr draws without it.
 	const std::vector<unsigned char>& render(int width, int height, const VideoParams& params, bool floatOut = false, const float* fmLuma = nullptr);
-	// Frame produced by the most recent render() call (bytes; empty when that frame was drawn as floats).
-	const std::vector<unsigned char>& output() const {
-		return rgba;
-	}
-	// True when the most recent render() drew floats. The picture is outputF(), 0..255 units, RGBA.
-	bool outputIsFloat() const {
-		return lastFloat;
-	}
-	const std::vector<float>& outputF() const {
-		return rgbaF;
-	}
+	// The active plane is also the feedback history. The graph borrows it until the next render.
+	const VideoFrame& frame() const { return valid ? image : empty; }
+	const std::vector<unsigned char>& output() const { return frame(); }
+	bool outputIsFloat() const { return frame().isFloat(); }
+	const std::vector<float>& outputF() const { return frame().f; }
 
 private:
-	std::vector<unsigned char> rgba;
-	std::vector<unsigned char> previous;
-	std::vector<float> rgbaF;
-	std::vector<float> previousF;
-	bool lastFloat = false;
-	bool previousIsFloat = false;  // which of previous / previousF holds the last frame
+	VideoFrame image;
+	VideoFrame empty;
+	bool valid = false;
+	bool pairRowsRepeat = false;
+	int lastCard = -1;
+	float cardSaturation = 0.f, cardBrightness = 0.f, cardContrast = 0.f;
 	SignalWindow scanSignal;  // Bars and Rows: the newest field of the Video Oscillator's inputs
 	const float* activeFm = nullptr;  // this render's FM IN luma (null when there is none or the amount is 0)
 	float activeFmAmount = 0.f;
@@ -411,9 +419,9 @@ private:
 	};
 
 	// The Video Oscillator and Bars and Rows loops and the colour controls, written once over a plane that is bytes
-	// (BytePlane: stores cut off, the old rule) or floats (FloatPlane: stores clamped, not rounded).
+	// (PlaneView<unsigned char>: stores cut off, the old rule) or floats (PlaneView<float>: stores clamped, not rounded).
 	template <class Plane>
-	void renderOscillator(int width, int height, const VideoParams& params, Plane plane);
+	void renderOscillator(int width, int height, const VideoParams& params, Plane plane, int begin, int end);
 	void renderSmpte75(int width, int height);
 	void renderEbu75(int width, int height);
 	void renderEbu100(int width, int height);
@@ -424,7 +432,7 @@ private:
 	template <class Plane>
 	void renderSnow(int width, int height, const VideoParams& params, Plane plane);
 	template <class Plane>
-	void applyColorControls(int width, int height, const VideoParams& params, Plane plane);
+	void applyColorControls(int width, int height, const VideoParams& params, Plane plane, int begin, int end);
 	void setPixel(int width, int x, int y, Color color);
 
 	static float fract(float value);

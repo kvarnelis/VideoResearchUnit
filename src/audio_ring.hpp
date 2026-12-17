@@ -9,14 +9,13 @@
 // when the ring is full, drops the frame and counts it. The storage is allocated once, in the
 // constructor, on whatever thread builds the ring (the UI thread).
 //
-// Several consumers may exist over the life of one ring (a recording that is still closing, then a
-// new one). claim() hands the ring to a new consumer and discards what is queued; a consumer that
-// was replaced gets nothing from pop() afterwards.
+// Each recording owns its ring through its final drain.
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <thread>
 
 namespace display_recorder {
 
@@ -61,20 +60,9 @@ public:
 
 	// ---- Consumer side ---------------------------------------------------------------------------
 
-	// Makes the caller the only consumer and discards what is queued. Returns the caller's token for pop().
-	// Call from one thread at a time (the UI thread).
-	std::uint64_t claim() {
-		const std::uint64_t token = owner_.fetch_add(1, std::memory_order_acq_rel) + 1;
-		tail_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
-		return token;
-	}
-	// Copies up to maxFrames interleaved frames into out and removes them. Returns how many. Returns 0 when
-	// the token is no longer the owner.
-	std::size_t pop(std::uint64_t token, float* out, std::size_t maxFrames) {
-		if (owner_.load(std::memory_order_acquire) != token) {
-			return 0;
-		}
-		std::uint64_t t = tail_.load(std::memory_order_acquire);
+	// Copies up to maxFrames of interleaved samples into out.
+	std::size_t pop(float* out, std::size_t maxFrames) {
+		const std::uint64_t t = tail_.load(std::memory_order_relaxed);
 		const std::uint64_t h = head_.load(std::memory_order_acquire);
 		std::size_t n = static_cast<std::size_t>(h - t);
 		if (n > maxFrames) {
@@ -88,10 +76,7 @@ public:
 			out[i * 2] = slot[0];
 			out[i * 2 + 1] = slot[1];
 		}
-		// If a new owner claimed the ring while we copied, the tail has moved and this copy is stale.
-		if (!tail_.compare_exchange_strong(t, t + n, std::memory_order_acq_rel)) {
-			return 0;
-		}
+		tail_.store(t + n, std::memory_order_release);
 		return n;
 	}
 	// Frames dropped because the ring was full, since the ring was built.
@@ -112,8 +97,45 @@ private:
 	alignas(64) std::atomic<std::uint64_t> head_ {0};
 	alignas(64) std::atomic<std::uint64_t> tail_ {0};
 	alignas(64) std::atomic<std::uint64_t> dropped_ {0};
-	std::atomic<std::uint64_t> owner_ {0};
 	std::atomic<float> rate_ {0.f};
+};
+
+// Connects the audio callback to one recording at a time. Only the UI thread changes
+// the connection. The UI owns the active ring and each worker owns its ring until it finishes.
+class AudioCaptureInput {
+public:
+	std::shared_ptr<AudioRing> start(float sampleRate) {
+		auto ring = std::make_shared<AudioRing>();
+		ring->setSampleRate(sampleRate);
+		disconnect();
+		current = ring;
+		active.store(ring.get());
+		return ring;
+	}
+	bool connected() const { return active.load(std::memory_order_relaxed) != nullptr; }
+
+	void push(float sampleRate, float left, float right) {
+		// Announce entry before reading the pointer. Sequential consistency pairs these
+		// operations with disconnect() clearing the pointer before checking the writer.
+		writing.store(true);
+		if (AudioRing* ring = active.load()) {
+			ring->setSampleRate(sampleRate);
+			ring->push(left, right);
+		}
+		writing.store(false);
+	}
+
+	void disconnect() {
+		active.store(nullptr);
+		// Finish at most the sample already in flight before the worker's final drain.
+		while (writing.load()) std::this_thread::yield();
+		current.reset();
+	}
+
+private:
+	std::shared_ptr<AudioRing> current; // UI only
+	std::atomic<AudioRing*> active{nullptr};
+	std::atomic<bool> writing{false};
 };
 
 // The recorder's fixed rule for turning Rack volts into a sample: +-5 V is full scale, anything beyond

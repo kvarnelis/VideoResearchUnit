@@ -1264,6 +1264,75 @@ void testScanProcessorLift() {
 	golden("scan processor with a float lift, on", a, 16048157721766900867ull);
 }
 
+// A card can be the shared input of a widening node and a byte reader in the same
+// pass. Neither may change the other's pixels or the generator's feedback history.
+void testSharedGenerator() {
+	clearBuses();
+	VideoGraphRenderer renderer;
+	renderer.setFullPrecision(true);
+	VideoParams generator;
+	VideoFrame a, b, c;
+	RotatorParams rotator;
+	rotator.angle = 0.19f;
+	videoBusPublishRotator(2, 1, rotator);
+	for (int i = 0; i < 10; ++i) {
+		generator.pattern = 1 + i / 2;
+		generator.brightness = i % 2 ? 0.69f : 1.f;
+		generator.saturation = 0.78f;
+		videoBusPublish(1, generator);
+		PreviewVideoEngine fresh;
+		const Bytes expected = fresh.render(127, 83, generator);
+		for (int repeat = 0; repeat < 2; ++repeat) {
+			renderer.beginPass();
+			check(renderer.renderBusInPass(2, 127, 83, a, true) == VideoGraphRenderer::Status::Ok && !a.precise.empty(),
+				"a float Rotator widens its fixed-card input");
+			check(renderer.renderBusInPass(1, 127, 83, b, true) == VideoGraphRenderer::Status::Ok &&
+				b.precise.empty() && b == expected && renderer.busRenderCount(1) == 1,
+				"the tap is still bytes and the cached card follows every colour and pattern change");
+		}
+	}
+	const Bytes last = b;
+	generator = VideoParams{};
+	generator.feedback = 1.f;
+	videoBusPublish(1, generator);
+	renderer.beginPass();
+	check(renderer.renderBusInPass(1, 127, 83, c, true) == VideoGraphRenderer::Status::Ok && c == last && !c.precise.empty(),
+		"feedback reads the last cached card when changing from a byte card to a float oscillator");
+	generator.feedback = 0.f;
+	videoBusPublish(1, generator);
+	renderer.beginPass();
+	renderer.renderBusInPass(1, 127, 83, a);
+	check(a != c && c == last && b == last, "earlier root pictures survive replacement of a borrowed generator plane");
+	clearBuses();
+}
+
+// A neutral FM picture forces a separate calculation at every y without changing the phase.
+void testPairRows() {
+	PreviewVideoEngine fast, reference;
+	for (int h : {241, 360, 479, 480, 719, 960}) {
+		constexpr int w = 67;
+		std::vector<float> mid(w * h, 0.5f), fm(w * h);
+		for (size_t i = 0; i < fm.size(); ++i) fm[i] = (i % 37) / 36.f;
+		for (int i = 0; i < 9; ++i) {
+			VideoParams v;
+			v.pattern = static_cast<int>(i == 4 ? VideoPattern::Grid : VideoPattern::BarsAndRows);
+			v.mix = 1;
+			v.levelC = 0.7f;
+			v.spread = 0.3f;
+			v.barsA = i % 2;
+			v.latchedB = 0.043 * i;
+			v.feedback = i == 3 || i == 6 ? 0.f : 0.9f;
+			v.saturation = 1.5f;
+			v.fmAmount = 0.8f;
+			const bool fp = i % 3 == 1;
+			fast.render(w, h, v, fp, i == 1 ? fm.data() : nullptr);
+			reference.render(w, h, v, fp, i == 1 ? fm.data() : mid.data());
+			check(fast.output() == reference.output() && fast.outputF() == reference.outputF(),
+				"scanline reuse respects FM, feedback, pattern changes, precision switches and odd heights");
+		}
+	}
+}
+
 // ---- the formats, seen from the render service ----
 void testServiceBytes() {
 	std::printf("service: every picture handed out is 8-bit, rounded once\n");
@@ -1305,6 +1374,8 @@ int main() {
 	testPinned();
 	testPinnedSpatial();
 	testScanProcessorLift();
+	testSharedGenerator();
+	testPairRows();
 	testServiceBytes();
 	std::printf("precision_test: %d checks, %d failed\n", checks, failures);
 	return failures == 0 ? 0 : 1;

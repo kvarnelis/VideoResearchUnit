@@ -1,5 +1,6 @@
 #include "plugin.hpp"
 #include "panel_style.hpp"
+#include "three_way_switch.hpp"
 #include "frame_ring.hpp"
 
 #include <atomic>
@@ -140,17 +141,11 @@ struct FeedbackWidget : ModuleWidget {
 			addJackLabel(this, pos, jacks[i]);
 			addInput(createInputCentered<PJ301MPort>(mm2px(pos), module, Feedback::ZOOM_INPUT + i));
 		}
-		// A three-position switch (CKSSThree) is taller than a CKSS, and a heading placed for a CKSS touched its
-		// top. Both headings in this row are raised by the same 1.4 mm (the usual LABEL_GAP_MM), so EDGE clears
-		// its switch by about that much and MODE stays level with it. Only the headings move; the lever words stay.
-		const float toggleHeadingRadius = R_SWITCH + 1.4f;
-		// The three-position lever is up at 2, centre at 1 and down at 0.
-		const Vec edgePos(rowX(W, 4, 0, P), 102.f);
-		addToggleLabels(this, edgePos, "EDGE", "BLACK", "CLAMP", 1, toggleHeadingRadius);
-		addChild(createPanelTextAt(Vec(edgePos.x + TOGGLE_WORD_DX_MM, edgePos.y), "WRAP", NOTE_MM, NVG_ALIGN_LEFT));
-		addParam(createParamCentered<CKSSThree>(mm2px(edgePos), module, Feedback::EDGE_PARAM));
+		// Keep both headings above the taller three-position lever.
+		addThreeWaySwitch(this, module, Vec(14.8f, 102.f), Feedback::EDGE_PARAM,
+			"EDGE", {"CLAMP", "WRAP", "BLACK"}, 15.2f);
 		const Vec modePos(rowX(W, 4, 2, P), 102.f);
-		addToggleLabels(this, modePos, "MODE", "BLEND", "ADD", 1, toggleHeadingRadius);
+		addToggleLabels(this, modePos, "MODE", "BLEND", "ADD", 1, R_KNOB);
 		addParam(createParamCentered<CKSS>(mm2px(modePos), module, Feedback::MODE_PARAM));
 		const Vec busIn(rowX(W, 4, 0, P), 116.f);
 		addJackLabel(this, busIn, "BUS IN");

@@ -1,8 +1,7 @@
 #include "plugin.hpp"
 #include "panel_style.hpp"
 #include "video_bus.hpp"
-#include "render_service.hpp"
-#include "video_probe_math.hpp"
+#include "video_probe_feed.hpp"
 #include "video_probe_layout.hpp"
 #include "panel_items.hpp"
 #include "video_clock.hpp"
@@ -149,46 +148,53 @@ struct VideoProbe : Module {
 	}
 };
 
-// Renders the bus at the probe's own size, hands the picture to process(), and draws it with the read point on it.
-// Rack calls draw() once per redraw while the widget is on screen. That is the only place the picture is made.
+namespace video_probe {
+
+PictureFeed::PictureFeed(rack::engine::Module* probe) : module(static_cast<VideoProbe*>(probe)) {}
+PictureFeed::~PictureFeed() {
+	renderService().forget(this);
+}
+
+void PictureFeed::ingest(const unsigned char* rgba) {
+	Frame& slot = module->frames[module->handOff.writeIndex()];
+	analyzer.analyze(rgba, slot);
+	module->handOff.publish();
+	module->frameCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PictureFeed::step() {
+	if (!module) return;
+	const auto taken = renderService().touch(this, module->selectedBus.load(std::memory_order_relaxed), kW, kH, true);
+	if (!taken.fresh) return;
+	if (taken.signal && taken.pixels->size() == static_cast<size_t>(kW) * kH * 4u)
+		ingest(taken.pixels->data());
+	else
+		analyzer.reset();
+}
+
+RenderService::Result PictureFeed::frame() {
+	const auto picture = renderService().frame(this, module->selectedBus.load(std::memory_order_relaxed), kW, kH, true);
+	if (!renderService().feedsFromStep()) {
+		if (picture.signal && picture.pixels->size() == static_cast<size_t>(kW) * kH * 4u)
+			ingest(picture.pixels->data());
+		else if (!picture.pending)
+			analyzer.reset();
+	}
+	return picture;
+}
+
+} // namespace video_probe
+
 struct VideoProbeFrameWidget : TransparentWidget {
-	VideoProbe* module = nullptr;
-	video_probe::Analyzer analyzer;
+	VideoProbe* module;
+	video_probe::PictureFeed feed;
 	int nvgImage = 0;
 	bool haveImage = false;
 
-	VideoProbeFrameWidget() = default;
-	~VideoProbeFrameWidget() override {
-		renderService().forget(this);
-	}
-
-	// Analyses one finished picture and hands it to process().
-	void ingest(const unsigned char* rgba) {
-		using namespace video_probe;
-		Frame& slot = module->frames[module->handOff.writeIndex()];
-		analyzer.analyze(rgba, slot);
-		module->handOff.publish();
-		module->frameCount.fetch_add(1, std::memory_order_relaxed);
-	}
-
-	// Runs every UI frame, drawn or not. Registers the bus with the render service, which draws it for us when no
-	// draw() does, and takes the newest picture it has not given us yet.
+	explicit VideoProbeFrameWidget(VideoProbe* module) : module(module), feed(module) {}
 	void step() override {
-		using namespace video_probe;
 		TransparentWidget::step();
-		if (!module) {
-			return;
-		}
-		const RenderService::Taken taken = renderService().touch(this, module->selectedBus.load(std::memory_order_relaxed), kW, kH, true);
-		if (!taken.fresh) {
-			return;
-		}
-		if (taken.signal && taken.pixels->size() == static_cast<size_t>(kW) * kH * 4u) {
-			ingest(taken.pixels->data());
-		}
-		else {
-			analyzer.reset();   // after a gap, the next picture has nothing to compare with
-		}
+		feed.step();
 	}
 
 	void draw(const DrawArgs& args) override {
@@ -202,21 +208,13 @@ struct VideoProbeFrameWidget : TransparentWidget {
 			return;
 		}
 
-		const RenderService::Result picture = renderService().frame(this, module->selectedBus.load(std::memory_order_relaxed), kW, kH, true);
-		const std::vector<unsigned char>& rgba = *picture.pixels;
+		const auto picture = feed.frame();
+		const auto& rgba = *picture.pixels;
 		const bool ok = picture.signal && rgba.size() == static_cast<size_t>(kW) * kH * 4u;
-		// With "Keep video running when hidden" on, step() takes every picture, drawn or not. Off, only draw() does.
-		const bool drawTakes = !renderService().feedsFromStep();
 		if (ok) {
-			if (drawTakes) {
-				ingest(rgba.data());
-			}
 			if (!nvgImage) nvgImage = nvgCreateImageRGBA(args.vg, kW, kH, 0, rgba.data());
 			else if (picture.fresh) nvgUpdateImage(args.vg, nvgImage, rgba.data());
 			haveImage = true;
-		}
-		else if (drawTakes && !picture.pending) {
-			analyzer.reset();   // after a gap, the next picture has nothing to compare with
 		}
 		if (haveImage && nvgImage) {
 			NVGpaint paint = nvgImagePattern(args.vg, 0.f, 0.f, box.size.x, box.size.y, 0.f, nvgImage, (ok || picture.pending) ? 1.f : .35f);
@@ -282,8 +280,7 @@ struct VideoProbeWidget : ModuleWidget {
 		setPanel(createPanel(asset::plugin(pluginInstance, "res/VideoProbe.svg")));
 		addPanelHeader(this, W, "26", "VIDEO PROBE");
 
-		auto* screen = new VideoProbeFrameWidget();
-		screen->module = module;
+		auto* screen = new VideoProbeFrameWidget(module);
 		screen->box.size = mm2px(Vec(kVideoProbePreview[2], kVideoProbePreview[3]));   // 4:3 like the 320 x 240 picture
 		screen->box.pos = mm2px(Vec(kVideoProbePreview[0], kVideoProbePreview[1]));
 		addChild(screen);

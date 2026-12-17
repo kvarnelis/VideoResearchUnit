@@ -121,16 +121,16 @@ inline void boxRows(const float* in, float* out, int width, int height, const Wi
 
 // One vertical pass over a plane, done row by row with a running sum per column, so memory is read in order.
 // column must hold width floats.
-inline void boxColumns(const float* in, float* out, int width, int height, const Window& win, float* column) {
+inline void boxColumnRange(const float* in, float* out, int width, int height, const Window& win, float* column, int begin, int end) {
 	const int a = win.behindWhole;
 	const int b = win.aheadWhole;
 	auto rowAt = [&](int y) { return in + static_cast<size_t>(std::clamp(y, 0, height - 1)) * width; };
-	for (int x = 0; x < width; ++x) {
+	for (int x = begin; x < end; ++x) {
 		column[x] = 0.f;
 	}
 	for (int k = -a; k <= b; ++k) {
 		const float* r = rowAt(k);
-		for (int x = 0; x < width; ++x) {
+		for (int x = begin; x < end; ++x) {
 			column[x] += r[x];
 		}
 	}
@@ -142,11 +142,15 @@ inline void boxColumns(const float* in, float* out, int width, int height, const
 		const float wb = win.behindPart;
 		const float wa = win.aheadPart;
 		const float norm = win.norm;
-		for (int x = 0; x < width; ++x) {
+		for (int x = begin; x < end; ++x) {
 			dst[x] = (column[x] + wb * rb[x] + wa * ra[x]) * norm;
 			column[x] += ra[x] - rLeave[x];
 		}
 	}
+}
+
+inline void boxColumns(const float* in, float* out, int width, int height, const Window& win, float* column) {
+	boxColumnRange(in, out, width, height, win, column, 0, width);
 }
 
 // Two passes of the same window in one direction: the kernel is a triangle (smoother than one box, no

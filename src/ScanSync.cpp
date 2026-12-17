@@ -15,9 +15,11 @@
 // Everything is worked out from Rack's frame number in process(), with no state shared with any other thread,
 // no lock and no allocation.
 struct ScanSyncQuantity : ParamQuantity {
+	int slowId = 0;
 	std::string getDisplayValueString() override {
 		const int lines = static_cast<int>(std::lround(getValue()));
-		const double field = 1.0 / vclock::Clock(48000.0, lines).fieldSeconds();
+		const int slow = module ? vclock::slowFromStep(module->params[slowId].getValue()) : 1;
+		const double field = vclock::Clock(48000.0, lines, slow).fieldRateHz();
 		char text[64];
 		std::snprintf(text, sizeof(text), "%d (%.2f pictures a second)", lines, field);
 		return text;
@@ -36,8 +38,8 @@ struct ScanSync : Module {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
 		auto* lines = configParam<ScanSyncQuantity>(LINES_PARAM, scan_sync::kMinLines, scan_sync::kMaxLines, vclock::kDefaultLines, "Lines");
 		lines->snapEnabled = true;
-		lines->description = "How many visible lines a picture has. Set it to the same number as the scan module you are driving: "
-			"the picture rate follows it (240 lines is 59.94 pictures a second, 120 is about 110, 600 is about 25).";
+		lines->slowId = SLOW_PARAM;
+		lines->description = "Match the visible lines and SLOW of the module you are driving. The picture rate follows both controls.";
 		configSlow(this, SLOW_PARAM);
 		configOutput(TOP_OUTPUT, "Top of picture: a 10 V, 1 ms pulse on the first sample at or after the top of each picture");
 		configOutput(DOWN_OUTPUT, "Down the picture: a ramp from 0 V at the top to 10 V at the bottom, once per picture; "

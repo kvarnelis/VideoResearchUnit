@@ -1,7 +1,7 @@
 {
   "slug": "VideoResearchUnit",
   "name": "Video Research Unit",
-  "version": "2.5.0",
+  "version": "2.8.1",
   "license": "GPL-3.0-or-later",
   "brand": "Video Research Unit",
   "author": "Kazys Varnelis",
@@ -13,7 +13,7 @@
     {
       "slug": "DeflectionYoke",
       "name": "VRU–01 Deflection Yoke",
-      "description": "CV-controlled raster-bending video-bus processor",
+      "description": "Bend the raster with three coils, scan-locked oscillators, picture modulation and a variable CRT beam",
       "tags": [
         "Visual",
         "Effect"
@@ -22,7 +22,7 @@
     {
       "slug": "ScanProcessor",
       "name": "VRU–02 Scan Processor",
-      "description": "Scan processor: luma lifts each scanline into a vector-monitor relief, on the shared CRT beam layer",
+      "description": "Draw lines, rings or XY sweeps, lift them with a second picture and turn the surface in 3D",
       "tags": [
         "Visual",
         "Effect"

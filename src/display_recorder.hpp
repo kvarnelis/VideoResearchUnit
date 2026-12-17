@@ -92,8 +92,8 @@ struct SessionOptions {
 	// Audio. With `audio` null (or audioSampleRate 0) the movie has no sound and the timing is exactly the
 	// picture's own. Otherwise the movie gets a stereo track from the ring, and the audio sample count is the
 	// master clock: each picture is stamped with the time the samples have reached when it is written, so
-	// sound and picture cannot drift apart. The ring's producer must already be running at audioSampleRate.
-	// If the ring's rate later differs, or the engine stops sending samples, see Session below.
+	// sound and picture cannot drift apart. Use a fresh ring for each session and disconnect its producer
+	// before requesting a stop. For rate changes or a paused engine, see Session below.
 	std::shared_ptr<AudioRing> audio;
 	int audioSampleRate = 0;
 };
@@ -102,15 +102,13 @@ struct SessionShared;
 
 // One recording, from the first frame to a closed file.
 //
-// Timing: frames are written on a constant timeline, kFps per second, starting when the encoder is
-// open. At each tick the worker writes the newest frame it was given, or the previous one again when
-// nothing new arrived (a static picture), so the movie plays at the speed the picture changed on
-// screen. If the worker or the encoder falls behind, the ticks that were missed are skipped: the
+// Timing: video-only recordings start when the encoder opens and run at the configured fps. At each
+// tick the worker writes the newest frame it was given, repeating the previous one for a static picture. If the worker or the encoder falls behind, the ticks that were missed are skipped: the
 // previous frame simply stays on screen for longer. The caller is never blocked.
 //
-// Audio: with an AudioRing the worker drains it, discarding what arrived before the encoder was open, and
-// writes it contiguously. Picture n is written when the audio clock reaches n / fps, so a paused engine
-// (no samples arriving) pauses the movie, and the movie never gets longer than the audio. If the engine
+// Audio: the initial picture and first queued sample start at time zero. Samples captured during encoder
+// startup are written contiguously. Picture n is due when the audio clock reaches n / fps. A paused
+// engine pauses the movie. The last picture lasts at least one frame period. If the engine
 // sample rate changes during the recording the worker closes the file at that point
 // (stats().stoppedForRateChange). If the ring overflows, the missing frames become silence.
 //

@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="66.04mm" height="128.5mm" viewBox="0 0 66.04 128.5">
-  <rect width="66.04" height="128.5" fill="#e8e8e6"/>
-  <line x1="4" y1="15.4" x2="62.04" y2="15.4" stroke="#1b1b1b" stroke-width="0.15"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="198.12mm" height="128.5mm" viewBox="0 0 198.12 128.5">
+  <rect width="198.12" height="128.5" fill="#e8e8e6"/>
+  <line x1="4" y1="15.4" x2="194.12" y2="15.4" stroke="#1b1b1b" stroke-width="0.15"/>
+  <path d="M43.86 17.5V125 M140.46 17.5V59 M168.06 63.5V104" stroke="#777774" fill="none" stroke-width="0.15"/>
 </svg>

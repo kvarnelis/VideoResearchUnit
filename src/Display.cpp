@@ -230,15 +230,10 @@ struct Display : Module {
 	//
 	// The audio jacks feed the movie and nothing else. process() (audio thread) does three things with them,
 	// none of which can block: it keeps `audioPatched` and `engineRate` current, and, only while a recording
-	// with sound is running (`audioCapture`), pushes one stereo frame per call into the lock-free ring.
-	// The ring is built on the UI thread when the first recording with sound starts and kept until the module
-	// is destroyed, so the audio thread never sees it appear or disappear. The recorder's worker thread is
-	// the one consumer (display_recorder.hpp, "Audio").
+	// with sound is running, pushes one stereo frame per call into that session's ring.
 	std::atomic<unsigned> audioPatched {0};     // bit 0: L has a cable, bit 1: R has a cable
-	std::atomic<float> engineRate {0.f};        // the engine sample rate, as process() last saw it
-	std::atomic<bool> audioCapture {false};     // true from just after a recording with sound starts until it ends
-	std::atomic<display_recorder::AudioRing*> audioRingPtr {nullptr};  // set once; points into audioRingKeep
-	std::shared_ptr<display_recorder::AudioRing> audioRingKeep;        // UI thread; owns the ring
+	std::atomic<float> engineRate {0.f};
+	display_recorder::AudioCaptureInput audioInput;
 
 	// UI thread only from here on.
 	// The folder for screenshots and videos. "" means the default (~/Pictures/Video Research Unit); so does a
@@ -288,6 +283,7 @@ struct Display : Module {
 	// Closes any recording so its file is complete and playable. This runs when the module is deleted,
 	// the patch is closed or Rack quits, always on the UI thread.
 	~Display() override {
+		audioInput.disconnect();
 		if (session) {
 			session->requestStop();
 			finishing.push_back(std::move(session));
@@ -332,15 +328,12 @@ struct Display : Module {
 		const unsigned patched = (leftPatched ? 1u : 0u) | (rightPatched ? 2u : 0u);
 		audioPatched.store(patched, std::memory_order_relaxed);
 		engineRate.store(args.sampleRate, std::memory_order_relaxed);
-		if (audioCapture.load(std::memory_order_acquire)) {
-			if (display_recorder::AudioRing* ring = audioRingPtr.load(std::memory_order_acquire)) {
-				float left = 0.f;
-				float right = 0.f;
-				display_recorder::routeAudio(patched, display_recorder::voltsToSample(inputs[AUDIO_L_INPUT].getVoltageSum()),
-					display_recorder::voltsToSample(inputs[AUDIO_R_INPUT].getVoltageSum()), left, right);
-				ring->setSampleRate(args.sampleRate);
-				ring->push(left, right);  // a full ring drops the frame and counts it; it never waits
-			}
+		if (audioInput.connected()) {
+			float left = 0.f;
+			float right = 0.f;
+			display_recorder::routeAudio(patched, display_recorder::voltsToSample(inputs[AUDIO_L_INPUT].getVoltageSum()),
+				display_recorder::voltsToSample(inputs[AUDIO_R_INPUT].getVoltageSum()), left, right);
+			audioInput.push(args.sampleRate, left, right);
 		}
 
 		// Presses are counted here, at audio rate, so even a very short click is seen. The UI thread acts on them.
@@ -518,20 +511,11 @@ struct Display : Module {
 		const float rate = engineRate.load(std::memory_order_relaxed);
 		const bool withAudio = audioPatched.load(std::memory_order_relaxed) != 0u && rate >= 8000.f && rate <= 768000.f;
 		if (withAudio) {
-			if (!audioRingKeep) {
-				audioRingKeep = std::make_shared<display_recorder::AudioRing>();
-			}
-			audioRingKeep->setSampleRate(rate);
-			options.audio = audioRingKeep;
+			options.audio = audioInput.start(rate);
 			options.audioSampleRate = static_cast<int>(rate + 0.5f);
 		}
 		session = std::make_unique<display_recorder::Session>(std::move(options), rgba, width, height);
 		recStartedAt = nowSeconds();
-		if (withAudio) {
-			// The session has claimed the ring, so it is safe to let the audio thread start filling it.
-			audioRingPtr.store(audioRingKeep.get(), std::memory_order_release);
-			audioCapture.store(true, std::memory_order_release);
-		}
 	}
 
 	// Second REC press. Returns at once: the worker writes the last frame and closes the file, and
@@ -539,7 +523,7 @@ struct Display : Module {
 	void stopRecording() {
 		recordingOn = false;
 		pendingRecStart = false;
-		audioCapture.store(false, std::memory_order_release);
+		audioInput.disconnect();
 		if (session) {
 			session->requestStop();
 			finishing.push_back(std::move(session));
@@ -571,16 +555,16 @@ struct Display : Module {
 		// The recording in progress failed by itself (folder not writable, disk full, encoder error).
 		if (session && session->state() == display_recorder::SessionState::Failed) {
 			const std::string why = session->error();
+			audioInput.disconnect();
 			session.reset();
 			recordingOn = false;
-			audioCapture.store(false, std::memory_order_release);
 			recFailed(now, why);
 		}
 		// The recorder ended itself: the engine sample rate changed while sound was being recorded. The file
 		// is complete up to that point. Pressing REC again starts a new movie at the new rate.
 		if (session && session->state() == display_recorder::SessionState::Finished) {
 			recordingOn = false;
-			audioCapture.store(false, std::memory_order_release);
+			audioInput.disconnect();
 			finishing.push_back(std::move(session));
 		}
 		for (size_t i = 0; i < finishing.size();) {

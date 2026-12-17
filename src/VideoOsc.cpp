@@ -5,7 +5,7 @@
 #include "video_osc_audio.hpp"
 #include "video_osc_layout.hpp"
 
-#include <memory>
+#include "render_service.hpp"
 
 struct VideoOsc : Module {
 	// New parameters and inputs are added at the end of each list. The numbers are saved in patches and presets.
@@ -166,6 +166,9 @@ struct VideoOsc : Module {
 		configOutput(AUDIO_B_OUTPUT, "Sound (B)");
 		configOutput(AUDIO_C_OUTPUT, "Sound (C)");
 
+		paramQuantities[PATTERN_PARAM]->description = "Click to advance one pattern, or drag up or down to browse. Oscillator uses FREQ A and WAVE A for its picture. Select Bars and Rows for all three oscillator rows and turn up LEVEL to bring in C. Snow responds to FB. The fixed cards respond to the output colour controls.";
+		paramQuantities[BEND_PARAM]->description = "In Bars and Rows, B moves A by this many cycles. Try A on BARS and B on ROWS. B still bends A with MIX set to A.";
+		paramQuantities[SPREAD_PARAM]->description = "In Bars and Rows, separates the hues contributed by the oscillators. Start with MIX on A + B and SAT above zero.";
 		paramQuantities[LOCK_A_PARAM]->description = "How firmly oscillator A is held to the television scan. All the way up, its pattern stands still at any frequency. All the way down, it runs free: bars lean and travel, rows roll. In between, each line pulls it part of the way back into step: near a whole number of cycles the pattern catches and stands, further off it tears into slanted bands and slips.";
 		paramQuantities[LOCK_B_PARAM]->description = "How firmly oscillator B is held to the television scan. All the way up, its pattern stands still at any frequency. All the way down, it runs free: bars lean and travel, rows roll. In between, each line pulls it part of the way back into step.";
 		inputInfos[LOCK_A_INPUT]->description = "10 V is the knob's whole range, added to the knob.";
@@ -287,7 +290,7 @@ struct VideoOsc : Module {
 		}
 
 		// FM IN: another picture bends oscillator A. Unpatched, a bus with no picture, or this module's own bus: none.
-		if (inputs[FM_INPUT].isConnected()) {
+		if ((pattern == static_cast<int>(VideoPattern::Oscillator) || pattern == kBarsAndRows) && inputs[FM_INPUT].isConnected()) {
 			const int fmBus = videoBusIdFromVoltage(inputs[FM_INPUT].getVoltage());
 			if (fmBus != videoBus.id() && videoBusIsActive(fmBus)) {
 				out.fmBusId = fmBus;
@@ -324,17 +327,17 @@ struct VideoOsc : Module {
 
 struct VideoPreviewWidget : TransparentWidget {
 	VideoOsc* module = nullptr;
-	std::unique_ptr<PreviewVideoEngine> engine;
-	VideoParams lastParams;
 	int nvgImage = 0;
 	int imageWidth = 128;
 	int imageHeight = 84;
 
-	VideoPreviewWidget() {
-		engine = std::make_unique<PreviewVideoEngine>();
+	~VideoPreviewWidget() override {
+		renderService().forget(this);
 	}
 
-	~VideoPreviewWidget() override = default;
+	RenderService::Result picture() {
+		return renderService().frame(this, module->videoBus.id(), imageWidth, imageHeight);
+	}
 
 	void draw(const DrawArgs& args) override {
 		nvgBeginPath(args.vg);
@@ -347,19 +350,18 @@ struct VideoPreviewWidget : TransparentWidget {
 			return;
 		}
 
-		VideoParams params;
-		if (module->readPublished(params)) {
-			lastParams = params;
-		}
-		const std::vector<unsigned char>& rgba = engine->render(imageWidth, imageHeight, lastParams);
-		if (!rgba.empty()) {
+		const auto frame = picture();
+		if (frame.signal && (frame.fresh || !nvgImage)) {
+			const auto& rgba = *frame.pixels;
 			if (!nvgImage) {
 				nvgImage = nvgCreateImageRGBA(args.vg, imageWidth, imageHeight, 0, rgba.data());
 			}
 			else {
 				nvgUpdateImage(args.vg, nvgImage, rgba.data());
 			}
+		}
 
+		if (nvgImage && (frame.signal || frame.pending)) {
 			NVGpaint paint = nvgImagePattern(args.vg, 0.f, 0.f, box.size.x, box.size.y, 0.f, nvgImage, 1.f);
 			nvgBeginPath(args.vg);
 			nvgRoundedRect(args.vg, 0.f, 0.f, box.size.x, box.size.y, 3.f);
@@ -392,6 +394,37 @@ struct VideoPreviewWidget : TransparentWidget {
 	}
 };
 
+struct PatternKnob : RoundBlackSnapKnob {
+	float startValue = 0.f;
+
+	PatternKnob() {
+		forceLinear = true;
+		speed = 3.f;
+	}
+
+	void onDragStart(const DragStartEvent& e) override {
+		if (auto* quantity = getParamQuantity())
+			startValue = quantity->getValue();
+		RoundBlackSnapKnob::onDragStart(e);
+	}
+
+	void onAction(const ActionEvent&) override {
+		auto* quantity = getParamQuantity();
+		// Rack can dispatch a click after a short drag that already crossed a detent.
+		if (!quantity || quantity->getValue() != startValue)
+			return;
+		const float next = startValue >= quantity->getMaxValue() ? quantity->getMinValue() : std::round(startValue) + 1.f;
+		quantity->setValue(next);
+		auto* change = new history::ParamChange;
+		change->name = "advance oscillator pattern";
+		change->moduleId = module->id;
+		change->paramId = paramId;
+		change->oldValue = startValue;
+		change->newValue = quantity->getValue();
+		APP->history->push(change);
+	}
+};
+
 struct VideoOscWidget : ModuleWidget {
 	template <class TKnob>
 	void addKnob(VideoOsc* module, float x, float y, const char* label, int paramId, float radiusMm = rasterlab_panel::R_KNOB) {
@@ -409,7 +442,10 @@ struct VideoOscWidget : ModuleWidget {
 		addKnobOf<RoundBlackKnob>(module, x, y, label, id, rasterlab_panel::R_KNOB);
 	}
 	void item_SNAP(VideoOsc* module, float x, float y, const char* label, int id, float) {
-		addKnobOf<RoundBlackSnapKnob>(module, x, y, label, id, rasterlab_panel::R_KNOB);
+		if (id == VideoOsc::PATTERN_PARAM)
+			addKnobOf<PatternKnob>(module, x, y, label, id, rasterlab_panel::R_KNOB);
+		else
+			addKnobOf<RoundBlackSnapKnob>(module, x, y, label, id, rasterlab_panel::R_KNOB);
 	}
 	void item_SMALL(VideoOsc* module, float x, float y, const char* label, int id, float) {
 		addKnobOf<RoundSmallBlackKnob>(module, x, y, label, id, rasterlab_panel::R_SMALL);

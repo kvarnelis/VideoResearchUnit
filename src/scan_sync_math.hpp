@@ -22,8 +22,8 @@ namespace scan_sync {
 
 constexpr float kHigh = 10.f;
 constexpr double kPulseSeconds = 0.001;
-constexpr int kMinLines = 120;
-constexpr int kMaxLines = 600;
+constexpr int kMinLines = 8;
+constexpr int kMaxLines = 1050;
 
 struct Outputs {
 	float top = 0.f;

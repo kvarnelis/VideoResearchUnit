@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <mutex>
@@ -34,28 +35,19 @@ constexpr float kScopeBeamGain = 2.6f;
 }
 
 namespace {
-// The nodes that read their source through the frame helpers and so take a float picture as it is. Every other node
-// is given bytes. (Part of the list in docs/architecture.md, "Precision".)
-bool acceptsFloat(VideoBusNodeType type) {
-	switch (type) {
-	case VideoBusNodeType::ColorLab:
-	case VideoBusNodeType::Colorizer:
-	case VideoBusNodeType::Keyer:
-	case VideoBusNodeType::WaveShaper:
-	case VideoBusNodeType::FreezeFrame:
-	case VideoBusNodeType::Rotator:
-	case VideoBusNodeType::Feedback:
-	case VideoBusNodeType::DeflectionYoke:
-	case VideoBusNodeType::LineField:
-	case VideoBusNodeType::Focus:
-		return true;
-	default:
-		return false;
-	}
-}
+thread_local VideoGraphRenderer::ProfileSink profileSink = nullptr;
 }
 
-VideoGraphRenderer::VideoGraphRenderer() : pool(static_cast<size_t>((kMaxDepth + 2) * kSlotsPerDepth)) {}
+void VideoGraphRenderer::setProfileSink(ProfileSink sink) {
+	profileSink = sink;
+}
+
+const VideoGraphRenderer::Frame& VideoGraphRenderer::floatInput(const Frame& src) {
+	if (src.isFloat()) return src;
+	widened.beginF32(src.size());
+	bytesToFloat(src.data(), widened.f.data(), src.size());
+	return widened;
+}
 
 const VideoGraphRenderer::Frame& VideoGraphRenderer::renderBus(int busId, int width, int height) {
 	signal = false;
@@ -67,23 +59,14 @@ const VideoGraphRenderer::Frame& VideoGraphRenderer::renderBus(int busId, int wi
 
 	beginPass();
 	deepest = 0;
-	const Status status = renderNode(busId, width, height, 0, work);
+	const Frame* root = nullptr;
+	const Status status = renderNode(busId, width, height, 0, root);
 	readContended = status == Status::Contended;
-	if (delayJobCount > 0) {
-		// A Frame Delay was met. Its source may be this very picture (a loop), so keep the root as a finished tap
-		// for drawDelaySources() to reuse instead of drawing it again.
-		if (status == Status::Ok && memoPass[static_cast<size_t>(busId)] != passId) {
-			memo[static_cast<size_t>(busId)].copyFrom(work);
-			memoPass[static_cast<size_t>(busId)] = passId;
-			memoHeight[static_cast<size_t>(busId)] = deepest;
-		}
-		drawDelaySources(width, height);
-	}
+	if (delayJobCount > 0) drawDelaySources(width, height);
 	if (status == Status::Ok) {
-		// A picture leaves the graph as 8 bits (a float one is rounded here, half up). Swap instead of copy: work
-		// becomes scratch for the next pass.
-		work.ensureU8();
-		lastGood.swap(work);
+		// A private render ends its pass here. Keep a copy for cycle/contended reads.
+		lastGood.beginU8(root->count());
+		root->copyBytesTo(lastGood);
 		lastGoodBus = busId;
 		lastGoodWidth = width;
 		lastGoodHeight = height;
@@ -104,6 +87,7 @@ const VideoGraphRenderer::Frame& VideoGraphRenderer::renderBus(int busId, int wi
 
 void VideoGraphRenderer::beginPass() {
 	++passId;
+	profileChildren = 0.0;
 	passFloat = fullPrecision.load(std::memory_order_relaxed);
 	renderCounts.fill(0);
 	delayJobCount = 0;
@@ -118,32 +102,23 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderBusInPass(int busId, int wi
 		return Status::Empty;
 	}
 	deepest = 0;
-	memoizeRoots = true;
-	const Status status = renderNode(busId, width, height, 0, work);
+	const Frame* root = nullptr;
+	const Status status = renderNode(busId, width, height, 0, root);
 	readContended = status == Status::Contended;
-	memoizeRoots = false;
 	if (delayJobNext < delayJobCount) {
 		drawDelaySources(width, height);
 	}
 	if (status == Status::Ok) {
-		// Same swap renderBus() makes with lastGood: `out` takes the picture, work becomes scratch. A float picture
-		// is rounded to 8 bits once, here, straight into `out`, so the service's buffers never hold a float plane.
-		bool keptPlane = false;
-		if (work.isFloat()) {
-			out.beginU8(work.f.size());
-			floatToBytes(work.f.data(), out.data(), work.f.size());
-			if (keepFloatPlane) {
-				// Hand the float plane on as well: a swap, so there is no copy; `work` takes the old plane as scratch.
-				out.precise.swap(work.f);
-				keptPlane = true;
-			}
+		// The service owns an independent picture that may outlive this pass and renderer.
+		if (root->isFloat()) {
+			out.beginU8(root->f.size());
+			floatToBytes(root->f.data(), out.data(), root->f.size());
 		}
 		else {
-			out.swap(work);
+			out.copyFrom(*root);
 		}
-		if (!keptPlane) {
-			out.precise.clear();  // capacity stays; the render service frees it (RenderService::acquireBuffer)
-		}
+		if (keepFloatPlane && root->isFloat()) out.precise = root->f;
+		else out.precise.clear();
 		signal = true;
 	}
 	else if (status == Status::Cycle) {
@@ -152,12 +127,13 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderBusInPass(int busId, int wi
 	return status;
 }
 
-VideoGraphRenderer::Status VideoGraphRenderer::renderNode(int busId, int width, int height, int depth, Frame& out) {
+VideoGraphRenderer::Status VideoGraphRenderer::renderNode(int busId, int width, int height, int depth, const Frame*& result) {
+	result = nullptr;
 	if (depth > kMaxDepth) {
 		return Status::Cycle;
 	}
 
-	// Shared taps: a bus already finished in this pass is copied, not rendered again. Its stateful nodes
+	// Shared taps: borrow the completed picture for this pass. Its stateful nodes
 	// (Feedback, Freeze Frame, Scope Trace and the CRT beam nodes) therefore advance once per pass.
 	const bool inRange = busId >= 0 && busId <= kVideoBusCount;
 	if (inRange && memoPass[static_cast<size_t>(busId)] == passId && !onStack[static_cast<size_t>(busId)]) {
@@ -167,7 +143,7 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNode(int busId, int width, 
 			return Status::Cycle;
 		}
 		deepest = std::max(deepest, depth + memoHeight[index]);
-		out.copyFrom(memo[index]);
+		result = tap[index];
 		return Status::Ok;
 	}
 
@@ -184,16 +160,25 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNode(int busId, int width, 
 	onStack[static_cast<size_t>(busId)] = true;
 	const int outerDeepest = deepest;
 	deepest = depth;
-	const Status status = renderNodeBody(busId, node, width, height, depth, out);
+	const size_t index = static_cast<size_t>(busId);
+	using Clock = std::chrono::steady_clock;
+	const auto start = profileSink ? Clock::now() : Clock::time_point{};
+	const double outerTime = profileChildren;
+	profileChildren = 0.0;
+	const Status status = renderNodeBody(busId, node, width, height, depth, memo[index]);
+	if (profileSink) {
+		const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+		profileSink(busId, node.type, width, height, elapsed - profileChildren);
+		profileChildren = outerTime + elapsed;
+	}
 	const int height2 = deepest - depth;
 	deepest = std::max(outerDeepest, deepest);
 	onStack[static_cast<size_t>(busId)] = false;
 	++renderCounts[static_cast<size_t>(busId)];
-	// The top bus of renderBus() has no second tap in this pass, so it is not copied. A root of renderBusInPass()
-	// might be read by a later root, so it is.
-	if (status == Status::Ok && (depth > 0 || memoizeRoots)) {
-		const size_t index = static_cast<size_t>(busId);
-		memo[index].copyFrom(out);
+	if (status == Status::Ok) {
+		// A generator keeps its own output for feedback, so borrow that plane directly.
+		result = node.type == VideoBusNodeType::Generator ? &generatorEngines[index]->frame() : &memo[index];
+		tap[index] = result;
 		memoPass[index] = passId;
 		memoHeight[index] = height2;
 	}
@@ -208,22 +193,22 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNode(int busId, int width, 
 // `luma` is left null, and the caller runs its own code unchanged, when there is no modulation: no bus, the node's
 // own bus, an amount of zero, a bus that has no picture, or a picture of the wrong size. Cycles and contended reads propagate to the root. The buffer is shared by every node: it is filled after the nested draw is
 // finished and used before the caller returns, so no other node writes it in between.
-VideoGraphRenderer::Status VideoGraphRenderer::renderModulation(int ownBusId, int modBusId, float amount, int width, int height, int depth, int slot, const float*& luma) {
+VideoGraphRenderer::Status VideoGraphRenderer::renderModulation(int ownBusId, int modBusId, float amount, int width, int height, int depth, const float*& luma) {
 	luma = nullptr;
 	if (modBusId <= 0 || modBusId == ownBusId || !(std::fabs(amount) > 1e-6f)) {
 		return Status::Ok;
 	}
-	Frame& picture = scratch(depth, slot);
+	const Frame* picture = nullptr;
 	const Status status = renderNode(modBusId, width, height, depth + 1, picture);
 	if (status == Status::Cycle || status == Status::Contended) {
 		return status;
 	}
 	const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
-	if (status != Status::Ok || picture.count() != pixels * 4u) {
+	if (status != Status::Ok || picture->count() != pixels * 4u) {
 		return Status::Ok;
 	}
 	modLuma.resize(pixels);
-	withSource(picture, [&](auto src) {
+	withSource(*picture, [&](auto src) {
 		for (size_t p = 0; p < pixels; ++p) {
 			const size_t i = p * 4u;
 			modLuma[p] = clamp01((src[i + 0] * 0.2126f + src[i + 1] * 0.7152f + src[i + 2] * 0.0722f) / 255.f);
@@ -241,32 +226,17 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNodeBody(int busId, const V
 			generatorEngines[index] = std::make_unique<PreviewVideoEngine>();
 		}
 		PreviewVideoEngine& engine = *generatorEngines[index];
-		// A generator can be reached twice in one pass (e.g. both inputs of a Bus Mixer).
-		// Reuse its frame for that pass so it advances only once per render, and both paths agree.
-		if (generatorPass[index] != passId) {
-			// FM IN (Video Oscillator): a picture whose brightness bends oscillator A. Drawn first, through the normal walk.
-			const float* fmLuma = nullptr;
-			const Status modulation = renderModulation(busId, node.generator.fmBusId, node.generator.fmAmount, width, height, depth, 0, fmLuma);
-			if (modulation != Status::Ok) {
-				return modulation;
-			}
-			engine.render(width, height, node.generator, passFloat, fmLuma);
-		}
-		generatorPass[index] = passId;
-		if (engine.outputIsFloat()) {
-			out.beginF32(engine.outputF().size());
-			std::copy(engine.outputF().begin(), engine.outputF().end(), out.f.begin());
-			return Status::Ok;
-		}
-		const std::vector<unsigned char>& rendered = engine.output();
-		out.assign(rendered.begin(), rendered.end());
-		return rendered.empty() ? Status::Empty : Status::Ok;
+		const float* fmLuma = nullptr;
+		const Status modulation = renderModulation(busId, node.generator.fmBusId, node.generator.fmAmount, width, height, depth, fmLuma);
+		if (modulation != Status::Ok) return modulation;
+		engine.render(width, height, node.generator, passFloat, fmLuma);
+		return engine.frame().hasPixels() ? Status::Ok : Status::Empty;
 	}
 
 	case VideoBusNodeType::Ramps: {
 		// MOD IN: a picture whose brightness offsets layer A's phase.
 		const float* modLuma = nullptr;
-		const Status modulation = renderModulation(busId, node.ramps.modBusId, node.ramps.modAmount, width, height, depth, 0, modLuma);
+		const Status modulation = renderModulation(busId, node.ramps.modBusId, node.ramps.modAmount, width, height, depth, modLuma);
 		if (modulation != Status::Ok) {
 			return modulation;
 		}
@@ -331,27 +301,34 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNodeBody(int busId, const V
 	case VideoBusNodeType::Rotator:
 	case VideoBusNodeType::Focus:
 	case VideoBusNodeType::FreezeFrame: {
-		// Single-input processors: the source renders into this depth's scratch frame.
-		Frame& src = scratch(depth, 0);
-		const Status child = renderNode(node.sourceBusId, width, height, depth + 1, src);
-		if (child != Status::Ok) {
-			return child;
-		}
-		// A node that has not been converted to read through the frame helpers gets bytes (round half up).
-		if (!acceptsFloat(node.type)) {
-			src.ensureU8();
-		}
+		const Frame* input = nullptr;
+		const Status child = renderNode(node.sourceBusId, width, height, depth + 1, input);
+		if (child != Status::Ok) return child;
+		const Frame& src = *input;
 		// MOD IN (Color Lab, Keyer): a second picture whose brightness, at each pixel, offsets one control.
 		const float* modLuma = nullptr;
 		if (node.type == VideoBusNodeType::ColorLab || node.type == VideoBusNodeType::Keyer) {
 			const bool lab = node.type == VideoBusNodeType::ColorLab;
-			const Status modulation = renderModulation(busId, lab ? node.colorLab.modBusId : node.keyer.modBusId, lab ? node.colorLab.modAmount : node.keyer.modAmount, width, height, depth, 1, modLuma);
+			const Status modulation = renderModulation(busId, lab ? node.colorLab.modBusId : node.keyer.modBusId, lab ? node.colorLab.modAmount : node.keyer.modAmount, width, height, depth, modLuma);
 			if (modulation != Status::Ok) {
 				return modulation;
 			}
 		}
 		switch (node.type) {
-		case VideoBusNodeType::DeflectionYoke: renderDeflectionYokeFrame(busId, src, out, width, height, node.deflectionYoke); break;
+		case VideoBusNodeType::DeflectionYoke: {
+			// Resolve both before touching the shared map buffers. Either input
+			// can itself contain another Yoke, the main source or a delay.
+			const auto& y = node.deflectionYoke;
+			const Frame* maps[2] {};
+			for (int a = 0; a < 2; ++a) {
+				if (y.modBus[a] <= 0 || y.modBus[a] == busId || y.modAmount[a] == 0.f) continue;
+				const Status st = renderNode(y.modBus[a], width, height, depth + 1, maps[a]);
+				if (st == Status::Cycle || st == Status::Contended) return st;
+				if (st != Status::Ok) maps[a] = nullptr;
+			}
+			renderDeflectionYokeFrame(busId, src, out, width, height, y, maps);
+			break;
+		}
 		case VideoBusNodeType::LineField: renderLineFieldFrame(src, out, width, height, node.lineField); break;
 		case VideoBusNodeType::ColorLab: renderColorLabFrame(src, out, width, height, node.colorLab, modLuma); break;
 		case VideoBusNodeType::Colorizer: renderColorizerFrame(src, out, width, height, node.colorizer); break;
@@ -367,67 +344,52 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNodeBody(int busId, const V
 	}
 
 	case VideoBusNodeType::ScanProcessor: {
-		Frame& src = scratch(depth, 0);
+		const Frame* src = nullptr;
 		const Status child = renderNode(node.sourceBusId, width, height, depth + 1, src);
-		if (child != Status::Ok) {
-			return child;
-		}
-		// With "Full precision between modules" on, the picture (and the lift) are read as floats, unrounded. Off, bytes.
-		if (!passFloat) {
-			src.ensureU8();
-		}
-		// LIFT IN: a second picture that supplies the lift. Absent, empty or not rendering: the main picture lifts itself.
-		Frame* lift = nullptr;
+		if (child != Status::Ok) return child;
+		// No LIFT IN picture means the main picture lifts itself.
+		const Frame* lift = nullptr;
 		if (node.scanProcessor.liftBusId > 0) {
-			Frame& l = scratch(depth, 1);
-			const Status liftStatus = renderNode(node.scanProcessor.liftBusId, width, height, depth + 1, l);
-			if (liftStatus == Status::Cycle || liftStatus == Status::Contended) {
-				return liftStatus;
-			}
-			if (liftStatus == Status::Ok) {
-				if (!passFloat) {
-					l.ensureU8();
-				}
-				lift = &l;
-			}
+			const Status status = renderNode(node.scanProcessor.liftBusId, width, height, depth + 1, lift);
+			if (status == Status::Cycle || status == Status::Contended) return status;
 		}
-		renderScanProcessorFrame(busId, src, lift, out, width, height, node.scanProcessor);
+		renderScanProcessorFrame(busId, *src, lift, out, width, height, node.scanProcessor);
 		return Status::Ok;
 	}
 
 	case VideoBusNodeType::BusMixer: {
 		const BusMixerParams& mixer = node.busMixer;
-		Frame& a = scratch(depth, 0);
+		const Frame* a = nullptr;
 		const Status aStatus = renderNode(node.sourceBusId, width, height, depth + 1, a);
 		if (aStatus != Status::Ok) {
 			return aStatus;
 		}
 
 		// B absent (unpatched, empty or 0): the output is A alone.
-		Frame& b = scratch(depth, 1);
+		const Frame* b = nullptr;
 		const Status bStatus = mixer.busB > 0 ? renderNode(mixer.busB, width, height, depth + 1, b) : Status::Empty;
 		if (bStatus == Status::Cycle || bStatus == Status::Contended) {
 			return bStatus;
 		}
 		if (bStatus != Status::Ok) {
-			out.swap(a);
+			out.copyFrom(*a);
 			return Status::Ok;
 		}
 
 		const bool needMatte = mixer.matteBus > 0 && (mixer.mode == 6 || mixer.matteAmount > 0.0001f);
 		const Frame* matte = nullptr;
 		if (needMatte) {
-			Frame& m = scratch(depth, 2);
+			const Frame* m = nullptr;
 			const Status mStatus = renderNode(mixer.matteBus, width, height, depth + 1, m);
 			if (mStatus == Status::Cycle || mStatus == Status::Contended) {
 				return mStatus;
 			}
 			if (mStatus == Status::Ok) {
-				matte = &m;
+				matte = m;
 			}
 		}
 
-		renderBusMixerFrame(a, b, matte, out, width, height, mixer);
+		renderBusMixerFrame(*a, *b, matte, out, width, height, mixer);
 		return Status::Ok;
 	}
 
@@ -485,9 +447,7 @@ void VideoGraphRenderer::renderFrameDelayLeaf(const FrameDelayParams& p, Frame& 
 }
 
 void VideoGraphRenderer::drawDelaySources(int width, int height) {
-	const bool outerMemoize = memoizeRoots;
 	const int outerDeepest = deepest;
-	memoizeRoots = true;
 	// The list may grow while it is worked through: a source can hold other delays.
 	while (delayJobNext < delayJobCount) {
 		const DelayJob job = delayJobs[static_cast<size_t>(delayJobNext++)];
@@ -500,36 +460,20 @@ void VideoGraphRenderer::drawDelaySources(int width, int height) {
 		if (frameRingIsStored(p.ringSlotId, p.frameCounter)) {
 			continue;
 		}
-		const int source = job.sourceBusId;
-		if (source >= 0 && source <= kVideoBusCount && memoPass[static_cast<size_t>(source)] == passId && !onStack[static_cast<size_t>(source)]) {
-			// The pass has already drawn the source (it is a root, or something reached it). Store that picture.
-			const Frame& done = memo[static_cast<size_t>(source)];
-			if (done.isFloat() && floatFits) {
-				// The delay keeps the picture as floats too (full precision): rounding it to a byte at every store
-				// would stop a decaying loop at a grey it cannot leave.
-				frameRingPushFloatOnly(p.ringSlotId, p.frameCounter, done.f, width, height);
-			}
-			else if (done.isFloat()) {
-				// Over the memory budget: store the picture rounded half up.
-				done.copyBytesTo(delayBytes);
-				frameRingPush(p.ringSlotId, p.frameCounter, delayBytes, width, height);
-			}
-			else {
-				frameRingPush(p.ringSlotId, p.frameCounter, done, width, height);
-			}
-			continue;
-		}
 		deepest = 0;
-		if (renderNode(source, width, height, 0, delaySource) == Status::Ok) {
-			if (delaySource.isFloat() && floatFits) frameRingPushFloatOnly(p.ringSlotId, p.frameCounter, delaySource.f, width, height);
-			else if (delaySource.isFloat()) {
-				delaySource.copyBytesTo(delayBytes);
-				frameRingPush(p.ringSlotId, p.frameCounter, delayBytes, width, height);
-			}
-			else frameRingPush(p.ringSlotId, p.frameCounter, delaySource, width, height);
+		const Frame* done = nullptr;
+		if (renderNode(job.sourceBusId, width, height, 0, done) != Status::Ok) continue;
+		if (done->isFloat() && floatFits) {
+			frameRingPushFloatOnly(p.ringSlotId, p.frameCounter, done->f, width, height);
+		}
+		else if (done->isFloat()) {
+			done->copyBytesTo(delayBytes);
+			frameRingPush(p.ringSlotId, p.frameCounter, delayBytes, width, height);
+		}
+		else {
+			frameRingPush(p.ringSlotId, p.frameCounter, *done, width, height);
 		}
 	}
-	memoizeRoots = outerMemoize;
 	deepest = outerDeepest;
 }
 
@@ -581,7 +525,7 @@ void VideoGraphRenderer::prepare(Frame& frame, int width, int height) {
 	}
 }
 
-void VideoGraphRenderer::renderColorLabFrame(Frame& source, Frame& out, int width, int height, const ColorLabParams& params, const float* modLuma) {
+void VideoGraphRenderer::renderColorLabFrame(const Frame& source, Frame& out, int width, int height, const ColorLabParams& params, const float* modLuma) {
 	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 	beginOutput(out, byteCount);
 	const float mix = clamp01(params.mix);
@@ -643,7 +587,7 @@ void VideoGraphRenderer::renderColorLabFrame(Frame& source, Frame& out, int widt
 	});
 }
 
-void VideoGraphRenderer::renderKeyerFrame(Frame& source, Frame& out, int width, int height, const KeyerParams& params, const float* modLuma) {
+void VideoGraphRenderer::renderKeyerFrame(const Frame& source, Frame& out, int width, int height, const KeyerParams& params, const float* modLuma) {
 	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 	beginOutput(out, byteCount);
 	const float threshold = clamp01(params.threshold);
@@ -807,7 +751,7 @@ void VideoGraphRenderer::renderBusMixerFrame(const Frame& a, const Frame& b, con
 	}
 }
 
-void VideoGraphRenderer::renderWaveShaperFrame(Frame& source, Frame& out, int width, int height, const WaveShaperParams& params) {
+void VideoGraphRenderer::renderWaveShaperFrame(const Frame& source, Frame& out, int width, int height, const WaveShaperParams& params) {
 	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 	beginOutput(out, byteCount);
 	const float drive = std::clamp(params.drive, 0.f, 4.f);
@@ -875,7 +819,7 @@ void VideoGraphRenderer::renderWaveShaperFrame(Frame& source, Frame& out, int wi
 	});
 }
 
-void VideoGraphRenderer::renderFreezeFrame(Frame& source, Frame& out, int width, int height, const FreezeFrameParams& params) {
+void VideoGraphRenderer::renderFreezeFrame(const Frame& source, Frame& out, int width, int height, const FreezeFrameParams& params) {
 	// Clear first, then capture. A clear marks the current counter as handled, so the capture
 	// that was cleared is not taken again.
 	if (params.clear) {
@@ -896,7 +840,7 @@ void VideoGraphRenderer::renderFreezeFrame(Frame& source, Frame& out, int width,
 	const float blend = clamp01(params.blend);
 	const float amount = clamp01(hold * blend);
 	if (amount <= 0.0001f || !freezeFrameRead(params.freezeSlotId, frozenData)) {
-		out.swap(source);
+		out.copyFrom(source);
 		return;
 	}
 	// The held picture is bytes, or floats when it was captured in full precision. A byte pass that meets a float
@@ -945,15 +889,8 @@ bool VideoGraphRenderer::renderScopeTraceFrame(int busId, int width, int height,
 	BeamState& bs = beam[static_cast<size_t>(busId)];
 	if (!bs.energy.matches(width, height)) {
 		bs.energy.resize(width, height);
-		bs.display.clear();
-		bs.display.f.clear();
 		bs.hasBeam = false;
 	}
-	if (bs.pass == passId && bs.display.hasPixels()) {
-		out = bs.display;
-		return true;
-	}
-	bs.pass = passId;
 
 	// RESET on the module wipes the phosphor: the trail of earlier windows is dropped before the new
 	// one is drawn. Only a change of the serial clears, so steady state never clears. The stored
@@ -990,7 +927,6 @@ bool VideoGraphRenderer::renderScopeTraceFrame(int busId, int width, int height,
 	drawLine(out, width, height, 0.f, static_cast<float>(height - 1) * 0.5f, static_cast<float>(width - 1), static_cast<float>(height - 1) * 0.5f, 42, 62, 48, 0.24f, 1);
 	drawLine(out, width, height, static_cast<float>(width - 1) * 0.5f, 0.f, static_cast<float>(width - 1) * 0.5f, static_cast<float>(height - 1), 42, 62, 48, 0.24f, 1);
 
-	bs.display.copyFrom(out);  // the picture only; a large one is copied by the pool
 	return true;
 }
 
@@ -1224,6 +1160,22 @@ float sanitiseSignal(float value) {
 	return std::isfinite(value) ? std::clamp(value, -kWobbleSignalLimit, kWobbleSignalLimit) : 0.f;
 }
 
+// One range per 32 adjacent segments, including both end points. These bounds
+// only reject work. Surviving segments still deposit in the original order.
+constexpr int kStrokeBlock = 32;
+template <class Y>
+void boundStrokes(std::array<float, 2>* bounds, int segments, Y y) {
+	for (int begin = 0; begin < segments; begin += kStrokeBlock) {
+		const int end = std::min(begin + kStrokeBlock, segments);
+		float lo = y(begin), hi = lo;
+		for (int i = begin + 1; i <= end; ++i) {
+			lo = std::min(lo, y(i));
+			hi = std::max(hi, y(i));
+		}
+		bounds[begin / kStrokeBlock] = {lo, hi};
+	}
+}
+
 // Runs fn(begin, end) over [0, count) split into contiguous ranges, one per thread.
 template <typename Fn>
 void parallelRanges(int count, int threads, Fn fn) {
@@ -1239,7 +1191,7 @@ void parallelRanges(int count, int threads, Fn fn) {
 
 }  // namespace
 
-void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Frame& out, int width, int height, const DeflectionYokeParams& params) {
+void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& source, Frame& out, int width, int height, const DeflectionYokeParams& params, const Frame* const mod[2]) {
 	// Scan model (see docs/architecture.md, "DeflectionYoke"). The beam paints `lines` scanlines per field,
 	// top to bottom. Each scanline is a left-to-right sweep of `width` source cells. The field has
 	// NTSC-like timing (crt::fieldSeconds), so scanline k starts at (k + x / width) * line time, and
@@ -1248,24 +1200,22 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 	// is dimmer and a slow one brighter. Strokes are splatted with a Gaussian spot across the line.
 	// No raster signal yet: pass the source through.
 	const int lines = std::clamp(params.lines, crt::kMinLines, crt::kMaxLines);
-	if (!signalRingReadField(params.signalSlotId, wobbleSignal, lines) || !wobbleSignal.valid()) {
-		out.swap(source);
+	BeamState& bs = beam[static_cast<size_t>(busId)];
+	const bool detailed = params.drive.detailed();
+	const int slow = std::clamp(params.slow, 1, 128);
+	const auto* captured = bs.capture.read(params.signalSlotId, lines, slow, detailed || params.drive.beamInput, beamWindow);
+	if (!captured || !captured->valid()) {
+		out.copyFrom(source);
 		return;
 	}
-
-	BeamState& bs = beam[static_cast<size_t>(busId)];
+	const SignalWindow& wobbleSignal = *captured;
 	if (!bs.energy.matches(width, height)) {
 		bs.energy.resize(width, height);
-		bs.display.clear();
-		bs.display.f.clear();
 		bs.hasBeam = false;
 	}
-	if (bs.pass == passId && bs.display.hasPixels()) {
-		out = bs.display;
-		return;
-	}
-	bs.pass = passId;
-	bs.energy.decay(kWobblePersistMax * clamp01(finiteOr(params.persist, 0.f)));
+	const float retention = kWobblePersistMax * clamp01(finiteOr(params.persist, 0.f));
+	if (!bs.hasBeam) bs.lastExposure = -1.0;
+	crt::EnergyField& energy = beam_response::begin(bs.energy, beamDraw, params.beam, retention, bs.lastExposure);
 
 	const int N = lines;
 	const int W = width;
@@ -1289,14 +1239,22 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 	// Deflection and zoom over one field window. Table entry i is window sample i; the field begins
 	// `startFraction` of a sample after entry 0, on the video clock (src/video_clock.hpp), and a line is
 	// the clock's fractional number of samples long, so nothing here is fitted to a whole sample.
-	const vclock::Clock fieldClock(static_cast<double>(wobbleSignal.sampleRate), lines);
-	const double samplesPerLine = fieldClock.samplesPerLine();
-	const float fieldStart = static_cast<float>(wobbleSignal.startFraction);
-	const int tableLength = wobbleSignal.length;
-	std::vector<float> xTable(static_cast<size_t>(tableLength));
-	std::vector<float> yTable(static_cast<size_t>(tableLength));
-	std::vector<float> zTable(static_cast<size_t>(tableLength));
-	std::vector<float> sTable(static_cast<size_t>(tableLength));
+	const vclock::Clock fieldClock(static_cast<double>(wobbleSignal.sampleRate), lines, slow);
+	const double samplesPerLine = detailed ? yoke_drive::kSteps : fieldClock.samplesPerLine();
+	const float fieldStart = detailed ? 0.f : static_cast<float>(wobbleSignal.startFraction);
+	if (detailed) yoke_drive::build(coilSamples, wobbleSignal, lines, slow, params.drive);
+	else for (auto& table : coilSamples) table.resize(wobbleSignal.length);
+	const int tableLength = static_cast<int>(coilSamples[0].size());
+	auto beamLevel = [&](double line) {
+		if (!params.drive.beamInput) return 1.f;
+		const double pos = wobbleSignal.startFraction + line * fieldClock.samplesPerLine();
+		if (wobbleSignal.sampleAt(yoke_drive::kBlank, pos) > 0.5f) return 0.f;
+		return std::clamp(1.f + wobbleSignal.sampleAt(yoke_drive::kZ, pos), 0.f, 3.f);
+	};
+	auto& xTable = coilSamples[0];
+	auto& yTable = coilSamples[1];
+	auto& zTable = coilSamples[2];
+	auto& sTable = coilSamples[3];
 	float maxDx = 0.f;
 	float maxDy = 0.f;
 	float maxS = 0.f;
@@ -1304,16 +1262,49 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 	float zoomHi = 1.f;
 	for (int i = 0; i < tableLength; ++i) {
 		const size_t u = static_cast<size_t>(i);
-		xTable[u] = sanitiseSignal(wobbleSignal.sampleAt(kDeflectionYokeDeflectX, i));
-		yTable[u] = sanitiseSignal(wobbleSignal.sampleAt(kDeflectionYokeDeflectY, i));
-		zTable[u] = sanitiseSignal(wobbleSignal.sampleAt(kDeflectionYokeZoom, i));
-		sTable[u] = sanitiseSignal(wobbleSignal.sampleAt(kDeflectionYokeSCoil, i));
+		if (!detailed) {
+			xTable[u] = sanitiseSignal(wobbleSignal.sampleAt(kDeflectionYokeDeflectX, i));
+			yTable[u] = sanitiseSignal(wobbleSignal.sampleAt(kDeflectionYokeDeflectY, i));
+			zTable[u] = sanitiseSignal(wobbleSignal.sampleAt(kDeflectionYokeZoom, i));
+			sTable[u] = sanitiseSignal(wobbleSignal.sampleAt(kDeflectionYokeSCoil, i));
+		}
 		maxDx = std::max(maxDx, std::abs(xTable[u]));
 		maxDy = std::max(maxDy, std::abs(yTable[u]));
 		maxS = std::max(maxS, std::abs(sTable[u]));
 		const float zoom = std::clamp(1.f + zTable[u], kZoomMin, kZoomMax);
 		zoomLo = std::min(zoomLo, zoom);
 		zoomHi = std::max(zoomHi, zoom);
+	}
+	// Both maps live in the unbent screen coordinates. Sample luma at
+	// scanline centres, then average adjacent cells at each beam boundary.
+	for (int a = 0; a < 2; ++a) {
+		if (!mod[a]) continue;
+		auto& map = yokeMap[a];
+		map.resize(static_cast<size_t>(N) * (W + 1));
+		const float amount = std::clamp(params.modAmount[a], -1.f, 1.f);
+		(a == 0 ? maxDx : maxDy) += 0.5f * std::abs(amount);
+		withSource(*mod[a], [&](auto src) {
+			render_pool::parallelSpan(N, 4u, [&](size_t lo, size_t hi) {
+				for (size_t k = lo; k < hi; ++k) {
+					const float y = std::clamp((k + 0.5f) * pitch - 0.5f, 0.f, fh - 1.f);
+					const int j = static_cast<int>(y);
+					const auto r0 = static_cast<size_t>(j) * W * 4;
+					const auto r1 = static_cast<size_t>(std::min(j + 1, height - 1)) * W * 4;
+					auto luma = [&](size_t i) {
+						return (src[i] * 0.2126f + src[i + 1] * 0.7152f + src[i + 2] * 0.0722f) / 255.f;
+					};
+					float* row = map.data() + k * (W + 1);
+					float prev = 0.f;
+					for (int x = 0; x < W; ++x) {
+						const float b = luma(r0 + 4 * x);
+						const float v = amount * (b + (y - j) * (luma(r1 + 4 * x) - b) - 0.5f);
+						row[x] = x ? 0.5f * (prev + v) : v;
+						prev = v;
+					}
+					row[W] = prev;
+				}
+			});
+		});
 	}
 	// The S coil rotates the total deflection. A window with the coil silent is drawn the way it always
 	// was (no rotation arithmetic at all), so a patch that never touches the S coil renders as before.
@@ -1357,61 +1348,37 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 	// Colour of each scanline and cell: the average of the source rows its band covers, with the
 	// flips applied. A raster with more lines than rows samples one row per line.
 	wobbleColour.resize(static_cast<size_t>(N) * static_cast<size_t>(W) * 3u);  // every entry is written below
-	if (source.isFloat()) {
-		// Full precision: the same average over a float picture, summed in float (the level is not cut to a byte).
-		std::vector<float> sums(static_cast<size_t>(W) * 3u);
-		for (int k = 0; k < N; ++k) {
-			const int band = params.flipV ? N - 1 - k : k;
-			const int y0 = std::min(height - 1, band * height / N);
-			const int y1 = std::max(y0 + 1, std::min(height, (band + 1) * height / N));
-			std::fill(sums.begin(), sums.end(), 0.f);
-			for (int y = y0; y < y1; ++y) {
-				const float* row = &source.f[static_cast<size_t>(y) * static_cast<size_t>(W) * 4u];
+	// Even a 4096-row band of bytes sums exactly in float. Keep one line of sums
+	// per job and accumulate each column in source order in both precision modes.
+	const size_t stride = static_cast<size_t>(W) * 3u;
+	wobbleSums.resize(stride * threads);
+	withSource(source, [&](auto src) {
+		render_pool::parallelChunks(threads, [&](int job) {
+			float* sums = wobbleSums.data() + job * stride;
+			for (int k = N * job / threads; k < N * (job + 1) / threads; ++k) {
+				const int band = params.flipV ? N - 1 - k : k;
+				const int y0 = std::min(height - 1, band * height / N);
+				const int y1 = std::max(y0 + 1, std::min(height, (band + 1) * height / N));
+				std::fill_n(sums, stride, 0.f);
+				for (int y = y0; y < y1; ++y) {
+					const size_t base = static_cast<size_t>(y) * W * 4u;
+					for (int x = 0; x < W; ++x) {
+						for (int c = 0; c < 3; ++c) sums[x * 3 + c] += src[base + x * 4 + c];
+					}
+				}
+				const float inv = 1.f / (255.f * static_cast<float>(y1 - y0));
+				float* dst = wobbleColour.data() + k * stride;
 				for (int x = 0; x < W; ++x) {
-					float* s = &sums[static_cast<size_t>(x) * 3u];
-					s[0] += row[x * 4 + 0];
-					s[1] += row[x * 4 + 1];
-					s[2] += row[x * 4 + 2];
+					const int sx = params.flipH ? W - 1 - x : x;
+					for (int c = 0; c < 3; ++c) dst[x * 3 + c] = sums[sx * 3 + c] * inv;
+					if (params.drive.beamInput) {
+						const float level = beamLevel(k + (x + 0.5) / W);
+						for (int c = 0; c < 3; ++c) dst[x * 3 + c] *= level;
+					}
 				}
 			}
-			const float inv = 1.f / (255.f * static_cast<float>(y1 - y0));
-			float* dst = wobbleColour.data() + static_cast<size_t>(k) * static_cast<size_t>(W) * 3u;
-			for (int x = 0; x < W; ++x) {
-				const int sx = params.flipH ? W - 1 - x : x;
-				const float* s = &sums[static_cast<size_t>(sx) * 3u];
-				dst[x * 3 + 0] = s[0] * inv;
-				dst[x * 3 + 1] = s[1] * inv;
-				dst[x * 3 + 2] = s[2] * inv;
-			}
-		}
-	}
-	else {
-		std::vector<unsigned int> sums(static_cast<size_t>(W) * 3u);
-		for (int k = 0; k < N; ++k) {
-			const int band = params.flipV ? N - 1 - k : k;
-			const int y0 = std::min(height - 1, band * height / N);
-			const int y1 = std::max(y0 + 1, std::min(height, (band + 1) * height / N));
-			std::fill(sums.begin(), sums.end(), 0u);
-			for (int y = y0; y < y1; ++y) {
-				const unsigned char* row = &source[static_cast<size_t>(y) * static_cast<size_t>(W) * 4u];
-				for (int x = 0; x < W; ++x) {
-					unsigned int* s = &sums[static_cast<size_t>(x) * 3u];
-					s[0] += row[x * 4 + 0];
-					s[1] += row[x * 4 + 1];
-					s[2] += row[x * 4 + 2];
-				}
-			}
-			const float inv = 1.f / (255.f * static_cast<float>(y1 - y0));
-			float* dst = wobbleColour.data() + static_cast<size_t>(k) * static_cast<size_t>(W) * 3u;
-			for (int x = 0; x < W; ++x) {
-				const int sx = params.flipH ? W - 1 - x : x;
-				const unsigned int* s = &sums[static_cast<size_t>(sx) * 3u];
-				dst[x * 3 + 0] = static_cast<float>(s[0]) * inv;
-				dst[x * 3 + 1] = static_cast<float>(s[1]) * inv;
-				dst[x * 3 + 2] = static_cast<float>(s[2]) * inv;
-			}
-		}
-	}
+		});
+	});
 
 	// Phase 1: where the beam lands for each cell corner. Scanline s holds corners for x = -extraX
 	// to W + extraX. Scanline s - extraY is the real line k, and the edge extension uses the timing
@@ -1420,6 +1387,8 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 	const int Wc = W + 2 * extraX + 1;
 	wobbleCorners.resize(static_cast<size_t>(Ntot) * static_cast<size_t>(Wc));
 	wobbleBounds.resize(static_cast<size_t>(Ntot));
+	const int blocks = (Wc - 1 + kStrokeBlock - 1) / kStrokeBlock;
+	strokeBounds.resize(static_cast<size_t>(Ntot) * blocks);
 
 	// Coverage, for the brightness of a collapsed raster: a coarse grid over the screen, marked wherever a
 	// stroke passes. Only kept when a size is below 1; a full-size raster never touches it.
@@ -1447,7 +1416,7 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 	// The corner loop comes in two instantiations. A patch that uses neither the S coil nor a SIZE below 1
 	// runs the one that holds only the original arithmetic, so such a patch renders exactly as it always
 	// did, whatever the optimiser does with the general one.
-	auto landRows = [&](auto general, int sBegin, int sEnd) {
+	auto landRows = [&](auto general, int sBegin, int sEnd, auto maps) {
 		constexpr bool kGeneral = decltype(general)::value;
 		std::vector<unsigned char> seen;
 		if constexpr (kGeneral) {
@@ -1466,8 +1435,13 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 				const int x = c - extraX;
 				const float gx0 = static_cast<float>(x) / fw;
 				const float pos = static_cast<float>((static_cast<float>(kEdge) + gx0) * samplesPerLine) + fieldStart;
-				const float dx = tableAt(xTable, pos);
-				const float dy = tableAt(yTable, pos);
+				float dx = tableAt(xTable, pos);
+				float dy = tableAt(yTable, pos);
+				if constexpr (decltype(maps)::value) {
+					const size_t cell = static_cast<size_t>(kEdge) * (W + 1) + std::clamp(x, 0, W);
+					if (mod[0]) dx += yokeMap[0][cell];
+					if (mod[1]) dy += yokeMap[1][cell];
+				}
 				const float zoom = std::clamp(1.f + tableAt(zTable, pos), kZoomMin, kZoomMax);
 
 				// Static geometry on the landing position: twist and line curl, as before.
@@ -1518,6 +1492,8 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 				hi = std::max(hi, py);
 			}
 			wobbleBounds[static_cast<size_t>(s)] = {lo, hi};
+			boundStrokes(strokeBounds.data() + static_cast<size_t>(s) * blocks, Wc - 1,
+				[row](int i) { return row[i][1]; });
 			if constexpr (kGeneral) {
 				if (scaled) {
 					// Mark the cells this scanline's strokes pass through. A long stroke is sampled along its
@@ -1546,13 +1522,15 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 			}
 		}
 	};
+	// Keep the unmapped landing arithmetic in a separate instantiation. In a
+	// plugin build reassociating the displacement terms changes old pictures.
 	parallelRanges(Ntot, threads, [&](int sBegin, int sEnd) {
-		if (rotating || scaled) {
-			landRows(std::true_type {}, sBegin, sEnd);
-		}
-		else {
-			landRows(std::false_type {}, sBegin, sEnd);
-		}
+		auto land = [&](auto general) {
+			if (mod[0] || mod[1]) landRows(general, sBegin, sEnd, std::true_type {});
+			else landRows(general, sBegin, sEnd, std::false_type {});
+		};
+		if (rotating || scaled) land(std::true_type {});
+		else land(std::false_type {});
 	});
 
 	// Collapse brightness. depositPath gives every cell the same energy whatever its path, so a raster
@@ -1576,13 +1554,12 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 	const crt::BeamSpot spot(std::max(kMinSpotPx, spotFraction * pitch));
 	float gain = kWobbleGain * pitch;  // energy per cell at rest (one pixel of path), per unit colour
 	if (scaled) {
-		gain *= coverageGain;
+		gain *= params.compensation == 1.f ? coverageGain : 1.f + clamp01(params.compensation) * (coverageGain - 1.f);
 	}
 	const float pad = static_cast<float>(spot.reach()) + 1.f;
 	const float* colour = wobbleColour.data();
 	const std::array<float, 2>* corners = wobbleCorners.data();
 	const std::array<float, 2>* bounds = wobbleBounds.data();
-	crt::EnergyField& energy = bs.energy;
 	parallelRanges(height, threads > 1 ? threads * 4 : 1, [&](int bandY0, int bandY1) {
 		const float y0 = static_cast<float>(bandY0);
 		const float y1 = static_cast<float>(bandY1);
@@ -1602,58 +1579,74 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, Frame& source, Fra
 			}
 			for (int ky = kyLo; ky <= kyHi; ++ky) {
 				const float ty = static_cast<float>(ky) * fh;
-				for (int c = 0; c + 1 < Wc; ++c) {
-					const int x = c - extraX;
-					const float* rgb;
-					if (clampEdge) {
-						rgb = colour + (static_cast<size_t>(std::clamp(k, 0, N - 1)) * static_cast<size_t>(W) + static_cast<size_t>(std::clamp(x, 0, W - 1))) * 3u;
-					}
-					else {
-						if (x < 0 || x >= W) {
+				for (int block = 0; block < blocks; ++block) {
+					const auto& range = strokeBounds[static_cast<size_t>(s) * blocks + block];
+					if (range[1] + ty + pad < y0 || range[0] + ty - pad >= y1) continue;
+					const int first = block * kStrokeBlock;
+					const int end = std::min(first + kStrokeBlock, Wc - 1);
+					for (int c = first; c < end; ++c) {
+						const int x = c - extraX;
+						const float* rgb;
+						if (clampEdge) {
+							rgb = colour + (static_cast<size_t>(std::clamp(k, 0, N - 1)) * static_cast<size_t>(W) + static_cast<size_t>(std::clamp(x, 0, W - 1))) * 3u;
+						}
+						else {
+							if (x < 0 || x >= W) {
+								continue;
+							}
+							rgb = colour + (static_cast<size_t>(k) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+						}
+						if (rgb[0] <= 0.f && rgb[1] <= 0.f && rgb[2] <= 0.f) {
+							continue;  // black adds no energy
+						}
+						const std::array<float, 2>& a = corners[static_cast<size_t>(s) * static_cast<size_t>(Wc) + static_cast<size_t>(c)];
+						const std::array<float, 2>& b = corners[static_cast<size_t>(s) * static_cast<size_t>(Wc) + static_cast<size_t>(c) + 1u];
+						if (!wrap) {
+							// A stroke that misses this band adds nothing to it (the same test the wrap case makes below), so
+							// it is not walked once per band.
+							if (std::max(a[1], b[1]) + pad < y0 || std::min(a[1], b[1]) - pad >= y1) {
+								continue;
+							}
+							crt::depositPath(energy, spot, a[0], a[1], b[0], b[1], rgb, gain, bandY0, bandY1);
 							continue;
 						}
-						rgb = colour + (static_cast<size_t>(k) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
-					}
-					if (rgb[0] <= 0.f && rgb[1] <= 0.f && rgb[2] <= 0.f) {
-						continue;  // black adds no energy
-					}
-					const std::array<float, 2>& a = corners[static_cast<size_t>(s) * static_cast<size_t>(Wc) + static_cast<size_t>(c)];
-					const std::array<float, 2>& b = corners[static_cast<size_t>(s) * static_cast<size_t>(Wc) + static_cast<size_t>(c) + 1u];
-					if (!wrap) {
-						// A stroke that misses this band adds nothing to it (the same test the wrap case makes below), so
-						// it is not walked once per band.
-						if (std::max(a[1], b[1]) + pad < y0 || std::min(a[1], b[1]) - pad >= y1) {
+						// A stroke that misses this band at this repeat adds nothing to it. Skipping the call here
+						// costs nothing; depositPath would walk the whole path (up to 4096 steps) to find that out,
+						// once per repeat, which is what made a wildly deflected wrap frame take minutes.
+						const float minY = std::min(a[1], b[1]) + ty;
+						const float maxY = std::max(a[1], b[1]) + ty;
+						if (maxY + pad < y0 || minY - pad >= y1) {
 							continue;
 						}
-						crt::depositPath(energy, spot, a[0], a[1], b[0], b[1], rgb, gain, bandY0, bandY1);
-						continue;
-					}
-					// A stroke that misses this band at this repeat adds nothing to it. Skipping the call here
-					// costs nothing; depositPath would walk the whole path (up to 4096 steps) to find that out,
-					// once per repeat, which is what made a wildly deflected wrap frame take minutes.
-					const float minY = std::min(a[1], b[1]) + ty;
-					const float maxY = std::max(a[1], b[1]) + ty;
-					if (maxY + pad < y0 || minY - pad >= y1) {
-						continue;
-					}
-					const float minX = std::min(a[0], b[0]);
-					const float maxX = std::max(a[0], b[0]);
-					const int kxLo = static_cast<int>(std::ceil((-pad - maxX) / fw));
-					const int kxHi = static_cast<int>(std::ceil((fw + pad - minX) / fw)) - 1;
-					for (int kx = kxLo; kx <= kxHi; ++kx) {
-						const float tx = static_cast<float>(kx) * fw;
-						crt::depositPath(energy, spot, a[0] + tx, a[1] + ty, b[0] + tx, b[1] + ty, rgb, gain, bandY0, bandY1);
+						const float minX = std::min(a[0], b[0]);
+						const float maxX = std::max(a[0], b[0]);
+						const int kxLo = static_cast<int>(std::ceil((-pad - maxX) / fw));
+						const int kxHi = static_cast<int>(std::ceil((fw + pad - minX) / fw)) - 1;
+						for (int kx = kxLo; kx <= kxHi; ++kx) {
+							const float tx = static_cast<float>(kx) * fw;
+							crt::depositPath(energy, spot, a[0] + tx, a[1] + ty, b[0] + tx, b[1] + ty, rgb, gain, bandY0, bandY1);
+						}
 					}
 				}
 			}
 		}
 	});
 
-	// Glow and tone map: energy plus glow, through 1 - exp(-k E).
+	// Retrace is a dim white return from the last visible point of a
+	// sweep to the next start. The final return traverses the whole field.
+	if (params.retrace > 0.f) {
+		const float white[3] = {1.f, 1.f, 1.f};
+		for (int k = 0; k < N; ++k) {
+			const auto& a = corners[static_cast<size_t>(k + extraY) * Wc + extraX + W];
+			const auto& b = corners[static_cast<size_t>((k + 1) % N + extraY) * Wc + extraX];
+			const float level = gain * W * 0.18f * clamp01(params.retrace) * beamLevel(k + 1.0);
+			crt::depositPath(energy, spot, a[0], a[1], b[0], b[1], white, level, 0, height);
+		}
+	}
+	beam_response::finish(bs.energy, energy, params.beam, pitch, retention, wobbleSignal.audioSeconds, bs.lastExposure);
 	bs.hasBeam = true;
-	glow.compute(energy, std::clamp(finiteOr(params.glow, 0.f), 0.f, 2.f));
-	toneMapOutput(energy, kWobbleToneK, out, width, height);
-	bs.display.copyFrom(out);  // the picture only; a large one is copied by the pool
+	glow.compute(bs.energy, std::clamp(finiteOr(params.glow, 0.f), 0.f, 2.f));
+	toneMapOutput(bs.energy, kWobbleToneK, out, width, height);
 }
 
 namespace {
@@ -1665,7 +1658,6 @@ constexpr float kScanProcessorPersistMax = 0.9f;
 constexpr float kScanProcessorGain = 0.8f;
 constexpr float kScanProcessorToneK = 1.6f;
 // Spot sigma across the line, in units of the line pitch, with a floor in pixels.
-constexpr float kScanProcessorSpot = 0.22f;
 constexpr float kScanProcessorMinSpotPx = 0.3f;
 // Green/white phosphor for the monochrome beam.
 constexpr float kScanProcessorPhosphorR = 0.62f;
@@ -1674,29 +1666,27 @@ constexpr float kScanProcessorPhosphorB = 0.72f;
 
 }  // namespace
 
-void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Frame* liftSource, Frame& out, int width, int height, const ScanProcessorParams& params) {
+void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source, const Frame* liftSource, Frame& out, int width, int height, const ScanProcessorParams& params) {
 	// Model (see docs/architecture.md, "Scan Processor"). Each scanline is one continuous beam stroke across the
 	// source. For a point at ramp r along line k (line ramp L = (k + 0.5) / N):
 	//   x = hPos + hWidth (r + DEFLECT X)
 	//   y = vPos + vHeight (L + DEFLECT Y) - lumaGain x luma(r, L)
 	// Luma is the source averaged over the rows of the line's band and bilinear in x, so there are no steps.
 	// DEFLECT X, DEFLECT Y, BLANK and beam Z are read from the signal ring at each point's scan time, (k + r) x line time.
-	const int lines = std::clamp(params.lines, 16, 2048);
-	const bool haveSignal = signalRingReadField(params.signalSlotId, scanProcessorSignal, lines) && scanProcessorSignal.valid();
-
+	// Preserve the original fallback for out-of-range bus requests below the dial.
+	const int lines = params.lines < 8 ? 16 : std::min(params.lines, 2048);
+	const int slow = std::clamp(params.slow, 1, 128);
 	BeamState& bs = beam[static_cast<size_t>(busId)];
+	const SignalWindow* captured = bs.capture.read(params.signalSlotId, lines, slow, false, beamWindow);
+	const bool haveSignal = captured && captured->valid();
+	const SignalWindow& scanProcessorSignal = haveSignal ? *captured : beamWindow;
 	if (!bs.energy.matches(width, height)) {
 		bs.energy.resize(width, height);
-		bs.display.clear();
-		bs.display.f.clear();
 		bs.hasBeam = false;
 	}
-	if (bs.pass == passId && bs.display.hasPixels()) {
-		out = bs.display;
-		return;
-	}
-	bs.pass = passId;
-	bs.energy.decay(kScanProcessorPersistMax * clamp01(params.persist));
+	const float retention = kScanProcessorPersistMax * clamp01(params.persist);
+	if (!bs.hasBeam) bs.lastExposure = -1.0;
+	auto& accumulated = beam_response::begin(bs.energy, beamDraw, params.beam, retention, bs.lastExposure);
 
 	// Scan space: lines are rows and the sweep runs along columns. ROTATE 90 swaps the output axes at
 	// the end, so the beam stroke and its spot are always drawn across rows.
@@ -1706,7 +1696,13 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Fram
 	const float fsw = static_cast<float>(SW);
 	const float fsh = static_cast<float>(SH);
 	const float pitch = fsh / static_cast<float>(lines);
-	const crt::BeamSpot spot(std::max(kScanProcessorMinSpotPx, kScanProcessorSpot * pitch));
+	const auto& surface = params.view;
+	// The original row kernel is calibrated for the horizontal sweep. Use a
+	// round spot when a sweep can turn vertical, as on Scope Trace.
+	const bool round = surface.surface || surface.redirected();
+	const float sigma = std::max(kScanProcessorMinSpotPx, std::clamp(params.spot, 0.025f, 1.5f) * pitch);
+	const crt::BeamSpot spot(round ? std::min(3.f, sigma) : sigma,
+		round ? crt::BeamSpot::Shape::Round : crt::BeamSpot::Shape::Row);
 	const float gain = kScanProcessorGain * pitch * std::max(0.f, params.intensity);
 	const float zi = clamp01(params.zIntensity);
 	const bool colour = params.color;
@@ -1721,7 +1717,9 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Fram
 	const int P = S + 1;   // points per line
 	scanProcessorPoints.resize(static_cast<size_t>(lines) * static_cast<size_t>(P));
 	scanProcessorBounds.resize(static_cast<size_t>(lines));
-	const float lineSec = static_cast<float>(vclock::Clock(48000.0, lines).lineSeconds());  // the clock's line time; the rate does not enter it
+	const int blocks = (S + kStrokeBlock - 1) / kStrokeBlock;
+	strokeBounds.resize(static_cast<size_t>(lines) * blocks);
+	const float lineSec = static_cast<float>(vclock::Clock(48000.0, lines, slow).lineSeconds());  // the clock's line time; the rate does not enter it
 	const float bandH = static_cast<float>(height) / static_cast<float>(lines);
 	// LIFT IN picture, or null: then the main picture supplies the lift as well as the brightness and colour.
 	// Either picture may be bytes or floats (0..255 units); the pixel readers below follow its format.
@@ -1729,9 +1727,40 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Fram
 	const VideoFrame* liftPixels = (liftSource && liftSource->count() == source.count()) ? liftSource : nullptr;
 
 	// Phase 1: points for each line. Each thread keeps its own row buffer.
-	parallelRanges(lines, threads, [&](int kBegin, int kEnd) {
-		std::vector<float> row(static_cast<size_t>(width) * 4u);  // R, G, B, luma per source column
-		std::vector<float> liftRow(liftPixels ? static_cast<size_t>(width) * 4u : 0u);  // the LIFT IN picture, when patched
+	const bool extended = surface.active();
+	const bool testDepth = surface.hides();
+	const bool joinRays = surface.sweep == scan_surface::Rays;
+	const scan_surface::View view(surface, SW, SH);
+	if (extended) scanDepth.resize(static_cast<size_t>(lines) * P);
+	const auto picture = mixedSourceOf(source);
+	const auto heightMap = mixedSourceOf(liftPixels ? *liftPixels : source);
+
+	// In TRACE, read the image at the location visited by the sweep. In WRAP,
+	// the original image rows follow the sweep like a texture.
+	auto sampleAt = [width, height](MixedSource src, scan_surface::Path uv, float* rgba) {
+		const float x = std::clamp(uv.u * width - 0.5f, 0.f, static_cast<float>(width - 1));
+		const float y = std::clamp(uv.v * height - 0.5f, 0.f, static_cast<float>(height - 1));
+		const int ix = static_cast<int>(x), iy = static_cast<int>(y);
+		const size_t a = (static_cast<size_t>(iy) * width + ix) * 4;
+		const size_t b = ix + 1 < width ? a + 4 : a;
+		const size_t dy = iy + 1 < height ? static_cast<size_t>(width) * 4 : 0;
+		for (int c = 0; c < 3; ++c) {
+			const float top = src[a + c] + (x - ix) * (src[b + c] - src[a + c]);
+			const float bottom = src[a + dy + c] + (x - ix) * (src[b + dy + c] - src[a + dy + c]);
+			rgba[c] = (top + (y - iy) * (bottom - top)) / 255.f;
+		}
+		rgba[3] = 0.2126f * rgba[0] + 0.7152f * rgba[1] + 0.0722f * rgba[2];
+	};
+	// Choose once per band. TRACE goes straight to the source in two
+	// dimensions and needs neither the WRAP scanline buffers nor their fill.
+	enum Mapping { Original, Wrap, Trace };
+	auto buildRows = [&](auto mode, int kBegin, int kEnd) {
+		constexpr bool mapped = decltype(mode)::value != Original;
+		constexpr bool trace = decltype(mode)::value == Trace;
+		scan_surface::Profile profile;
+		if constexpr (mapped) profile.values.resize(P);
+		std::vector<float> row(trace ? 0u : static_cast<size_t>(width) * 4u);  // R, G, B, luma per source column
+		std::vector<float> liftRow(!trace && liftPixels ? static_cast<size_t>(width) * 4u : 0u);  // the LIFT IN picture, when patched
 		// Fills one row buffer (R, G, B, luma) for line k from a picture.
 		const auto fillRow = [&](const VideoFrame& frame, std::vector<float>& row, int k) {
 		withSource(frame, [&](auto px) {
@@ -1778,9 +1807,9 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Fram
 		});
 		};
 		for (int k = kBegin; k < kEnd; ++k) {
-			fillRow(pixels, row, k);
-			if (liftPixels) {
-				fillRow(*liftPixels, liftRow, k);
+			if constexpr (!trace) {
+				fillRow(pixels, row, k);
+				if (liftPixels) fillRow(*liftPixels, liftRow, k);
 			}
 			const float L = (static_cast<float>(k) + 0.5f) / static_cast<float>(lines);
 			ScanProcessorPoint* pts = &scanProcessorPoints[static_cast<size_t>(k) * static_cast<size_t>(P)];
@@ -1788,23 +1817,26 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Fram
 			float hi = -std::numeric_limits<float>::max();
 			for (int s = 0; s <= S; ++s) {
 				const float r = static_cast<float>(s) / static_cast<float>(S);
-				// Bilinear source sample at column r x width (pixel centres at x + 0.5).
-				const float fx = std::clamp(r * static_cast<float>(width) - 0.5f, 0.f, static_cast<float>(width - 1));
-				const int i0 = static_cast<int>(fx);
-				const int i1 = std::min(i0 + 1, width - 1);
-				const float fr = fx - static_cast<float>(i0);
-				const float* a = &row[static_cast<size_t>(i0) * 4u];
-				const float* b = &row[static_cast<size_t>(i1) * 4u];
 				float v[4];
-				for (int c = 0; c < 4; ++c) {
-					v[c] = a[c] + (b[c] - a[c]) * fr;
-				}
-				// The lift comes from the LIFT IN picture when there is one; brightness and colour stay with v.
-				float lift = v[3];
-				if (liftPixels) {
-					const float* la = &liftRow[static_cast<size_t>(i0) * 4u];
-					const float* lb = &liftRow[static_cast<size_t>(i1) * 4u];
-					lift = la[3] + (lb[3] - la[3]) * fr;
+				float lift;
+				if constexpr (!trace) {
+					// Bilinear source sample at column r x width (pixel centres at x + 0.5).
+					const float fx = std::clamp(r * static_cast<float>(width) - 0.5f, 0.f, static_cast<float>(width - 1));
+					const int i0 = static_cast<int>(fx);
+					const int i1 = std::min(i0 + 1, width - 1);
+					const float fr = fx - static_cast<float>(i0);
+					const float* a = &row[static_cast<size_t>(i0) * 4u];
+					const float* b = &row[static_cast<size_t>(i1) * 4u];
+					for (int c = 0; c < 4; ++c) {
+						v[c] = a[c] + (b[c] - a[c]) * fr;
+					}
+					// The lift comes from the LIFT IN picture when there is one; brightness and colour stay with v.
+					lift = v[3];
+					if (liftPixels) {
+						const float* la = &liftRow[static_cast<size_t>(i0) * 4u];
+						const float* lb = &liftRow[static_cast<size_t>(i1) * 4u];
+						lift = la[3] + (lb[3] - la[3]) * fr;
+					}
 				}
 
 				float dx = 0.f;
@@ -1812,18 +1844,37 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Fram
 				float blank = 0.f;
 				float beamZ = 0.f;
 				if (haveSignal) {
-					const float t = (static_cast<float>(k) + r) * lineSec;
+					const float sweepTime = mapped && surface.sweep == scan_surface::Alternating && (k & 1) ? 1.f - r : r;
+					const float t = (static_cast<float>(k) + sweepTime) * lineSec;
 					dx = scanProcessorSignal.valueAtScanTime(kScanProcessorDeflectX, t);
 					dy = scanProcessorSignal.valueAtScanTime(kScanProcessorDeflectY, t);
 					blank = scanProcessorSignal.valueAtScanTime(kScanProcessorBlank, t) > 0.5f ? 1.f : 0.f;
 					beamZ = scanProcessorSignal.valueAtScanTime(kScanProcessorZ, t);
 				}
 
-				const float xn = hPos + hWidth * (r + dx);
-				const float yn = vPos + vHeight * (L + dy) - lumaGain * lift;
 				ScanProcessorPoint& p = pts[s];
-				p.x = xn * fsw;
-				p.y = yn * fsh;
+				if constexpr (mapped) {
+					const auto uv = view.path(r, L, k, lines, dx, dy);
+					if constexpr (trace) {
+						sampleAt(picture, uv, v);
+						lift = v[3];
+						if (liftPixels) {
+							float value[4];
+							sampleAt(heightMap, uv, value);
+							lift = value[3];
+						}
+						if (uv.u < 0.f || uv.u > 1.f || uv.v < 0.f || uv.v > 1.f) blank = 1.f;
+					}
+					profile.values[s] = lift;
+					p.x = uv.u + (surface.sweep == scan_surface::XY ? 0.f : dx);
+					p.y = uv.v + (surface.sweep == scan_surface::XY ? 0.f : dy);
+				}
+				else {
+					const float xn = hPos + hWidth * (r + dx);
+					const float yn = vPos + vHeight * (L + dy) - lumaGain * lift;
+					p.x = xn * fsw;
+					p.y = yn * fsh;
+				}
 				// Z-INTENSITY: 1 + z (2 luma - 1), so a dark picture is dimmer and a bright one brighter.
 				// Beam Z scales the whole beam: 0 leaves it alone, -1 turns it off, +1 doubles it.
 				p.energy = blank > 0.5f ? 0.f : (1.f + zi * (2.f * v[3] - 1.f)) * std::max(0.f, 1.f + beamZ);
@@ -1837,11 +1888,34 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Fram
 					p.g = kScanProcessorPhosphorG;
 					p.b = kScanProcessorPhosphorB;
 				}
-				lo = std::min(lo, p.y);
-				hi = std::max(hi, p.y);
+				if constexpr (!mapped) {
+					lo = std::min(lo, p.y);
+					hi = std::max(hi, p.y);
+				}
+			}
+			if constexpr (mapped) {
+				profile.shape(surface);
+				float* z = scanDepth.data() + static_cast<size_t>(k) * P;
+				for (int s = 0; s <= S; ++s) {
+					auto& p = pts[s];
+					const auto q = view.project({p.x, p.y}, profile.values[s] * lumaGain, hWidth, vHeight, hPos, vPos);
+					p.x = q.x * fsw;
+					p.y = q.y * fsh;
+					z[s] = q.visible ? q.z : scan_surface::clipped;
+					if (!q.visible) p.energy = 0.f;
+					lo = std::min(lo, p.y);
+					hi = std::max(hi, p.y);
+				}
 			}
 			scanProcessorBounds[static_cast<size_t>(k)] = {lo, hi};
+			boundStrokes(strokeBounds.data() + static_cast<size_t>(k) * blocks, S,
+				[pts](int i) { return pts[i].y; });
 		}
+	};
+	parallelRanges(lines, threads, [&](int begin, int end) {
+		if (!extended) buildRows(std::integral_constant<Mapping, Original> {}, begin, end);
+		else if (surface.trace && surface.redirected()) buildRows(std::integral_constant<Mapping, Trace> {}, begin, end);
+		else buildRows(std::integral_constant<Mapping, Wrap> {}, begin, end);
 	});
 
 	// Phase 2: deposit. Each thread owns a band of scan rows, so no two threads write one pixel.
@@ -1850,6 +1924,28 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Fram
 	const ScanProcessorPoint* points = scanProcessorPoints.data();
 	const std::array<float, 2>* bounds = scanProcessorBounds.data();
 	crt::EnergyField& field = scanField;
+	if (testDepth) {
+		// Fill the surface between strokes for the visibility test only. Each
+		// band walks only the strips and short blocks that reach its rows.
+		scanVisibility.resize(SW, SH);
+		parallelRanges(SH, threads > 1 ? threads * 2 : 1, [&](int top, int bottom) {
+			scanVisibility.clearRows(top, bottom);
+			for (int k = 0; k < lines - (joinRays ? 0 : 1); ++k) {
+				const int next = (k + 1) % lines;
+				if (std::max(bounds[k][1], bounds[next][1]) < top ||
+					std::min(bounds[k][0], bounds[next][0]) >= bottom) continue;
+				const size_t a = static_cast<size_t>(k) * P, b = static_cast<size_t>(next) * P;
+				for (int j = 0; j < blocks; ++j) {
+					const auto& u = strokeBounds[static_cast<size_t>(k) * blocks + j];
+					const auto& v = strokeBounds[static_cast<size_t>(next) * blocks + j];
+					if (std::max(u[1], v[1]) < top || std::min(u[0], v[0]) >= bottom) continue;
+					const int first = j * kStrokeBlock;
+					scanVisibility.strip(points + a, points + b, scanDepth.data() + a, scanDepth.data() + b,
+						k, first, std::min(S, first + kStrokeBlock), top, bottom);
+				}
+			}
+		});
+	}
 	parallelRanges(SH, threads > 1 ? threads * 4 : 1, [&](int bandY0, int bandY1) {
 		const float y0 = static_cast<float>(bandY0);
 		const float y1 = static_cast<float>(bandY1);
@@ -1860,25 +1956,53 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Fram
 				continue;
 			}
 			const ScanProcessorPoint* pts = points + static_cast<size_t>(k) * static_cast<size_t>(P);
-			for (int s = 0; s < S; ++s) {
-				const ScanProcessorPoint& a = pts[s];
-				const ScanProcessorPoint& b = pts[s + 1];
-				const float e = 0.5f * (a.energy + b.energy);
-				if (e <= 0.f) {
-					continue;  // blanked: no energy
+			for (int block = 0; block < blocks; ++block) {
+				const auto& range = strokeBounds[static_cast<size_t>(k) * blocks + block];
+				if (range[1] + pad < y0 || range[0] - pad >= y1) continue;
+				const int first = block * kStrokeBlock;
+				const int end = std::min(first + kStrokeBlock, S);
+				for (int s = first; s < end; ++s) {
+					const ScanProcessorPoint& a = pts[s];
+					const ScanProcessorPoint& b = pts[s + 1];
+					const float e = 0.5f * (a.energy + b.energy);
+					if (e <= 0.f) {
+						continue;  // blanked: no energy
+					}
+					// A stroke that misses this band adds nothing to it; do not walk it once per band.
+					if (std::max(a.y, b.y) + static_cast<float>(pad) < y0 || std::min(a.y, b.y) - static_cast<float>(pad) >= y1) {
+						continue;
+					}
+					const float rgb[3] = {0.5f * (a.r + b.r), 0.5f * (a.g + b.g), 0.5f * (a.b + b.b)};
+					if (extended) {
+						const size_t index = static_cast<size_t>(k) * P + s;
+						const float z0 = scanDepth[index], z1 = scanDepth[index + 1];
+						if (z0 == scan_surface::clipped || z1 == scan_surface::clipped) continue;
+						if (testDepth) {
+							// Test long, steep strokes in pieces, sharing their energy.
+							const float dx = b.x - a.x, dy = b.y - a.y;
+							const int steps = std::clamp(static_cast<int>(std::ceil(std::max(std::abs(dx), std::abs(dy)) * 0.75f)), 1, 64);
+							for (int i = 0; i < steps; ++i) {
+								const float t = (i + 0.5f) / steps;
+								const bool behind = scanVisibility.occluded(a.x + dx * t, a.y + dy * t,
+									z0 + (z1 - z0) * t, k, lines, joinRays);
+								if (behind && surface.visibility == scan_surface::Hidden) continue;
+								const float amount = behind ? clamp01(surface.transmission) : 1.f;
+								const float u = static_cast<float>(i) / steps;
+								const float v = static_cast<float>(i + 1) / steps;
+								crt::depositPath(field, spot, a.x + dx * u, a.y + dy * u, a.x + dx * v, a.y + dy * v,
+									rgb, gain * e * amount / steps, bandY0, bandY1);
+							}
+							continue;
+						}
+					}
+					crt::depositPath(field, spot, a.x, a.y, b.x, b.y, rgb, gain * e, bandY0, bandY1);
 				}
-				// A stroke that misses this band adds nothing to it; do not walk it once per band.
-				if (std::max(a.y, b.y) + static_cast<float>(pad) < y0 || std::min(a.y, b.y) - static_cast<float>(pad) >= y1) {
-					continue;
-				}
-				const float rgb[3] = {0.5f * (a.r + b.r), 0.5f * (a.g + b.g), 0.5f * (a.b + b.b)};
-				crt::depositPath(field, spot, a.x, a.y, b.x, b.y, rgb, gain * e, bandY0, bandY1);
 			}
 		}
 	});
 
 	// Add the scan into the node's energy. A rotated scan is transposed: scan row = output column.
-	float* dst = bs.energy.data();
+	float* dst = accumulated.data();
 	const float* scan = scanField.data();
 	// Every float of the energy gets exactly one add, so the pieces can go to the pool in any order.
 	if (!rotate) {
@@ -1905,24 +2029,24 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, Frame& source, Fram
 		});
 	}
 
+	beam_response::finish(bs.energy, accumulated, params.beam, pitch, retention,
+		haveSignal ? scanProcessorSignal.audioSeconds : -1.0, bs.lastExposure);
 	bs.hasBeam = true;
 	glow.compute(bs.energy, std::clamp(params.glow, 0.f, 2.f));
 	toneMapOutput(bs.energy, kScanProcessorToneK, out, width, height);
-	bs.display.copyFrom(out);  // the picture only; a large one is copied by the pool
 }
 
-void VideoGraphRenderer::renderLineFieldFrame(Frame& source, Frame& out, int width, int height, const LineFieldParams& params) {
+void VideoGraphRenderer::renderLineFieldFrame(const Frame& source, Frame& out, int width, int height, const LineFieldParams& params) {
 	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 	const float mix = clamp01(params.mix);
 	if (mix <= 0.0001f) {
-		out.swap(source);
+		out.copyFrom(source);
 		return;
 	}
 	// Full precision: a float source is read as floats and the lines are drawn into a float picture (the line colours
 	// are not cut to bytes, and the blends are not rounded). A byte source with the setting on is read the same way.
 	const bool useFloat = passFloat || source.isFloat();
 	if (useFloat) {
-		source.ensureF32();
 		out.beginF32(byteCount);
 		std::fill(out.f.begin(), out.f.end(), 0.f);
 		for (size_t i = 3; i < out.f.size(); i += 4u) {
@@ -1937,7 +2061,7 @@ void VideoGraphRenderer::renderLineFieldFrame(Frame& source, Frame& out, int wid
 			out[i] = 255;
 		}
 	}
-	const float* sf = useFloat ? source.f.data() : nullptr;
+	const float* sf = useFloat ? floatInput(source).f.data() : nullptr;
 	// The same luma as lumaAt (clamped, Rec. 709), from either plane.
 	auto lumaOf = [&](int x, int y) -> float {
 		if (!sf) return lumaAt(source, width, height, x, y);
@@ -2253,7 +2377,7 @@ void VideoGraphRenderer::gradientTableF(const float hueIn[4], const float levelI
 	}
 }
 
-void VideoGraphRenderer::renderColorizerFrame(Frame& source, Frame& out, int width, int height, const ColorizerParams& params) {
+void VideoGraphRenderer::renderColorizerFrame(const Frame& source, Frame& out, int width, int height, const ColorizerParams& params) {
 	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 	beginOutput(out, byteCount);
 	GradientTableF table;
@@ -2324,7 +2448,7 @@ void VideoGraphRenderer::feedbackHistoryAsOutput(Frame& out, int width, int heig
 		else resampleIntoF(feedbackPrev.rgbaF, feedbackPrev.width, feedbackPrev.height, out.f, width, height);
 		return;
 	}
-	if (feedbackPrev.width == width && feedbackPrev.height == height) static_cast<std::vector<unsigned char>&>(out) = feedbackPrev.rgba;
+	if (feedbackPrev.width == width && feedbackPrev.height == height) out.assign(feedbackPrev.rgba.begin(), feedbackPrev.rgba.end());
 	else resampleInto(feedbackPrev.rgba, feedbackPrev.width, feedbackPrev.height, out, width, height);
 }
 
@@ -2332,12 +2456,12 @@ void VideoGraphRenderer::feedbackHistoryAsOutput(Frame& out, int width, int heig
 // float, writes a float picture and keeps a float-only history (as if "Fade trails fully to black" were on, but with
 // no byte plane); that setting overrides the module option for the pass. With the plugin setting off, the module
 // option means what it always did.
-void VideoGraphRenderer::renderFeedbackFrame(Frame& src, Frame& out, int width, int height, const FeedbackParams& p) {
+void VideoGraphRenderer::renderFeedbackFrame(const Frame& input, Frame& out, int width, int height, const FeedbackParams& p) {
 	frameRingClear(p.ringSlotId, p.clearCounter);
-	if (passFloat) src.ensureF32();
+	const Frame& src = passFloat ? floatInput(input) : input;
 	if (frameRingIsStored(p.ringSlotId, p.frameCounter)) {
 		if (!readFeedbackHistory(p.ringSlotId)) {
-			out.swap(src);
+			out.copyFrom(src);
 			return;
 		}
 		feedbackHistoryAsOutput(out, width, height);
@@ -2352,7 +2476,7 @@ void VideoGraphRenderer::renderFeedbackFrame(Frame& src, Frame& out, int width, 
 		if (!feedbackPrev.rgbaF.empty()) std::vector<float>().swap(feedbackPrev.rgbaF);
 	}
 	if (!readFeedbackHistory(p.ringSlotId)) {
-		out.swap(src);
+		out.copyFrom(src);
 		if (passFloat) {
 			frameRingPushFloatOnly(p.ringSlotId, p.frameCounter, out.f, width, height);
 		}
@@ -2414,6 +2538,8 @@ void VideoGraphRenderer::renderFeedbackFrame(Frame& src, Frame& out, int width, 
 				if (fade) {
 					if (inverseMapSource(map, width, height, static_cast<float>(x), static_cast<float>(y), sx, sy)) {
 						if (p.edge == static_cast<int>(InverseMapEdge::Wrap) && (sx > width - 1 || sy > height - 1)) {
+							sx = wrapSeam(sx, width);
+							sy = wrapSeam(sy, height);
 							const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
 							const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
 							const float tx = sx - x0, ty = sy - y0;
@@ -2428,6 +2554,8 @@ void VideoGraphRenderer::renderFeedbackFrame(Frame& src, Frame& out, int width, 
 				}
 				else if (inverseMapSource(map, width, height, static_cast<float>(x), static_cast<float>(y), sx, sy)) {
 					if (p.edge == static_cast<int>(InverseMapEdge::Wrap) && (sx > width - 1 || sy > height - 1)) {
+						sx = wrapSeam(sx, width);
+						sy = wrapSeam(sy, height);
 						// Interpolate across the wrap seam instead of sampling outside the frame.
 						const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
 						const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
@@ -2491,12 +2619,12 @@ void VideoGraphRenderer::renderFeedbackFrame(Frame& src, Frame& out, int width, 
 }
 
 // Focus (VRU-24): CONVERGE, then FOCUS and SMEAR, then SHARP, then MIX (see focus_filter.hpp). A control at its
-// zero costs nothing; with every control at zero, or MIX at 0, the source is swapped into the output untouched.
-void VideoGraphRenderer::renderFocusFrame(Frame& src, Frame& out, int width, int height, const FocusParams& params) {
+// zero costs nothing; with every control at zero, or MIX at 0, the output is the unchanged source.
+void VideoGraphRenderer::renderFocusFrame(const Frame& src, Frame& out, int width, int height, const FocusParams& params) {
 	namespace ff = focus_filter;
 	const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
 	if (src.count() != pixels * 4u || width < 1 || height < 1) {
-		out.swap(src);
+		out.copyFrom(src);
 		return;
 	}
 	const float mix = clamp01(params.mix);
@@ -2509,7 +2637,7 @@ void VideoGraphRenderer::renderFocusFrame(Frame& src, Frame& out, int width, int
 	const bool doSharp = sharp > 0.001f;
 	const bool doConverge = std::fabs(shiftPx) >= 0.01f;
 	if (mix <= 0.0005f || !(doFocus || doSmear || doSharp || doConverge)) {
-		out.swap(src);
+		out.copyFrom(src);
 		return;
 	}
 	// Full precision: the planes are float already, so the final cut to a byte is skipped and the picture is handed on
@@ -2530,15 +2658,30 @@ void VideoGraphRenderer::renderFocusFrame(Frame& src, Frame& out, int width, int
 	// The line pad is the largest window any pass here uses, plus its partial pixel.
 	const float maxReach = std::max({focusPx * 0.5f, smearPx * 0.5f, sharp > 0.f ? std::max(1.f, ff::kSharpRadiusFraction * static_cast<float>(width)) : 0.f}) + 3.f;
 	const size_t lineNeed = 3u * (static_cast<size_t>(width) + 2u * static_cast<size_t>(maxReach) + 8u);
-	if (focusLine.size() < lineNeed) focusLine.resize(lineNeed);
-	if (focusColumn.size() < static_cast<size_t>(width)) focusColumn.resize(static_cast<size_t>(width));
-	if (focusRowA.size() < 3u * static_cast<size_t>(width)) focusRowA.resize(3u * static_cast<size_t>(width));
-	if (focusRowB.size() < 3u * static_cast<size_t>(width)) focusRowB.resize(3u * static_cast<size_t>(width));
+	// Each horizontal job reuses its own padded lines for a band of rows.
+	const int jobs = std::min(render_pool::threadBudget() * 2, std::max(1, height / 8));
+	const size_t rowStride = lineNeed + 6u * width;
+	focusRows.resize(jobs * rowStride);
+	focusColumn.resize(3u * width);
 	float* A = focusPlanes[0].data();
 	float* B = focusPlanes[1].data();
 	float* C = doSharp ? focusPlanes[2].data() : nullptr;
-	float* line = focusLine.data();
-	float* column = focusColumn.data();
+	// A vertical job owns a disjoint strip for both passes. It always starts at the top,
+	// keeping the running sums bit-identical regardless of the number of workers.
+	auto vertical = [&](float* plane, const ff::Window& win) {
+		constexpr int stripWidth = 128;
+		const int strips = (width + stripWidth - 1) / stripWidth;
+		render_pool::parallelChunks(3 * strips, [&](int part) {
+			const int c = part / strips;
+			const int begin = (part % strips) * stripWidth;
+			const int end = std::min(width, begin + stripWidth);
+			float* data = plane + c * planeCount;
+			float* tmp = B + c * planeCount;
+			float* column = focusColumn.data() + c * width;
+			ff::boxColumnRange(data, tmp, width, height, win, column, begin, end);
+			ff::boxColumnRange(tmp, data, width, height, win, column, begin, end);
+		});
+	};
 
 	// 1. Row by row, while the row is still in cache: load a channel (red slid right and blue slid left for
 	// CONVERGE, linear between pixels), then FOCUS's sideways passes and SMEAR (sideways only), each two passes so
@@ -2548,106 +2691,115 @@ void VideoGraphRenderer::renderFocusFrame(Frame& src, Frame& out, int width, int
 	const ff::Window focusWin = ff::makeWindow(focusHalf, focusHalf);
 	const float smearHalf = smearPx * 0.5f;  // two passes, so the tail is about the stated length
 	const ff::Window smearWin = ff::makeWindow(smearHalf * ff::kSmearBehindShare, smearHalf * (1.f - ff::kSmearBehindShare));
-	float* rowA[3] = {focusRowA.data(), focusRowA.data() + width, focusRowA.data() + 2 * static_cast<size_t>(width)};
-	float* rowB[3] = {focusRowB.data(), focusRowB.data() + width, focusRowB.data() + 2 * static_cast<size_t>(width)};
-	const float* inA[3] = {rowA[0], rowA[1], rowA[2]};
-	const float* inB[3] = {rowB[0], rowB[1], rowB[2]};
 	withSource(src, [&](auto rd) {
-	for (int y = 0; y < height; ++y) {
-		const size_t rowBase = static_cast<size_t>(y) * width * 4u;
-		for (int c = 0; c < 3; ++c) {
-			if (doConverge && c != 1) {
-				const float shift = c == 0 ? -shiftPx : shiftPx;
-				for (int x = 0; x < width; ++x) {
-					const float at = std::clamp(static_cast<float>(x) + shift, 0.f, static_cast<float>(width - 1));
-					const int i0 = static_cast<int>(at);
-					const int i1 = std::min(i0 + 1, width - 1);
-					const float f = at - static_cast<float>(i0);
-					rowA[c][x] = rd[rowBase + i0 * 4 + c] * (1.f - f) + rd[rowBase + i1 * 4 + c] * f;
+		render_pool::parallelChunks(jobs, [&](int job) {
+			float* line = focusRows.data() + job * rowStride;
+			float* rows = line + lineNeed;
+			float* rowA[3] = {rows, rows + width, rows + 2 * width};
+			float* rowB[3] = {rows + 3 * width, rows + 4 * width, rows + 5 * width};
+			const float* inA[3] = {rowA[0], rowA[1], rowA[2]};
+			const float* inB[3] = {rowB[0], rowB[1], rowB[2]};
+			for (int y = job * height / jobs; y < (job + 1) * height / jobs; ++y) {
+				const size_t rowBase = static_cast<size_t>(y) * width * 4u;
+				for (int c = 0; c < 3; ++c) {
+					if (doConverge && c != 1) {
+						const float shift = c == 0 ? -shiftPx : shiftPx;
+						for (int x = 0; x < width; ++x) {
+							const float at = std::clamp(static_cast<float>(x) + shift, 0.f, static_cast<float>(width - 1));
+							const int i0 = static_cast<int>(at);
+							const int i1 = std::min(i0 + 1, width - 1);
+							const float f = at - static_cast<float>(i0);
+							rowA[c][x] = rd[rowBase + i0 * 4 + c] * (1.f - f) + rd[rowBase + i1 * 4 + c] * f;
+						}
+					}
+					else {
+						for (int x = 0; x < width; ++x) {
+							rowA[c][x] = rd[rowBase + x * 4 + c];
+						}
+					}
+				}
+				if (doFocus) {
+					ff::boxRow3(inA, rowB, width, focusWin, line);
+					ff::boxRow3(inB, rowA, width, focusWin, line);
+				}
+				if (doSmear) {
+					ff::boxRow3(inA, rowB, width, smearWin, line);
+					ff::boxRow3(inB, rowA, width, smearWin, line);
+				}
+				for (int c = 0; c < 3; ++c) {
+					std::copy(rowA[c], rowA[c] + width, A + c * planeCount + static_cast<size_t>(y) * width);
 				}
 			}
-			else {
-				for (int x = 0; x < width; ++x) {
-					rowA[c][x] = rd[rowBase + x * 4 + c];
-				}
-			}
-		}
-		if (doFocus) {
-			ff::boxRow3(inA, rowB, width, focusWin, line);
-			ff::boxRow3(inB, rowA, width, focusWin, line);
-		}
-		if (doSmear) {
-			ff::boxRow3(inA, rowB, width, smearWin, line);
-			ff::boxRow3(inB, rowA, width, smearWin, line);
-		}
-		for (int c = 0; c < 3; ++c) {
-			std::copy(rowA[c], rowA[c] + width, A + c * planeCount + static_cast<size_t>(y) * width);
-		}
-	}
+		});
 	});
 
 	// 2. FOCUS's up and down passes need whole planes.
-	if (doFocus) {
-		for (int c = 0; c < 3; ++c) {
-			ff::twiceColumns(A + c * planeCount, B + c * planeCount, width, height, focusWin, column);
-		}
-	}
+	if (doFocus) vertical(A, focusWin);
 
 	// 3. SHARP: unsharp mask. C is a small blur of the picture; the difference is added back.
 	if (doSharp) {
 		const float r = std::max(1.f, ff::kSharpRadiusFraction * static_cast<float>(width)) * 0.5f;
 		const ff::Window win = ff::makeWindow(r, r);
-		for (int y = 0; y < height; ++y) {
-			const size_t base = static_cast<size_t>(y) * width;
-			const float* inRows[3] = {A + base, A + planeCount + base, A + 2 * planeCount + base};
-			float* tmp[3] = {rowA[0], rowA[1], rowA[2]};
-			float* dst[3] = {C + base, C + planeCount + base, C + 2 * planeCount + base};
-			ff::boxRow3(inRows, tmp, width, win, line);
-			ff::boxRow3(inA, dst, width, win, line);
-		}
-		for (int c = 0; c < 3; ++c) {
-			ff::boxColumns(C + c * planeCount, B + c * planeCount, width, height, win, column);
-			ff::boxColumns(B + c * planeCount, C + c * planeCount, width, height, win, column);
-		}
+		render_pool::parallelChunks(jobs, [&](int job) {
+			float* line = focusRows.data() + job * rowStride;
+			float* rows = line + lineNeed;
+			float* tmp[3] = {rows, rows + width, rows + 2 * width};
+			const float* tmpIn[3] = {tmp[0], tmp[1], tmp[2]};
+			for (int y = job * height / jobs; y < (job + 1) * height / jobs; ++y) {
+				const size_t base = static_cast<size_t>(y) * width;
+				const float* inRows[3] = {A + base, A + planeCount + base, A + 2 * planeCount + base};
+				float* dst[3] = {C + base, C + planeCount + base, C + 2 * planeCount + base};
+				ff::boxRow3(inRows, tmp, width, win, line);
+				ff::boxRow3(tmpIn, dst, width, win, line);
+			}
+		});
+		vertical(C, win);
 	}
 
-	// 4. Mix with the untouched source and write bytes (or floats, with the setting on).
+	// 4. Pass the scalars by value so the SDK's fast maths uses the same grouping as
+	// the former whole-picture loop, including when SHARP and full precision are on.
 	const float amount = sharp * ff::kSharpMaxAmount;
 	withSource(src, [&](auto in) {
 		withDest<StoreRule::RoundHalfUp>(out, [&](auto dst) {
-			for (int y = 0; y < height; ++y) {
-				const size_t base = static_cast<size_t>(y) * width;
-				for (int ch = 0; ch < 3; ++ch) {
-					const float* a = A + ch * planeCount + base;
-					const float* d = doSharp ? C + ch * planeCount + base : nullptr;
-					for (int x = 0; x < width; ++x) {
-						float v = a[x];
-						if (d) v += amount * (v - d[x]);
-						const float dry = in[base * 4u + x * 4 + ch];
-						v = dry + (v - dry) * mix;
-						dst.put(base * 4u + x * 4 + ch, v);
+			render_pool::parallelSpan(height, 8u, [&](size_t begin, size_t end) {
+				auto combine = [](int begin, int end, int width, size_t planeCount, const float* A, const float* C,
+						bool doSharp, auto in, auto dst, float amount, float mix) {
+					for (int y = begin; y < end; ++y) {
+						const size_t base = static_cast<size_t>(y) * width;
+						for (int ch = 0; ch < 3; ++ch) {
+							const float* a = A + ch * planeCount + base;
+							const float* d = doSharp ? C + ch * planeCount + base : nullptr;
+							for (int x = 0; x < width; ++x) {
+								float v = a[x];
+								if (d) v += amount * (v - d[x]);
+								const float dry = in[base * 4u + x * 4 + ch];
+								v = dry + (v - dry) * mix;
+								dst.put(base * 4u + x * 4 + ch, v);
+							}
+						}
+						for (int x = 0; x < width; ++x) {
+							dst.put(base * 4u + x * 4 + 3, 255.f);
+						}
 					}
-				}
-				for (int x = 0; x < width; ++x) {
-					dst.put(base * 4u + x * 4 + 3, 255.f);
-				}
-			}
+				};
+				combine(begin, end, width, planeCount, A, C, doSharp, in, dst, amount, mix);
+			});
 		});
 	});
 }
 
-void VideoGraphRenderer::renderRotatorFrame(Frame& src, Frame& out, int width, int height, const RotatorParams& p) {
+void VideoGraphRenderer::renderRotatorFrame(const Frame& input, Frame& out, int width, int height, const RotatorParams& p) {
 	const int folds = std::clamp(p.folds, 1, 12);
 	const bool identity = std::abs(p.angle) < 1e-7f && std::abs(p.zoom - 1.f) < 1e-7f && p.offsetX == 0.f
 		&& p.offsetY == 0.f && folds == 1;
-	if (identity || !src.hasPixels()) {
-		out.swap(src);
+	if (identity || !input.hasPixels()) {
+		out.copyFrom(input);
 		return;
 	}
 	// Full precision: sample the float picture and write floats, nothing rounded between passes. A byte source is
-	// widened first (it is this node's own scratch copy).
-	const bool useFloat = passFloat || src.isFloat();
-	if (useFloat) src.ensureF32();
+	// widened first in a separate buffer.
+	const bool useFloat = passFloat || input.isFloat();
+	const Frame& src = useFloat ? floatInput(input) : input;
 	static constexpr InverseMapEdge kEdges[4] = {InverseMapEdge::Black, InverseMapEdge::Clamp, InverseMapEdge::Wrap, InverseMapEdge::Mirror};
 	const InverseMapEdge edge = kEdges[std::clamp(p.edge, 0, 3)];
 	InverseMap map = makeInverseMap(width, height, std::clamp(p.zoom, 0.05f, 20.f), p.angle, p.offsetX, p.offsetY, edge);
@@ -2689,6 +2841,8 @@ void VideoGraphRenderer::renderRotatorFrame(Frame& src, Frame& out, int width, i
 					float rgba[4] = {0.f, 0.f, 0.f, 255.f};
 					if (inverseMapSource(map, width, height, px, py, sx, sy)) {
 						if (edge == InverseMapEdge::Wrap && (sx > width - 1 || sy > height - 1)) {
+							sx = wrapSeam(sx, width);
+							sy = wrapSeam(sy, height);
 							const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
 							const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
 							const float tx = sx - x0, ty = sy - y0;
@@ -2727,6 +2881,8 @@ void VideoGraphRenderer::renderRotatorFrame(Frame& src, Frame& out, int width, i
 				unsigned char rgba[4] = {0, 0, 0, 255};
 				if (inverseMapSource(map, width, height, px, py, sx, sy)) {
 					if (edge == InverseMapEdge::Wrap && (sx > width - 1 || sy > height - 1)) {
+						sx = wrapSeam(sx, width);
+						sy = wrapSeam(sy, height);
 						// Interpolate across the repeat seam instead of sampling outside the frame.
 						const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
 						const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
@@ -2757,35 +2913,35 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderVideoMixerNode(const VideoM
 			if (p.inputBus[i] <= 0 || !(p.level[i] > 0.f)) {
 				continue;
 			}
-			Frame& slot = scratch(depth, i);
+			const Frame* slot = nullptr;
 			const Status status = renderNode(p.inputBus[i], width, height, depth + 1, slot);
 			if (status == Status::Cycle || status == Status::Contended) {
 				return status;
 			}
-			if (status == Status::Ok && slot.count() == byteCount) {
-				picture[i] = &slot;
+			if (status == Status::Ok && slot->count() == byteCount) {
+				picture[i] = slot;
 			}
 		}
 		const Frame* keyFrame = nullptr;
 		const Frame* matteFrame = nullptr;
 		if (p.keyOn && p.keyBus > 0) {
-			Frame& slot = scratch(depth, 4);
+			const Frame* slot = nullptr;
 			const Status status = renderNode(p.keyBus, width, height, depth + 1, slot);
 			if (status == Status::Cycle || status == Status::Contended) {
 				return status;
 			}
-			if (status == Status::Ok && slot.count() == byteCount) {
-				keyFrame = &slot;
+			if (status == Status::Ok && slot->count() == byteCount) {
+				keyFrame = slot;
 			}
 		}
 		if (p.keyOn && p.matteBus > 0) {
-			Frame& slot = scratch(depth, 5);
+			const Frame* slot = nullptr;
 			const Status status = renderNode(p.matteBus, width, height, depth + 1, slot);
 			if (status == Status::Cycle || status == Status::Contended) {
 				return status;
 			}
-			if (status == Status::Ok && slot.count() == byteCount) {
-				matteFrame = &slot;
+			if (status == Status::Ok && slot->count() == byteCount) {
+				matteFrame = slot;
 			}
 		}
 		renderVideoMixerFrame(nullptr, nullptr, nullptr, keyFrame, matteFrame, out, width, height, p, picture);
@@ -2816,14 +2972,14 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderVideoMixerNode(const VideoM
 			frame[role] = frame[same];
 			continue;
 		}
-		Frame& slot = scratch(depth, role);
+		const Frame* slot = nullptr;
 		const Status status = renderNode(bus[role], width, height, depth + 1, slot);
 		if (status == Status::Cycle || status == Status::Contended) {
 			return status;
 		}
 		// An absent or empty picture reads as black (and an empty matte as "nothing in MATTE").
-		if (status == Status::Ok && slot.count() == byteCount) {
-			frame[role] = &slot;
+		if (status == Status::Ok && slot->count() == byteCount) {
+			frame[role] = slot;
 		}
 	}
 	renderVideoMixerFrame(frame[0], frame[1], frame[2], frame[3], frame[4], out, width, height, p);

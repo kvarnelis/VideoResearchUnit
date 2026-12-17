@@ -1,0 +1,277 @@
+{
+  "version": "2.6.6",
+  "zoom": 1.0,
+  "gridOffset": [
+    0.0,
+    0.0
+  ],
+  "modules": [
+    {
+      "id": 1,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoOsc",
+      "version": "2.7.0",
+      "params": [
+        {
+          "id": 4,
+          "value": 5
+        }
+      ],
+      "pos": [
+        0,
+        0
+      ]
+    },
+    {
+      "id": 2,
+      "plugin": "VideoResearchUnit",
+      "model": "Shapes",
+      "version": "2.7.0",
+      "params": [
+        {
+          "id": 0,
+          "value": 5
+        },
+        {
+          "id": 1,
+          "value": 0.45
+        },
+        {
+          "id": 2,
+          "value": 0.25
+        },
+        {
+          "id": 3,
+          "value": 0.4
+        },
+        {
+          "id": 12,
+          "value": 0.82
+        }
+      ],
+      "pos": [
+        29,
+        0
+      ]
+    },
+    {
+      "id": 3,
+      "plugin": "VideoResearchUnit",
+      "model": "FrameDelay",
+      "version": "2.7.0",
+      "params": [
+        {
+          "id": 0,
+          "value": 3
+        }
+      ],
+      "pos": [
+        43,
+        0
+      ]
+    },
+    {
+      "id": 4,
+      "plugin": "VideoResearchUnit",
+      "model": "DeflectionYoke",
+      "version": "2.7.0",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.2
+        },
+        {
+          "id": 1,
+          "value": 0.16
+        },
+        {
+          "id": 2,
+          "value": 0.82
+        },
+        {
+          "id": 13,
+          "value": 2
+        },
+        {
+          "id": 14,
+          "value": 180
+        },
+        {
+          "id": 15,
+          "value": 0.2
+        },
+        {
+          "id": 17,
+          "value": 0.47
+        },
+        {
+          "id": 18,
+          "value": 0.34
+        },
+        {
+          "id": 19,
+          "value": 0.31
+        },
+        {
+          "id": 21,
+          "value": 0.64
+        },
+        {
+          "id": 22,
+          "value": 0.65
+        },
+        {
+          "id": 28,
+          "value": 1
+        },
+        {
+          "id": 29,
+          "value": 2
+        },
+        {
+          "id": 31,
+          "value": 1
+        },
+        {
+          "id": 32,
+          "value": 1
+        },
+        {
+          "id": 33,
+          "value": 1
+        },
+        {
+          "id": 35,
+          "value": 2
+        },
+        {
+          "id": 37,
+          "value": 0.075
+        },
+        {
+          "id": 42,
+          "value": 0.095
+        },
+        {
+          "id": 43,
+          "value": -0.022
+        },
+        {
+          "id": 44,
+          "value": 0.26
+        },
+        {
+          "id": 45,
+          "value": 0.34
+        },
+        {
+          "id": 53,
+          "value": -0.0025
+        },
+        {
+          "id": 55,
+          "value": 0.003
+        },
+        {
+          "id": 56,
+          "value": 1
+        },
+        {
+          "id": 57,
+          "value": 1.0
+        },
+        {
+          "id": 59,
+          "value": -0.6
+        }
+      ],
+      "pos": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": 5,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.7.0",
+      "params": [],
+      "pos": [
+        37,
+        1
+      ]
+    },
+    {
+      "id": 6,
+      "plugin": "Core",
+      "model": "Notes",
+      "version": "2.6.6",
+      "params": [],
+      "pos": [
+        50,
+        0
+      ],
+      "data": {
+        "text": "H and S follow the field. V makes two cycles on each line. Turn V DRIFT to zero to stop its slow roll.\nOn V REF, choose FIELD instead of LINE. Change the ratio below it. A cable in V IN replaces that oscillator.\nShapes bends X. Y gets a small push from the last picture through Frame Delay. Turn Y AMT to zero to see the difference.\nThe Display lets you compare A, the bent grid, with B, the original, and C, the shape."
+      }
+    }
+  ],
+  "cables": [
+    {
+      "id": 1,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 4,
+      "inputId": 0,
+      "color": "#8b4ade"
+    },
+    {
+      "id": 2,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 4,
+      "inputId": 29,
+      "color": "#ffb437"
+    },
+    {
+      "id": 3,
+      "outputModuleId": 4,
+      "outputId": 0,
+      "inputModuleId": 3,
+      "inputId": 0,
+      "color": "#f3374b"
+    },
+    {
+      "id": 4,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 4,
+      "inputId": 30,
+      "color": "#00b56e"
+    },
+    {
+      "id": 5,
+      "outputModuleId": 4,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 0,
+      "color": "#3695ef"
+    },
+    {
+      "id": 6,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 1,
+      "color": "#8b4ade"
+    },
+    {
+      "id": 7,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 2,
+      "color": "#ffb437"
+    }
+  ]
+}

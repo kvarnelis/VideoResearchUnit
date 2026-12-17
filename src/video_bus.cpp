@@ -7,19 +7,64 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstddef>
 #include <type_traits>
 
 namespace {
-static_assert(std::is_trivially_copyable<VideoBusNode>::value, "VideoBusNode is copied through the seqlock");
+static_assert(std::is_trivially_copyable_v<VideoBusNode> && std::is_standard_layout_v<VideoBusNode>);
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "the audio writer needs lock-free 64-bit stores");
 
 constexpr size_t kPayloadWords = (sizeof(VideoBusNode) + sizeof(uint64_t) - 1) / sizeof(uint64_t);
 constexpr int kMaxReadAttempts = 256;
+
+// Only one node type is active on a bus. Its tag and source (or Scope Trace slot)
+// fit in one atomic word. The remaining words contain just that type's controls.
+// This keeps new video effects from increasing every module's audio-thread work.
+struct Header {
+	VideoBusNodeType type;
+	int source;
+};
+static_assert(sizeof(Header) == sizeof(uint64_t));
+
+struct Payload {
+	size_t offset;
+	size_t bytes;
+	constexpr size_t words() const { return (bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t); }
+};
+
+constexpr Payload payloadFor(VideoBusNodeType type) {
+	switch (type) {
+	case VideoBusNodeType::Generator: return {offsetof(VideoBusNode, generator), sizeof(VideoBusNode::generator)};
+	case VideoBusNodeType::DeflectionYoke: return {offsetof(VideoBusNode, deflectionYoke), sizeof(VideoBusNode::deflectionYoke)};
+	case VideoBusNodeType::LineField: return {offsetof(VideoBusNode, lineField), sizeof(VideoBusNode::lineField)};
+	case VideoBusNodeType::ExternalFrame: return {offsetof(VideoBusNode, externalFrameId), sizeof(VideoBusNode::externalFrameId)};
+	case VideoBusNodeType::ScopeTrace: return {offsetof(VideoBusNode, scopeTrace), sizeof(VideoBusNode::scopeTrace)};
+	case VideoBusNodeType::ColorLab: return {offsetof(VideoBusNode, colorLab), sizeof(VideoBusNode::colorLab)};
+	case VideoBusNodeType::Keyer: return {offsetof(VideoBusNode, keyer), sizeof(VideoBusNode::keyer)};
+	case VideoBusNodeType::BusMixer: return {offsetof(VideoBusNode, busMixer), sizeof(VideoBusNode::busMixer)};
+	case VideoBusNodeType::WaveShaper: return {offsetof(VideoBusNode, waveShaper), sizeof(VideoBusNode::waveShaper)};
+	case VideoBusNodeType::FreezeFrame: return {offsetof(VideoBusNode, freezeFrame), sizeof(VideoBusNode::freezeFrame)};
+	case VideoBusNodeType::ScanProcessor: return {offsetof(VideoBusNode, scanProcessor), sizeof(VideoBusNode::scanProcessor)};
+	case VideoBusNodeType::Colorizer: return {offsetof(VideoBusNode, colorizer), sizeof(VideoBusNode::colorizer)};
+	case VideoBusNodeType::Ramps: return {offsetof(VideoBusNode, ramps), sizeof(VideoBusNode::ramps)};
+	case VideoBusNodeType::Feedback: return {offsetof(VideoBusNode, feedback), sizeof(VideoBusNode::feedback)};
+	case VideoBusNodeType::Focus: return {offsetof(VideoBusNode, focus), sizeof(VideoBusNode::focus)};
+	case VideoBusNodeType::FrameDelay: return {offsetof(VideoBusNode, frameDelay), sizeof(VideoBusNode::frameDelay)};
+	case VideoBusNodeType::Rotator: return {offsetof(VideoBusNode, rotator), sizeof(VideoBusNode::rotator)};
+	case VideoBusNodeType::Shapes: return {offsetof(VideoBusNode, shapes), sizeof(VideoBusNode::shapes)};
+	case VideoBusNodeType::VideoMixer: return {offsetof(VideoBusNode, videoMixer), sizeof(VideoBusNode::videoMixer)};
+	case VideoBusNodeType::Raster: return {offsetof(VideoBusNode, raster), sizeof(VideoBusNode::raster)};
+	case VideoBusNodeType::Empty: return {};
+	}
+	return {};
+}
 
 // Seqlock: the writer makes sequence odd, writes the payload, then makes it even again.
 // A reader retries when it sees an odd sequence or a sequence that changed while it copied.
 // Payload words are atomics accessed with relaxed ordering, so there is no data race.
 struct BusSlot {
 	std::atomic<uint32_t> sequence {0};
+	std::atomic<uint64_t> header {0};
 	std::array<std::atomic<uint64_t>, kPayloadWords> words {};
 	// Cheap "is this bus occupied" flag for the audio thread. Written after each commit.
 	std::atomic<bool> occupied {false};
@@ -33,118 +78,77 @@ bool validBusId(int busId) {
 	return busId >= 1 && busId <= kVideoBusCount;
 }
 
-void commitNode(int busId, const VideoBusNode& node) {
-	if (!validBusId(busId)) {
-		return;
-	}
-
-	uint64_t local[kPayloadWords] = {};
-	std::memcpy(local, &node, sizeof(VideoBusNode));
+template <VideoBusNodeType Type, typename T>
+void commitNode(int busId, int source, const T& params) {
+	if (!validBusId(busId)) return;
+	constexpr Payload payload = payloadFor(Type);
+	static_assert(Type == VideoBusNodeType::Empty || (payload.bytes == sizeof(T) && std::is_trivially_copyable_v<T>));
+	const Header header{Type, source};
+	uint64_t tag;
+	std::memcpy(&tag, &header, sizeof(tag));
+	std::array<uint64_t, payload.words()> local {};
+	if constexpr (payload.bytes > 0) std::memcpy(local.data(), &params, payload.bytes);
 
 	BusSlot& slot = buses[static_cast<size_t>(busId - 1)];
 	const uint32_t sequence = slot.sequence.load(std::memory_order_relaxed);
 	slot.sequence.store(sequence + 1u, std::memory_order_relaxed);
 	std::atomic_thread_fence(std::memory_order_release);
-	for (size_t i = 0; i < kPayloadWords; ++i) {
+	slot.header.store(tag, std::memory_order_relaxed);
+	for (size_t i = 0; i < local.size(); ++i) {
 		slot.words[i].store(local[i], std::memory_order_relaxed);
 	}
 	slot.sequence.store(sequence + 2u, std::memory_order_release);
-	slot.occupied.store(node.type != VideoBusNodeType::Empty, std::memory_order_release);
+	slot.occupied.store(Type != VideoBusNodeType::Empty, std::memory_order_release);
 }
 
-void publishGenerator(int busId, const VideoParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::Generator;
-	node.generator = params;
-	commitNode(busId, node);
-}
 }
 
 void videoBusPublish(int busId, const VideoParams& params) {
-	publishGenerator(busId, params);
+	commitNode<VideoBusNodeType::Generator>(busId, 0, params);
 }
 
 void videoBusPublishDeflectionYoke(int busId, int sourceBusId, const DeflectionYokeParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::DeflectionYoke;
-	node.sourceBusId = sourceBusId;
-	node.deflectionYoke = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::DeflectionYoke>(busId, sourceBusId, params);
 }
 
 void videoBusPublishLineField(int busId, int sourceBusId, const LineFieldParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::LineField;
-	node.sourceBusId = sourceBusId;
-	node.lineField = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::LineField>(busId, sourceBusId, params);
 }
 
 void videoBusPublishExternalFrame(int busId, int externalFrameId) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::ExternalFrame;
-	node.externalFrameId = externalFrameId;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::ExternalFrame>(busId, 0, externalFrameId);
 }
 
 void videoBusPublishScopeTrace(int busId, int scopeTraceSlotId, const ScopeTraceParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::ScopeTrace;
-	node.scopeTraceSlotId = scopeTraceSlotId;
-	node.scopeTrace = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::ScopeTrace>(busId, scopeTraceSlotId, params);
 }
 
 void videoBusPublishColorLab(int busId, int sourceBusId, const ColorLabParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::ColorLab;
-	node.sourceBusId = sourceBusId;
-	node.colorLab = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::ColorLab>(busId, sourceBusId, params);
 }
 
 void videoBusPublishKeyer(int busId, int sourceBusId, const KeyerParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::Keyer;
-	node.sourceBusId = sourceBusId;
-	node.keyer = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::Keyer>(busId, sourceBusId, params);
 }
 
 void videoBusPublishBusMixer(int busId, int sourceBusId, const BusMixerParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::BusMixer;
-	node.sourceBusId = sourceBusId;
-	node.busMixer = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::BusMixer>(busId, sourceBusId, params);
 }
 
 void videoBusPublishWaveShaper(int busId, int sourceBusId, const WaveShaperParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::WaveShaper;
-	node.sourceBusId = sourceBusId;
-	node.waveShaper = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::WaveShaper>(busId, sourceBusId, params);
 }
 
 void videoBusPublishFreezeFrame(int busId, int sourceBusId, const FreezeFrameParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::FreezeFrame;
-	node.sourceBusId = sourceBusId;
-	node.freezeFrame = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::FreezeFrame>(busId, sourceBusId, params);
 }
 
 void videoBusPublishScanProcessor(int busId, int sourceBusId, const ScanProcessorParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::ScanProcessor;
-	node.sourceBusId = sourceBusId;
-	node.scanProcessor = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::ScanProcessor>(busId, sourceBusId, params);
 }
 
 void videoBusClear(int busId) {
-	commitNode(busId, VideoBusNode {});
+	commitNode<VideoBusNodeType::Empty>(busId, 0, nullptr);
 }
 
 bool videoBusReadNode(int busId, VideoBusNode& node, bool* contended) {
@@ -162,12 +166,22 @@ bool videoBusReadNode(int busId, VideoBusNode& node, bool* contended) {
 		if (before & 1u) {
 			continue;
 		}
-		for (size_t i = 0; i < kPayloadWords; ++i) {
+		// A racing tag is still a complete atomic word. It can select only a
+		// bounded layout. Interpret the bytes only after validating the sequence.
+		const uint64_t tag = slot.header.load(std::memory_order_relaxed);
+		Header header;
+		std::memcpy(&header, &tag, sizeof(header));
+		const Payload payload = payloadFor(header.type);
+		for (size_t i = 0; i < payload.words(); ++i) {
 			local[i] = slot.words[i].load(std::memory_order_relaxed);
 		}
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (slot.sequence.load(std::memory_order_relaxed) == before) {
-			std::memcpy(&node, local, sizeof(VideoBusNode));
+			node = VideoBusNode {};
+			node.type = header.type;
+			if (header.type == VideoBusNodeType::ScopeTrace) node.scopeTraceSlotId = header.source;
+			else node.sourceBusId = header.source;
+			if (payload.bytes) std::memcpy(reinterpret_cast<unsigned char*>(&node) + payload.offset, local, payload.bytes);
 			return node.type != VideoBusNodeType::Empty;
 		}
 	}
@@ -230,73 +244,37 @@ void VideoBusOwner::claimPreferred(int preferredId) {
 }
 
 void videoBusPublishColorizer(int busId, int sourceBusId, const ColorizerParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::Colorizer;
-	node.sourceBusId = sourceBusId;
-	node.colorizer = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::Colorizer>(busId, sourceBusId, params);
 }
 
 void videoBusPublishRamps(int busId, const RampsParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::Ramps;
-	node.sourceBusId = 0;
-	node.ramps = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::Ramps>(busId, 0, params);
 }
 
 void videoBusPublishFeedback(int busId, int sourceBusId, const FeedbackParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::Feedback;
-	node.sourceBusId = sourceBusId;
-	node.feedback = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::Feedback>(busId, sourceBusId, params);
 }
 
 void videoBusPublishFocus(int busId, int sourceBusId, const FocusParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::Focus;
-	node.sourceBusId = sourceBusId;
-	node.focus = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::Focus>(busId, sourceBusId, params);
 }
 
 void videoBusPublishFrameDelay(int busId, int sourceBusId, const FrameDelayParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::FrameDelay;
-	node.sourceBusId = sourceBusId;
-	node.frameDelay = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::FrameDelay>(busId, sourceBusId, params);
 }
 
 void videoBusPublishRotator(int busId, int sourceBusId, const RotatorParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::Rotator;
-	node.sourceBusId = sourceBusId;
-	node.rotator = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::Rotator>(busId, sourceBusId, params);
 }
 
 void videoBusPublishShapes(int busId, const ShapesParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::Shapes;
-	node.sourceBusId = 0;
-	node.shapes = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::Shapes>(busId, 0, params);
 }
 
 void videoBusPublishVideoMixer(int busId, const VideoMixerParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::VideoMixer;
-	node.sourceBusId = 0;
-	node.videoMixer = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::VideoMixer>(busId, 0, params);
 }
 
 void videoBusPublishRaster(int busId, const RasterParams& params) {
-	VideoBusNode node;
-	node.type = VideoBusNodeType::Raster;
-	node.sourceBusId = 0;
-	node.raster = params;
-	commitNode(busId, node);
+	commitNode<VideoBusNodeType::Raster>(busId, 0, params);
 }

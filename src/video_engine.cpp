@@ -3,8 +3,10 @@
 #include "render_pool.hpp"
 #include "shapes_field.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <thread>
+#include <type_traits>
 
 namespace {
 constexpr float kPi = 3.14159265358979323846f;
@@ -14,75 +16,60 @@ float clamp01(float value) {
 	return std::clamp(value, 0.f, 1.f);
 }
 
-// The two kinds of picture the oscillator patterns can be drawn into.
-struct BytePlane {
-	unsigned char* cur;
-	const unsigned char* prev;
-	float curAt(size_t i) const {
-		return cur[i];
-	}
-	float prevAt(size_t i) const {
-		return prev[i];
-	}
+// Feedback reads only the same pixel of the last picture. Each worker reads all three
+// components before replacing them, so the picture can safely be updated in place.
+template <typename Pixel>
+struct PlaneView {
+	Pixel* cur;
+	float curAt(size_t i) const { return cur[i]; }
 	void put(size_t i, float v) const {
-		cur[i] = storeByte<StoreRule::Truncate>(v);
+		if constexpr (std::is_same_v<Pixel, float>) cur[i] = std::clamp(v, 0.f, 255.f);
+		else cur[i] = storeByte<StoreRule::Truncate>(v);
 	}
 };
-struct FloatPlane {
-	float* cur;
-	const float* prev;
-	float curAt(size_t i) const {
-		return cur[i];
-	}
-	float prevAt(size_t i) const {
-		return prev[i];
-	}
-	void put(size_t i, float v) const {
-		cur[i] = std::clamp(v, 0.f, 255.f);
-	}
-};
+
+template <typename F>
+void drawRows(int height, const F& draw) {
+	render_pool::parallelSpan(static_cast<size_t>(height), 8u, [&](size_t lo, size_t hi) {
+		for (int y = static_cast<int>(lo); y < static_cast<int>(hi); ++y) draw(y);
+	});
+}
 }
 
 const std::vector<unsigned char>& PreviewVideoEngine::render(int width, int height, const VideoParams& params, bool floatOut, const float* fmLuma) {
-	lastFloat = false;
+	valid = width > 0 && height > 0;
+	if (!valid) return empty;
+	const VideoPattern pattern = static_cast<VideoPattern>(params.pattern);
+	const bool card = pattern >= VideoPattern::Smpte75 && pattern <= VideoPattern::Grid;
+	const bool resized = width != previousWidth || height != previousHeight;
+	// A test card ignores phase, FM and feedback. Cache the finished picture, including colour
+	// adjustments, so switching to an oscillator still feeds the exact card into its feedback.
+	if (card && !resized && lastCard == params.pattern && cardSaturation == params.saturation
+			&& cardBrightness == params.brightness && cardContrast == params.contrast) {
+		return image;
+	}
+	lastCard = card ? params.pattern : -1;
+	if (card) {
+		cardSaturation = params.saturation;
+		cardBrightness = params.brightness;
+		cardContrast = params.contrast;
+	}
 	activeFmAmount = std::clamp(params.fmAmount, -1.f, 1.f);
 	activeFm = fmLuma != nullptr && activeFmAmount != 0.f ? fmLuma : nullptr;
-	if (width <= 0 || height <= 0) {
-		rgba.clear();
-		return rgba;
-	}
-	const VideoPattern pattern = static_cast<VideoPattern>(params.pattern);
-	const bool testPattern = pattern == VideoPattern::Smpte75 || pattern == VideoPattern::Ebu75 || pattern == VideoPattern::Ebu100 || pattern == VideoPattern::Grayscale || pattern == VideoPattern::Grid;
-	const bool asFloat = floatOut && !testPattern;
-
-	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-	if (rgba.size() != byteCount) {
-		rgba.assign(byteCount, 0);
-	}
-	if (previous.size() != byteCount || previousWidth != width || previousHeight != height) {
-		previous.assign(byteCount, 0);
-		previousF.assign(byteCount, 0.f);
-		previousIsFloat = false;
+	if (resized) {
+		image.assign(static_cast<size_t>(width) * height * 4u, 0);
 		previousWidth = width;
 		previousHeight = height;
 	}
-	// The setting may have been flipped since the last frame: carry the last picture over into the plane this frame reads.
-	if (asFloat && !previousIsFloat) {
-		previousF.resize(byteCount);
-		bytesToFloat(previous.data(), previousF.data(), byteCount);
-		previousIsFloat = true;
-	}
-	else if (!asFloat && previousIsFloat) {
-		previous.resize(byteCount);
-		floatToBytes(previousF.data(), previous.data(), byteCount);
-		previousIsFloat = false;
-	}
-	if (asFloat) {
-		rgbaF.resize(byteCount);
-	}
-
-	if (asFloat) {
-		const FloatPlane plane{rgbaF.data(), previousF.data()};
+	// A resized plane starts black. Any other pattern can supply different feedback
+	// at two positions on the same scanline, until a frame is drawn at zero feedback.
+	if (resized) pairRowsRepeat = true;
+	if (pattern != VideoPattern::BarsAndRows) pairRowsRepeat = false;
+	const bool neutral = std::abs(params.saturation - 1.f) < 0.0001f
+		&& std::abs(params.brightness - 1.f) < 0.0001f && std::abs(params.contrast - 1.f) < 0.0001f;
+	if (floatOut && !card) {
+		image.ensureF32();
+		const PlaneView<float> plane{image.f.data()};
 		if (pattern == VideoPattern::BarsAndRows) {
 			renderPair(width, height, params, plane);
 		}
@@ -90,16 +77,18 @@ const std::vector<unsigned char>& PreviewVideoEngine::render(int width, int heig
 			renderSnow(width, height, params, plane);
 		}
 		else {
-			renderOscillator(width, height, params, plane);
+			render_pool::parallelSpan(height, 8u, [&](size_t lo, size_t hi) {
+				renderOscillator(width, height, params, plane, lo, hi);
+			});
 		}
-		applyColorControls(width, height, params, plane);
-		previousF = rgbaF;
-		lastFloat = true;
-		rgba.clear();
-		return rgba;
+		if (!neutral) render_pool::parallelSpan(height, 8u, [&](size_t lo, size_t hi) {
+			applyColorControls(width, height, params, plane, lo, hi);
+		});
+		return image;
 	}
 
-	const BytePlane plane{rgba.data(), previous.data()};
+	image.ensureU8();
+	const PlaneView<unsigned char> plane{image.data()};
 	switch (pattern) {
 	case VideoPattern::Smpte75:
 		renderSmpte75(width, height);
@@ -124,17 +113,22 @@ const std::vector<unsigned char>& PreviewVideoEngine::render(int width, int heig
 		break;
 	case VideoPattern::Oscillator:
 	default:
-		renderOscillator(width, height, params, plane);
+		render_pool::parallelSpan(height, 8u, [&](size_t lo, size_t hi) {
+			renderOscillator(width, height, params, plane, lo, hi);
+		});
 		break;
 	}
 
-	applyColorControls(width, height, params, plane);
-	previous = rgba;
-	return rgba;
+	if (!neutral) render_pool::parallelSpan(height, 8u, [&](size_t lo, size_t hi) {
+		applyColorControls(width, height, params, plane, lo, hi);
+	});
+	return image;
 }
 
+// Keep row bounds as function arguments. Moving the pixel maths into the capturing
+// lambda changes Clang's grouping of the ring and colour terms under the SDK flags.
 template <class Plane>
-void PreviewVideoEngine::renderOscillator(int width, int height, const VideoParams& params, Plane plane) {
+void PreviewVideoEngine::renderOscillator(int width, int height, const VideoParams& params, Plane plane, int begin, int end) {
 	const float frequency = std::max(0.05f, params.frequency);
 	const float feedback = clamp01(params.feedback);
 	const float shape = clamp01(params.shape);
@@ -144,10 +138,10 @@ void PreviewVideoEngine::renderOscillator(int width, int height, const VideoPara
 	const float ca = std::cos(angle);
 	const float sa = std::sin(angle);
 
-	for (int y = 0; y < height; ++y) {
-		const float ny = (static_cast<float>(y) / static_cast<float>(height - 1)) * 2.f - 1.f;
+	for (int y = begin; y < end; ++y) {
+		const float ny = (static_cast<float>(y) / static_cast<float>(std::max(height - 1, 1))) * 2.f - 1.f;
 		for (int x = 0; x < width; ++x) {
-			const float nx = (static_cast<float>(x) / static_cast<float>(width - 1)) * 2.f - 1.f;
+			const float nx = (static_cast<float>(x) / static_cast<float>(std::max(width - 1, 1))) * 2.f - 1.f;
 			const float u = nx * ca - ny * sa;
 			const float v = nx * sa + ny * ca;
 			const float radial = std::sqrt(nx * nx + ny * ny);
@@ -166,9 +160,9 @@ void PreviewVideoEngine::renderOscillator(int width, int height, const VideoPara
 			hsvToRgb(fract(params.hue + luma * 0.18f + radial * 0.08f), 0.82f, luma, r, g, b);
 
 			const size_t index = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
-			r = r * (1.f - feedback) + (plane.prevAt(index + 0) / 255.f) * feedback;
-			g = g * (1.f - feedback) + (plane.prevAt(index + 1) / 255.f) * feedback;
-			b = b * (1.f - feedback) + (plane.prevAt(index + 2) / 255.f) * feedback;
+			r = r * (1.f - feedback) + (plane.curAt(index + 0) / 255.f) * feedback;
+			g = g * (1.f - feedback) + (plane.curAt(index + 1) / 255.f) * feedback;
+			b = b * (1.f - feedback) + (plane.curAt(index + 2) / 255.f) * feedback;
 
 			plane.put(index + 0, clamp01(r) * 255.f);
 			plane.put(index + 1, clamp01(g) * 255.f);
@@ -176,6 +170,16 @@ void PreviewVideoEngine::renderOscillator(int width, int height, const VideoPara
 			plane.put(index + 3, 255.f);
 		}
 	}
+}
+
+// The bar and ramp cards have only one, two or three distinct rows. Draw
+// each band once and repeat its first row. Keep the normalized coordinates
+// in these loops: moving the divisions into worker lambdas can shift the
+// boundary by a row at 540 and 1080 lines with the release math flags.
+static void copyCardRow(unsigned char* pixels, int width, int y) {
+	const size_t stride = static_cast<size_t>(width) * 4;
+	unsigned char* out = pixels + stride * y;
+	std::copy_n(out - stride, stride, out);
 }
 
 void PreviewVideoEngine::renderSmpte75(int width, int height) {
@@ -208,8 +212,17 @@ void PreviewVideoEngine::renderSmpte75(int width, int height) {
 		barColor(0.f, 0.f, 0.f),
 	};
 
+	int previousBand = -1;
 	for (int y = 0; y < height; ++y) {
 		const float yNorm = static_cast<float>(y) / static_cast<float>(height);
+		const int band = yNorm < 2.f / 3.f ? 0 : yNorm < 0.79f ? 1 : 2;
+		if (band == previousBand) {
+			copyCardRow(image.data(), width, y);
+			continue;
+		}
+		previousBand = band;
+		// Retain the original comparisons in the column loop. Branching on
+		// band here also changes how Clang groups x / width * barCount.
 		for (int x = 0; x < width; ++x) {
 			const float xNorm = static_cast<float>(x) / static_cast<float>(width);
 			Color color;
@@ -238,11 +251,9 @@ void PreviewVideoEngine::renderEbu75(int width, int height) {
 		barColor(0.f, 0.f, kBar75),
 	};
 
-	for (int y = 0; y < height; ++y) {
-		for (int x = 0; x < width; ++x) {
-			setPixel(width, x, y, colorForBar(static_cast<float>(x) / static_cast<float>(width), bars));
-		}
-	}
+	for (int x = 0; x < width; ++x)
+		setPixel(width, x, 0, colorForBar(static_cast<float>(x) / static_cast<float>(width), bars));
+	for (int y = 1; y < height; ++y) copyCardRow(image.data(), width, y);
 }
 
 void PreviewVideoEngine::renderEbu100(int width, int height) {
@@ -257,19 +268,22 @@ void PreviewVideoEngine::renderEbu100(int width, int height) {
 		barColor(0.f, 0.f, 0.f),
 	};
 
-	for (int y = 0; y < height; ++y) {
-		for (int x = 0; x < width; ++x) {
-			setPixel(width, x, y, colorForBar(static_cast<float>(x) / static_cast<float>(width), bars));
-		}
-	}
+	for (int x = 0; x < width; ++x)
+		setPixel(width, x, 0, colorForBar(static_cast<float>(x) / static_cast<float>(width), bars));
+	for (int y = 1; y < height; ++y) copyCardRow(image.data(), width, y);
 }
 
 void PreviewVideoEngine::renderGrayscale(int width, int height) {
+	const float split = static_cast<float>(height) * 0.55f;
 	for (int y = 0; y < height; ++y) {
+		// Only the first row and the first stepped row need new pixels.
+		if (y > 0 && (y < split || y - 1 >= split)) {
+			copyCardRow(image.data(), width, y);
+			continue;
+		}
 		for (int x = 0; x < width; ++x) {
 			const float ramp = static_cast<float>(x) / static_cast<float>(std::max(1, width - 1));
 			const float step = std::floor(ramp * 10.f) / 9.f;
-			const float split = static_cast<float>(height) * 0.55f;
 			const float value = y < split ? ramp : clamp01(step);
 			setPixel(width, x, y, barColor(value, value, value));
 		}
@@ -312,7 +326,7 @@ void PreviewVideoEngine::renderGrid(int width, int height) {
 		return Color{a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
 	};
 
-	for (int y = 0; y < height; ++y) {
+	drawRows(height, [&](int y) {
 		const float py = static_cast<float>(y);
 		for (int x = 0; x < width; ++x) {
 			const float px = static_cast<float>(x);
@@ -330,7 +344,7 @@ void PreviewVideoEngine::renderGrid(int width, int height) {
 			color = mix(color, borderColor, borderCov);
 			setPixel(width, x, y, color);
 		}
-	}
+	});
 }
 
 float pairWaveValue(double phase, float wave, double footprint) {
@@ -470,7 +484,7 @@ void PreviewVideoEngine::renderPair(int width, int height, const VideoParams& pa
 		fmColumn.assign(static_cast<size_t>(width), 0.0);
 	}
 	const double uBefore = -0.5 / width;
-	for (int y = 0; y < height; ++y) {
+	auto draw = [&](int y) {
 		const int line = std::min(kPairLines - 1, static_cast<int>((y + 0.5) * kPairLines / height));
 		const float* const fmRow = fm != nullptr ? fm + static_cast<size_t>(y) * static_cast<size_t>(width) : nullptr;
 		if (fmRow != nullptr && !params.barsA) {
@@ -559,14 +573,39 @@ void PreviewVideoEngine::renderPair(int width, int height, const VideoParams& pa
 			hsvToRgb(fract(params.hue + spread * share), 1.f, level, r, g, blue);
 
 			const size_t index = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
-			r = r * (1.f - feedback) + (plane.prevAt(index + 0) / 255.f) * feedback;
-			g = g * (1.f - feedback) + (plane.prevAt(index + 1) / 255.f) * feedback;
-			blue = blue * (1.f - feedback) + (plane.prevAt(index + 2) / 255.f) * feedback;
+			r = r * (1.f - feedback) + (plane.curAt(index + 0) / 255.f) * feedback;
+			g = g * (1.f - feedback) + (plane.curAt(index + 1) / 255.f) * feedback;
+			blue = blue * (1.f - feedback) + (plane.curAt(index + 2) / 255.f) * feedback;
 			plane.put(index + 0, clamp01(r) * 255.f);
 			plane.put(index + 1, clamp01(g) * 255.f);
 			plane.put(index + 2, clamp01(blue) * 255.f);
 			plane.put(index + 3, 255.f);
 		}
+	};
+	// With no picture FM, all rows on a scanline have the same phase and scan-time
+	// inputs. Reuse the row only when its feedback is also known to be identical.
+	pairRowsRepeat = !fm && (pairRowsRepeat || feedback == 0.f);
+	if (pairRowsRepeat && height > kPairLines) {
+		// First y with floor((y + 0.5) * kPairLines / height) >= line.
+		auto first = [height](int line) {
+			return (2 * line * height + kPairLines - 1) / (2 * kPairLines);
+		};
+		const size_t stride = static_cast<size_t>(width) * 4u;
+		render_pool::parallelSpan(kPairLines, 4u, [&](size_t lo, size_t hi) {
+			for (size_t line = lo; line < hi; ++line) {
+				const int y = first(line);
+				draw(y);
+				for (int row = y + 1; row < first(line + 1); ++row)
+					std::copy_n(plane.cur + stride * y, stride, plane.cur + stride * row);
+			}
+		});
+	}
+	// A vertical FM integral depends on all previous rows. Preserve its summation order.
+	else if (fm && !params.barsA) {
+		for (int y = 0; y < height; ++y) draw(y);
+	}
+	else {
+		drawRows(height, draw);
 	}
 }
 
@@ -577,7 +616,7 @@ template <class Plane>
 void PreviewVideoEngine::renderSnow(int width, int height, const VideoParams& params, Plane plane) {
 	const float feedback = clamp01(params.feedback);
 	const uint32_t tick = params.snowTick * 0x9E3779B1u + 0x7F4A7C15u;
-	for (int y = 0; y < height; ++y) {
+	drawRows(height, [&](int y) {
 		for (int x = 0; x < width; ++x) {
 			uint32_t h = static_cast<uint32_t>(x) * 0x85EBCA6Bu ^ (static_cast<uint32_t>(y) + 0x165667B1u) * 0xC2B2AE35u ^ tick;
 			h ^= h >> 16;
@@ -587,28 +626,24 @@ void PreviewVideoEngine::renderSnow(int width, int height, const VideoParams& pa
 			h ^= h >> 16;
 			const float level = static_cast<float>(h >> 8) * (1.f / 16777216.f);
 			const size_t index = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
-			const float r = level * (1.f - feedback) + (plane.prevAt(index + 0) / 255.f) * feedback;
-			const float g = level * (1.f - feedback) + (plane.prevAt(index + 1) / 255.f) * feedback;
-			const float b = level * (1.f - feedback) + (plane.prevAt(index + 2) / 255.f) * feedback;
+			const float r = level * (1.f - feedback) + (plane.curAt(index + 0) / 255.f) * feedback;
+			const float g = level * (1.f - feedback) + (plane.curAt(index + 1) / 255.f) * feedback;
+			const float b = level * (1.f - feedback) + (plane.curAt(index + 2) / 255.f) * feedback;
 			plane.put(index + 0, clamp01(r) * 255.f);
 			plane.put(index + 1, clamp01(g) * 255.f);
 			plane.put(index + 2, clamp01(b) * 255.f);
 			plane.put(index + 3, 255.f);
 		}
-	}
+	});
 }
 
 template <class Plane>
-void PreviewVideoEngine::applyColorControls(int width, int height, const VideoParams& params, Plane plane) {
+void PreviewVideoEngine::applyColorControls(int width, int height, const VideoParams& params, Plane plane, int begin, int end) {
 	const float saturation = std::max(0.f, params.saturation);
 	const float brightness = std::max(0.f, params.brightness);
 	const float contrast = std::max(0.f, params.contrast);
-	const bool neutral = std::abs(saturation - 1.f) < 0.0001f && std::abs(brightness - 1.f) < 0.0001f && std::abs(contrast - 1.f) < 0.0001f;
-	if (neutral) {
-		return;
-	}
 
-	for (int y = 0; y < height; ++y) {
+	for (int y = begin; y < end; ++y) {
 		for (int x = 0; x < width; ++x) {
 			const size_t index = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
 			float r = plane.curAt(index + 0) / 255.f;
@@ -633,10 +668,10 @@ void PreviewVideoEngine::applyColorControls(int width, int height, const VideoPa
 
 void PreviewVideoEngine::setPixel(int width, int x, int y, Color color) {
 	const size_t index = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
-	rgba[index + 0] = static_cast<unsigned char>(clamp01(color.r) * 255.f);
-	rgba[index + 1] = static_cast<unsigned char>(clamp01(color.g) * 255.f);
-	rgba[index + 2] = static_cast<unsigned char>(clamp01(color.b) * 255.f);
-	rgba[index + 3] = 255;
+	image[index + 0] = static_cast<unsigned char>(clamp01(color.r) * 255.f);
+	image[index + 1] = static_cast<unsigned char>(clamp01(color.g) * 255.f);
+	image[index + 2] = static_cast<unsigned char>(clamp01(color.b) * 255.f);
+	image[index + 3] = 255;
 }
 
 float PreviewVideoEngine::fract(float value) {

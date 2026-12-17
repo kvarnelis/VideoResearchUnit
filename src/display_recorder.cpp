@@ -45,7 +45,6 @@ struct SessionShared {
 	std::string path;
 	std::string error;
 	SessionStats stats;
-	std::uint64_t audioToken = 0;  // claim on the audio ring, taken on the caller's thread
 };
 
 namespace {
@@ -173,8 +172,7 @@ void runSession(SessionShared& s, std::string& chosenPath) {
 			s.state = SessionState::Recording;
 	}
 
-	// The timeline starts now, with the encoder open, so opening it is not counted as recording time.
-	// Audio that arrived while the encoder was opening is older than the timeline and is thrown away.
+	// The audio timeline includes samples queued while the encoder opened.
 	constexpr int kAudioChunk = 4096;
 	std::vector<float> chunk(static_cast<std::size_t>(kAudioChunk) * 2);
 	std::vector<float> pend;  // interleaved frames popped from the ring and not yet given to the encoder
@@ -184,9 +182,6 @@ void runSession(SessionShared& s, std::string& chosenPath) {
 	std::uint64_t seenDropped = 0;
 	if (audioOn) {
 		pend.reserve(static_cast<std::size_t>(audioRate) * 2);  // one second; grows only if the encoder stalls
-		while (ring->pop(s.audioToken, chunk.data(), kAudioChunk) > 0) {
-		}
-		seenDropped = ring->dropped();
 	}
 	const Clock::time_point start = Clock::now();
 	auto tickTime = [&](long long tick) {
@@ -231,7 +226,7 @@ void runSession(SessionShared& s, std::string& chosenPath) {
 		if (!audioOn)
 			return true;
 		for (;;) {
-			const std::size_t n = ring->pop(s.audioToken, chunk.data(), kAudioChunk);
+			const std::size_t n = ring->pop(chunk.data(), kAudioChunk);
 			if (n == 0)
 				break;
 			pend.insert(pend.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(n * 2));
@@ -279,6 +274,28 @@ void runSession(SessionShared& s, std::string& chosenPath) {
 		setFailed(s, why);
 	};
 
+	// Audio can already span several video ticks when open() returns. Anchor the
+	// constructor's first picture at zero before taking a newer mailbox picture.
+	if (audioOn) {
+		const auto deadline = Clock::now() + std::chrono::seconds(5);
+		while (!sink->readyForFrame()) {
+			if (!pumpAudio()) {
+				abandon();
+				return;
+			}
+			if (Clock::now() >= deadline) {
+				sink->cancel();
+				setFailed(s, "the video encoder did not accept the first picture");
+				return;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		if (!writeFrame(0)) {
+			abandon();
+			return;
+		}
+		tick = 1;
+	}
 	bool rateChanged = false;
 	for (;;) {
 		bool stop = false;
@@ -434,9 +451,6 @@ Session::Session(SessionOptions options, const unsigned char* firstRgba, int wid
 		s.error = "the picture is too small to record";
 		s.finished = true;
 		return;
-	}
-	if (s.options.audio && s.options.audioSampleRate > 0) {
-		s.audioToken = s.options.audio->claim();
 	}
 	s.outWidth = width & ~1;
 	s.outHeight = height & ~1;

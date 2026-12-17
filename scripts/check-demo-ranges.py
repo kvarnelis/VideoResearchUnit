@@ -23,16 +23,29 @@ CV = {
     ("ScanProcessor", 5): ("INTENSITY", 6, 0.3, 0, 3, None, "floor", 0.6),
     ("ScanProcessor", 6): ("H POS", 1, 0.2, -1, 1, None, "pos", 0.3),
     ("ScanProcessor", 7): ("V POS", 3, 0.2, -1, 1, None, "pos", 0.3),
+    ("ScanProcessor", 17): ("TILT", 16, 0.2, -0.5, 0.5, 47, "free", None),
+    ("ScanProcessor", 18): ("YAW", 17, 0.2, -0.5, 0.5, 48, "free", None),
+    ("ScanProcessor", 19): ("ROLL", 18, 0.2, -0.5, 0.5, 49, "free", None),
+    ("ScanProcessor", 31): ("ANGLE", 34, 0.2, -0.5, 0.5, 61, "free", None),
+    ("Ramps", 1): ("PHASE A", 2, 0.1, -BIG, BIG, None, "free", None),
+    ("Ramps", 4): ("PHASE B", 6, 0.1, -BIG, BIG, None, "free", None),
     ("VideoOsc", 0): ("FREQ A", 0, 0.4, 0.05, 24, None, "free", None),
     ("VideoOsc", 1): ("HUE", 1, 0.1, 0, 1, None, "free", None),
+    ("Colorizer", 4): ("HUE 4", 3, 0.1, -BIG, BIG, None, "free", None),
     ("Colorizer", 7): ("OFFSET", 10, 0.1, -BIG, BIG, None, "free", None),
+    ("Keyer", 4): ("MIX", 6, 0.1, 0, 1, None, "free", None),
+    ("Keyer", 1): ("THRESHOLD", 0, 0.1, 0, 1, None, "free", None),
     ("Feedback", 1): ("ZOOM", 0, 0.1, -1, 1, None, "free", None),
     ("Feedback", 2): ("ROTATE", 1, 0.1, -0.5, 0.5, None, "free", None),
     ("Rotator", 1): ("ANGLE", 0, 0.1, -BIG, BIG, None, "free", None),
     ("Rotator", 3): ("ZOOM", 2, 0.1, -1, 1, None, "free", None),
+    ("Rotator", 4): ("X", 3, 0.1, -0.5, 0.5, None, "pos", 0.3),
+    ("Rotator", 5): ("Y", 4, 0.1, -0.5, 0.5, None, "pos", 0.3),
     ("Shapes", 0): ("SIDES", 0, 0.9, 3, 12, None, "free", None),
     ("Shapes", 2): ("POINT", 2, 0.1, 0, 1, None, "free", None),
     ("Shapes", 3): ("SIZE", 3, 0.1, 0, 1, None, "floor", 0.2),
+    ("Shapes", 4): ("X", 4, 0.1, -0.5, 0.5, None, "pos", 0.45),
+    ("Shapes", 5): ("Y", 5, 0.1, -0.5, 0.5, None, "pos", 0.45),
     ("Shapes", 7): ("TURN", 7, 0.1, -BIG, BIG, None, "free", None),
     ("Shapes", 8): ("MELT", 11, 0.1, 0, 1, None, "free", None),
     ("ScopeTrace", 8): ("ROTATION", 10, 0.2, -BIG, BIG, 14, "free", None),
@@ -41,7 +54,8 @@ CV = {
 ATT_DEFAULT = 1.0
 # default knob values for params a patch does not list
 DEFAULT = {("ScanProcessor", 0): 0.2, ("ScanProcessor", 1): 0, ("ScanProcessor", 3): 0, ("ScanProcessor", 6): 0.6,
-           ("VideoOsc", 0): 4.0, ("VideoOsc", 1): 0.58, ("Colorizer", 10): 0, ("Feedback", 0): 0,
+           ("VideoOsc", 0): 4.0, ("VideoOsc", 1): 0.58, ("Colorizer", 3): 0.15, ("Colorizer", 10): 0,
+           ("Keyer", 0): 0.5, ("Keyer", 6): 1, ("Feedback", 0): 0,
            ("Feedback", 1): 0, ("Rotator", 0): 0, ("Rotator", 2): 0, ("Shapes", 0): 4, ("Shapes", 2): 0,
            ("Shapes", 3): 0.45, ("Shapes", 7): 0, ("Shapes", 11): 0, ("ScopeTrace", 10): 0,
            ("ScopeTrace", 21): 0.5}
@@ -118,10 +132,12 @@ def audit(path):
         if note:
             flags.append((dst["model"], name, note))
     # bus sanity: every bus input must come from a bus output
-    bus_out = {"VideoOsc": [0], "BusMixer": [0], "Colorizer": [0], "Shapes": [0], "Rotator": [0], "Feedback": [0],
-               "DeflectionYoke": [0], "ScanProcessor": [0], "ScopeTrace": [0], "VideoPlayer": [0], "Octoscillator": []}
-    bus_in = {"BusMixer": [0, 1, 2], "Colorizer": [0], "Feedback": [0], "Rotator": [0], "DeflectionYoke": [0],
-              "ScanProcessor": [0], "Display": [0]}
+    bus_out = {"VideoOsc": [0], "BusMixer": [0], "Colorizer": [0], "Keyer": [0], "Shapes": [0], "Rotator": [0], "Feedback": [0],
+               "DeflectionYoke": [0], "ScanProcessor": [0, 1], "ScopeTrace": [0], "VideoMixer": [0], "VideoPlayer": [0], "Octoscillator": [], "Raster": [0], "FrameDelay": [0], "Ramps": [0], "Focus": [0],
+               "FreezeFrame": [0], "WaveShaper": [0]}
+    bus_in = {"BusMixer": [0, 1, 2], "Colorizer": [0], "Keyer": [0, 5], "Feedback": [0], "Rotator": [0], "DeflectionYoke": [0, 29, 30],
+              "ScanProcessor": [0, 9], "Display": [0, 1, 2], "FrameDelay": [0], "VideoProbe": [0],
+              "FreezeFrame": [0], "WaveShaper": [0], "Focus": [0], "Ramps": [6]}
     for c in cables:
         src, dst = mods[c["outputModuleId"]], mods[c["inputModuleId"]]
         if dst["model"] in bus_in and c["inputId"] in bus_in[dst["model"]]:
@@ -136,7 +152,7 @@ def audit(path):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     quiet = "--quiet" in sys.argv
-    files = args or sorted(glob.glob(os.path.join(ROOT, "patches", "[1-9]*.vcv")))
+    files = args or sorted(glob.glob(os.path.join(ROOT, "patches", "[1-9]* - *.vcv")))
     bad = 0
     for f in files:
         rows, flags = audit(f)

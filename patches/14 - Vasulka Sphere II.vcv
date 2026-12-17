@@ -1,0 +1,809 @@
+{
+  "version": "2.6.6",
+  "zoom": 0.8,
+  "gridOffset": [
+    0.0,
+    0.0
+  ],
+  "modules": [
+    {
+      "id": 1,
+      "plugin": "VideoResearchUnit",
+      "model": "Shapes",
+      "version": "2.8.1",
+      "params": [
+        {
+          "id": 0,
+          "value": 8
+        },
+        {
+          "id": 1,
+          "value": 1
+        },
+        {
+          "id": 3,
+          "value": 0.40249223594996214
+        },
+        {
+          "id": 12,
+          "value": 0.7430223487719195
+        }
+      ],
+      "pos": [
+        0,
+        0
+      ]
+    },
+    {
+      "id": 2,
+      "plugin": "VideoResearchUnit",
+      "model": "BusMixer",
+      "version": "2.8.1",
+      "params": [
+        {
+          "id": 0,
+          "value": 1
+        },
+        {
+          "id": 1,
+          "value": 3
+        }
+      ],
+      "pos": [
+        14,
+        0
+      ]
+    },
+    {
+      "id": 3,
+      "plugin": "VideoResearchUnit",
+      "model": "Keyer",
+      "version": "2.8.1",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.026
+        },
+        {
+          "id": 1,
+          "value": 0.04
+        },
+        {
+          "id": 3,
+          "value": 0
+        },
+        {
+          "id": 5,
+          "value": 0.701
+        },
+        {
+          "id": 6,
+          "value": 0.313
+        }
+      ],
+      "pos": [
+        22,
+        0
+      ]
+    },
+    {
+      "id": 4,
+      "plugin": "VideoResearchUnit",
+      "model": "Colorizer",
+      "version": "2.8.1",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.68
+        },
+        {
+          "id": 1,
+          "value": 0.611
+        },
+        {
+          "id": 2,
+          "value": 0.526
+        },
+        {
+          "id": 3,
+          "value": 0.421
+        },
+        {
+          "id": 4,
+          "value": 0
+        },
+        {
+          "id": 5,
+          "value": 0.94
+        },
+        {
+          "id": 6,
+          "value": 0.82
+        },
+        {
+          "id": 7,
+          "value": 1
+        },
+        {
+          "id": 8,
+          "value": 0.86
+        }
+      ],
+      "pos": [
+        32,
+        0
+      ]
+    },
+    {
+      "id": 5,
+      "plugin": "VideoResearchUnit",
+      "model": "Colorizer",
+      "version": "2.8.1",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.89
+        },
+        {
+          "id": 1,
+          "value": 0.885
+        },
+        {
+          "id": 2,
+          "value": 0.002
+        },
+        {
+          "id": 3,
+          "value": 0.069
+        },
+        {
+          "id": 4,
+          "value": 0
+        },
+        {
+          "id": 5,
+          "value": 0.74
+        },
+        {
+          "id": 6,
+          "value": 0.89
+        },
+        {
+          "id": 7,
+          "value": 1
+        },
+        {
+          "id": 8,
+          "value": 0.96
+        }
+      ],
+      "pos": [
+        44,
+        0
+      ]
+    },
+    {
+      "id": 6,
+      "plugin": "VideoResearchUnit",
+      "model": "DualLfoChaos",
+      "version": "2.8.1",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.20360246917433095
+        },
+        {
+          "id": 1,
+          "value": 0.32
+        },
+        {
+          "id": 2,
+          "value": 0.27192333679775893
+        },
+        {
+          "id": 3,
+          "value": 0.24
+        }
+      ],
+      "pos": [
+        56,
+        0
+      ]
+    },
+    {
+      "id": 7,
+      "plugin": "VideoResearchUnit",
+      "model": "BusMixer",
+      "version": "2.8.1",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.7
+        },
+        {
+          "id": 1,
+          "value": 3
+        }
+      ],
+      "pos": [
+        64,
+        0
+      ]
+    },
+    {
+      "id": 8,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.1",
+      "params": [],
+      "pos": [
+        72,
+        0
+      ]
+    },
+    {
+      "id": 9,
+      "plugin": "Core",
+      "model": "Notes",
+      "version": "2.6.6",
+      "params": [],
+      "pos": [
+        102,
+        0
+      ],
+      "data": {
+        "text": "VASULKA SPHERE II\n\nSEL on Display\nA   Bent sphere\nB   Rows and spiral\nC   Source disc\n\nA   Yoke / H REF\nSwap FIELD and LINE.\n\nB   Left scan / VISIBILITY\nCompare HIDE and CLEAR.\nIn VEIL, turn PASS.\n\nC   Keyer / MODE\nFILL softens the rim.\nMATTE brings it back."
+      }
+    },
+    {
+      "id": 10,
+      "plugin": "VideoResearchUnit",
+      "model": "ScanProcessor",
+      "version": "2.8.1",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.405
+        },
+        {
+          "id": 6,
+          "value": 0.275
+        },
+        {
+          "id": 8,
+          "value": 1
+        },
+        {
+          "id": 9,
+          "value": 0.15
+        },
+        {
+          "id": 10,
+          "value": 0.21
+        },
+        {
+          "id": 11,
+          "value": 0.118
+        },
+        {
+          "id": 12,
+          "value": 48
+        },
+        {
+          "id": 13,
+          "value": 0.066
+        },
+        {
+          "id": 15,
+          "value": 1
+        },
+        {
+          "id": 16,
+          "value": 0.109
+        },
+        {
+          "id": 17,
+          "value": 0.04
+        },
+        {
+          "id": 18,
+          "value": -0.025
+        },
+        {
+          "id": 20,
+          "value": 0.24
+        },
+        {
+          "id": 21,
+          "value": 2.8
+        },
+        {
+          "id": 25,
+          "value": 2
+        },
+        {
+          "id": 26,
+          "value": 0.33
+        },
+        {
+          "id": 28,
+          "value": 2
+        },
+        {
+          "id": 33,
+          "value": 0
+        },
+        {
+          "id": 34,
+          "value": 0.029
+        },
+        {
+          "id": 35,
+          "value": 1
+        },
+        {
+          "id": 36,
+          "value": 1
+        },
+        {
+          "id": 37,
+          "value": -0.3
+        },
+        {
+          "id": 39,
+          "value": 0.84
+        },
+        {
+          "id": 47,
+          "value": 0.235
+        },
+        {
+          "id": 48,
+          "value": 0.422
+        },
+        {
+          "id": 49,
+          "value": -0.19
+        }
+      ],
+      "pos": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": 11,
+      "plugin": "VideoResearchUnit",
+      "model": "ScanProcessor",
+      "version": "2.8.1",
+      "params": [
+        {
+          "id": 0,
+          "value": -0.405
+        },
+        {
+          "id": 6,
+          "value": 0.157
+        },
+        {
+          "id": 8,
+          "value": 1
+        },
+        {
+          "id": 9,
+          "value": 0.15
+        },
+        {
+          "id": 10,
+          "value": 0.21
+        },
+        {
+          "id": 11,
+          "value": 0.115
+        },
+        {
+          "id": 12,
+          "value": 25
+        },
+        {
+          "id": 13,
+          "value": 0.069
+        },
+        {
+          "id": 15,
+          "value": 1
+        },
+        {
+          "id": 16,
+          "value": 0.109
+        },
+        {
+          "id": 17,
+          "value": 0.04
+        },
+        {
+          "id": 18,
+          "value": -0.025
+        },
+        {
+          "id": 20,
+          "value": 0.24
+        },
+        {
+          "id": 21,
+          "value": 2.8
+        },
+        {
+          "id": 25,
+          "value": 0
+        },
+        {
+          "id": 28,
+          "value": 2
+        },
+        {
+          "id": 33,
+          "value": 4
+        },
+        {
+          "id": 35,
+          "value": 1
+        },
+        {
+          "id": 36,
+          "value": 1
+        },
+        {
+          "id": 37,
+          "value": 0.8
+        },
+        {
+          "id": 39,
+          "value": -0.25
+        },
+        {
+          "id": 47,
+          "value": 0.235
+        },
+        {
+          "id": 48,
+          "value": 0.422
+        },
+        {
+          "id": 49,
+          "value": -0.19
+        }
+      ],
+      "pos": [
+        40,
+        1
+      ]
+    },
+    {
+      "id": 12,
+      "plugin": "VideoResearchUnit",
+      "model": "DeflectionYoke",
+      "version": "2.8.1",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.145
+        },
+        {
+          "id": 1,
+          "value": 0.106
+        },
+        {
+          "id": 2,
+          "value": 0.48
+        },
+        {
+          "id": 14,
+          "value": 396
+        },
+        {
+          "id": 15,
+          "value": 0.245
+        },
+        {
+          "id": 17,
+          "value": 0.163
+        },
+        {
+          "id": 18,
+          "value": 0.1
+        },
+        {
+          "id": 19,
+          "value": 0.106
+        },
+        {
+          "id": 21,
+          "value": 0.94
+        },
+        {
+          "id": 22,
+          "value": 0.94
+        },
+        {
+          "id": 28,
+          "value": 1
+        },
+        {
+          "id": 29,
+          "value": 2
+        },
+        {
+          "id": 31,
+          "value": 1
+        },
+        {
+          "id": 32,
+          "value": 1
+        },
+        {
+          "id": 33,
+          "value": 1
+        },
+        {
+          "id": 35,
+          "value": 0
+        },
+        {
+          "id": 36,
+          "value": 0.072
+        },
+        {
+          "id": 37,
+          "value": -0.036
+        },
+        {
+          "id": 39,
+          "value": -0.046
+        },
+        {
+          "id": 42,
+          "value": 0.082
+        },
+        {
+          "id": 44,
+          "value": 0.48
+        },
+        {
+          "id": 45,
+          "value": 0.18
+        },
+        {
+          "id": 47,
+          "value": 0.14
+        },
+        {
+          "id": 53,
+          "value": -0.0021
+        },
+        {
+          "id": 55,
+          "value": 0.0021
+        },
+        {
+          "id": 56,
+          "value": 1
+        },
+        {
+          "id": 57,
+          "value": 0.53
+        },
+        {
+          "id": 59,
+          "value": -0.38
+        }
+      ],
+      "pos": [
+        81,
+        1
+      ]
+    }
+  ],
+  "cables": [
+    {
+      "id": 1,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 2,
+      "inputId": 0,
+      "color": "#8b4ade"
+    },
+    {
+      "id": 2,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 2,
+      "inputId": 1,
+      "color": "#8b4ade"
+    },
+    {
+      "id": 3,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 3,
+      "inputId": 0,
+      "color": "#8b4ade"
+    },
+    {
+      "id": 4,
+      "outputModuleId": 6,
+      "outputId": 0,
+      "inputModuleId": 3,
+      "inputId": 4,
+      "color": "#00b56e"
+    },
+    {
+      "id": 5,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 4,
+      "inputId": 0,
+      "color": "#8b4ade"
+    },
+    {
+      "id": 6,
+      "outputModuleId": 6,
+      "outputId": 1,
+      "inputModuleId": 4,
+      "inputId": 4,
+      "color": "#f3374b"
+    },
+    {
+      "id": 7,
+      "outputModuleId": 4,
+      "outputId": 0,
+      "inputModuleId": 10,
+      "inputId": 0,
+      "color": "#3695ef"
+    },
+    {
+      "id": 8,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 10,
+      "inputId": 9,
+      "color": "#ffb437"
+    },
+    {
+      "id": 9,
+      "outputModuleId": 6,
+      "outputId": 0,
+      "inputModuleId": 10,
+      "inputId": 17,
+      "color": "#00b56e"
+    },
+    {
+      "id": 10,
+      "outputModuleId": 6,
+      "outputId": 1,
+      "inputModuleId": 10,
+      "inputId": 18,
+      "color": "#f3374b"
+    },
+    {
+      "id": 11,
+      "outputModuleId": 6,
+      "outputId": 0,
+      "inputModuleId": 10,
+      "inputId": 19,
+      "color": "#00b56e"
+    },
+    {
+      "id": 12,
+      "outputModuleId": 10,
+      "outputId": 0,
+      "inputModuleId": 7,
+      "inputId": 0,
+      "color": "#3695ef"
+    },
+    {
+      "id": 13,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 0,
+      "color": "#8b4ade"
+    },
+    {
+      "id": 14,
+      "outputModuleId": 6,
+      "outputId": 1,
+      "inputModuleId": 5,
+      "inputId": 4,
+      "color": "#f3374b"
+    },
+    {
+      "id": 15,
+      "outputModuleId": 5,
+      "outputId": 0,
+      "inputModuleId": 11,
+      "inputId": 0,
+      "color": "#3695ef"
+    },
+    {
+      "id": 16,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 11,
+      "inputId": 9,
+      "color": "#ffb437"
+    },
+    {
+      "id": 17,
+      "outputModuleId": 6,
+      "outputId": 0,
+      "inputModuleId": 11,
+      "inputId": 17,
+      "color": "#00b56e"
+    },
+    {
+      "id": 18,
+      "outputModuleId": 6,
+      "outputId": 1,
+      "inputModuleId": 11,
+      "inputId": 18,
+      "color": "#f3374b"
+    },
+    {
+      "id": 19,
+      "outputModuleId": 6,
+      "outputId": 0,
+      "inputModuleId": 11,
+      "inputId": 19,
+      "color": "#00b56e"
+    },
+    {
+      "id": 20,
+      "outputModuleId": 11,
+      "outputId": 0,
+      "inputModuleId": 7,
+      "inputId": 1,
+      "color": "#3695ef"
+    },
+    {
+      "id": 21,
+      "outputModuleId": 7,
+      "outputId": 0,
+      "inputModuleId": 12,
+      "inputId": 0,
+      "color": "#3695ef"
+    },
+    {
+      "id": 22,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 12,
+      "inputId": 29,
+      "color": "#ffb437"
+    },
+    {
+      "id": 23,
+      "outputModuleId": 12,
+      "outputId": 0,
+      "inputModuleId": 8,
+      "inputId": 0,
+      "color": "#3695ef"
+    },
+    {
+      "id": 24,
+      "outputModuleId": 7,
+      "outputId": 0,
+      "inputModuleId": 8,
+      "inputId": 1,
+      "color": "#3695ef"
+    },
+    {
+      "id": 25,
+      "outputModuleId": 4,
+      "outputId": 0,
+      "inputModuleId": 8,
+      "inputId": 2,
+      "color": "#8b4ade"
+    }
+  ]
+}

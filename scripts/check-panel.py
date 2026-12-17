@@ -15,8 +15,8 @@ GAP, MARGIN = 0.5, 1.5
 CAP = 0.561          # capital height / NanoVG size (panel_style.hpp)
 EM = 1.255           # NanoVG size / em
 LABEL, NOTE = 3.8, 3.2
-R = {"KNOB": 4.8, "SNAP": 4.8, "SMALL": 3.84, "TRIM": 3.03, "SW2": 3.5, "JACK": 4.0, "LIGHT": 4.0}   # label offset radius
-SIZE = {"KNOB": 9.6, "SNAP": 9.6, "SMALL": 7.68, "TRIM": 6.06, "JACK": 8.03, "LIGHT": 3.0}
+R = {"KNOB": 4.8, "SNAP": 4.8, "SMALL": 3.84, "STEP": 3.84, "MODE": 3.84, "TRIM": 3.03, "SW2": 3.5, "JACK": 4.0, "LIGHT": 4.0}   # label offset radius
+SIZE = {"KNOB": 9.6, "SNAP": 9.6, "SMALL": 7.68, "STEP": 7.68, "MODE": 7.68, "TRIM": 6.06, "JACK": 8.03, "LIGHT": 3.0}
 GAP_LABEL = 1.4
 H = 128.5
 
@@ -34,6 +34,14 @@ W = float(re.search(args.width + r"\s*=\s*([\d.]+)f", src).group(1))
 body = src[src.index("#define " + args.macro):]
 items = [(m[0], float(m[1]), float(m[2]), m[3], m[4], float(m[5])) for m in re.findall(
     r'X\((\w+),\s*([\d.]+)f,\s*([\d.]+)f,\s*"([^"]*)",\s*([\w:]+),\s*([\d.]+)f?\)', body)]
+# A MODE control shows the current switch label. Check its longest setting.
+def widest_label(kind, text):
+    if kind != "MODE":
+        return text
+    return {"x1": "x16", "AUTO": "HI RES", "FRAME": "TIMED",
+            "128 L": "1050 L", "0 DEG": "90 DEG", "ROWS": "ZIGZAG",
+            "NORM": "INVERT", "WRAP": "TRACE"}.get(text, text)
+
 if not items:
     sys.exit("no layout items found")
 preview = None
@@ -65,6 +73,7 @@ if preview:
     add("preview", preview[0] + preview[2] / 2, preview[1] + preview[3] / 2, preview[2], preview[3], "preview")
 add("panel header", W / 2, 8.5, 60, 14, "header")
 for kind, x, y, text, ident, extra in items:
+    text = widest_label(kind, text)
     name = f"{kind} {text or ident} @({x},{y})"
     if kind in SIZE and kind not in ("JACK", "LIGHT"):
         add(name, x, y, SIZE[kind], SIZE[kind], "knob"); label_above(name, x, y, text, R[kind])
@@ -78,6 +87,20 @@ for kind, x, y, text, ident, extra in items:
         add_text(name + " name", x, y - R["SW2"] - GAP_LABEL - CAP * LABEL / 2, label, LABEL)
         add_text(name + " " + up, x + 3.8, y - 2.5, up, NOTE, "l")
         add_text(name + " " + down, x + 3.8, y + 2.5, down, NOTE, "l")
+    elif kind == "SW3":
+        label, down, middle, up = text.split("|")
+        # Match three_way_switch.hpp. Reserve the complete hit area,
+        # including the highlight behind whichever word is selected.
+        left = x - extra / 2
+        add(name, left + 2.28, y, 4.56, 9.6, "switch")
+        label_above(name, x, y, label, 4.8)
+        width = extra - 5.16
+        if not label or not all((down, middle, up)) or len(set((down, middle, up))) != 3:
+            sys.exit("expected a heading and three different choices: " + name)
+        for word in (up, middle, down):
+            if text_width(word, NOTE) + 0.6 > width:
+                sys.exit(f"{word} too wide for {width:.2f} mm on {name}")
+        add(name + " choices", left + 5.16 + width / 2, y, width, 9.6, "choices", text)
     elif kind == "OUT":
         boxes.append((name, x - extra / 2, y - 4.2, x + extra / 2, y + 7.6, "plate", text))
     elif kind == "TEXT":
@@ -130,6 +153,12 @@ if args.png:
             size = (y1 - y0 - 0.3) / CAP
             cmd += ["-stroke", "none", "-fill", "#1b1b1b", "-pointsize", f"{size/EM*S:.1f}", "-gravity", "NorthWest",
                     "-annotate", f"+{x0*S:.0f}+{(y0 - (size - (y1-y0))/2.2)*S:.0f}", text]
+        elif kind == "choices":
+            for row, word in enumerate(reversed(text.split("|")[1:])):
+                cx = (x0 + x1) / 2
+                cy = y0 + (row + 0.5) * 3.2
+                cmd += ["-stroke", "none", "-fill", "#1b1b1b", "-pointsize", f"{NOTE/EM*S:.1f}", "-gravity", "NorthWest",
+                        "-annotate", f"+{(cx-text_width(word, NOTE)/2)*S:.0f}+{(cy-NOTE/2)*S:.0f}", word]
         elif kind == "rule":
             cmd += ["-stroke", "#1b1b1b", "-strokewidth", "2", "-draw", f"line {x0*S},{y0*S} {x1*S},{y0*S}"]
         elif kind in ("knob", "jack"):

@@ -1,6 +1,7 @@
 #pragma once
 #include "plugin.hpp"
 #include "panel_style.hpp"
+#include "three_way_switch.hpp"
 
 #include <algorithm>
 #include <string>
@@ -9,7 +10,10 @@
 // scripts/check-panel.py reads the same table to draw the panel to scale and to fail on any overlap, so the code and the
 // check cannot disagree about where a control is. X(kind, x, y, "label", id, extra), mm from the panel's top left:
 //   KNOB, SNAP, SMALL, TRIM   black knob, stepped black knob, small knob, trimmer; label above
+//   MODE     small stepped knob, displays the selected switch label and advances on click
+//   STEP     small stepped knob with a fixed label
 //   SW2      two-position switch: "NAME|UP|DOWN", the name above, the word for lever up and for lever down beside it
+//   SW3      three-position switch: "NAME|0|1|2" in saved value order, extra is the full width including the words
 //   JACK     input jack, label above
 //   OUT      output jack on its dark plate, extra is the plate width; label in the plate
 //   LIGHT    green light, label above
@@ -21,7 +25,45 @@ namespace panel_items {
 // words match (scripts/check-panel.py uses the same rule and fails if a word is not inside its plate with 0.5 mm to spare).
 inline float plateTextMm(float plateWidthMm) { return std::min(rasterlab_panel::PLATE_TEXT_MM, 0.26f * plateWidthMm); }
 
-enum class Kind { KNOB, SNAP, SMALL, TRIM, SW2, JACK, OUT, LIGHT, TEXT, LEFT, RULE };
+enum class Kind { KNOB, SNAP, SMALL, MODE, STEP, TRIM, SW2, SW3, JACK, OUT, LIGHT, TEXT, LEFT, RULE };
+
+struct StepKnob : RoundSmallBlackKnob {
+	StepKnob() { snap = true; forceLinear = true; }
+};
+
+// Short switches need an easy way to advance one step. As with PATTERN, do
+// not count a mouse release twice if the drag already crossed a detent.
+struct ModeKnob : StepKnob {
+	float start = 0.f;
+	void onDragStart(const DragStartEvent& e) override {
+		if (auto* q = getParamQuantity()) start = q->getValue();
+		StepKnob::onDragStart(e);
+	}
+	void onAction(const ActionEvent&) override {
+		auto* q = getParamQuantity();
+		if (!q || q->getValue() != start) return;
+		q->setValue(start >= q->getMaxValue() ? q->getMinValue() : std::round(start) + 1.f);
+		auto* change = new history::ParamChange;
+		change->name = "advance " + q->name;
+		change->moduleId = module->id;
+		change->paramId = paramId;
+		change->oldValue = start;
+		change->newValue = q->getValue();
+		APP->history->push(change);
+	}
+};
+
+struct ModeLabel : rasterlab_panel::PanelText {
+	ParamQuantity* quantity = nullptr;
+	float shown = -1e10f;
+	void step() override {
+		if (quantity && quantity->getValue() != shown) {
+			shown = quantity->getValue();
+			text = quantity->getDisplayValueString();
+		}
+		PanelText::step();
+	}
+};
 
 template <class TKnob>
 inline void knob(ModuleWidget* w, Module* m, float x, float y, const char* label, int id, float radiusMm) {
@@ -35,12 +77,34 @@ inline void place(ModuleWidget* w, Module* m, Kind kind, float x, float y, const
 	case Kind::KNOB: knob<RoundBlackKnob>(w, m, x, y, label, id, R_KNOB); break;
 	case Kind::SNAP: knob<RoundBlackSnapKnob>(w, m, x, y, label, id, R_KNOB); break;
 	case Kind::SMALL: knob<RoundSmallBlackKnob>(w, m, x, y, label, id, R_SMALL); break;
+	case Kind::STEP: knob<StepKnob>(w, m, x, y, label, id, R_SMALL); break;
+	case Kind::MODE: {
+		auto* display = new ModeLabel;
+		display->text = label;
+		display->quantity = m ? m->getParamQuantity(id) : nullptr;
+		display->sizeMm = LABEL_MM;
+		display->box.size = mm2px(Vec(20.f, LABEL_MM * 2.f));
+		display->box.pos = mm2px(Vec(x, y - R_SMALL - 1.4f - 0.561f * LABEL_MM / 2.f)) - display->box.size * 0.5f;
+		w->addChild(display);
+		auto* control = createParamCentered<ModeKnob>(mm2px(Vec(x, y)), m, id);
+		if (display->quantity)
+			control->speed = std::clamp(30.f / std::max(1.f, display->quantity->getMaxValue() - display->quantity->getMinValue()), 1.f, 10.f);
+		w->addParam(control);
+		break;
+	}
 	case Kind::TRIM: knob<Trimpot>(w, m, x, y, label, id, R_TRIM); break;
 	case Kind::SW2: {
 		const std::string text = label;
 		const size_t a = text.find('|'), b = text.find('|', a + 1);
 		addToggleLabels(w, Vec(x, y), text.substr(0, a), text.substr(a + 1, b - a - 1), text.substr(b + 1));
 		w->addParam(createParamCentered<CKSS>(mm2px(Vec(x, y)), m, id));
+		break;
+	}
+	case Kind::SW3: {
+		const std::string text = label;
+		const auto a = text.find('|'), b = text.find('|', a + 1), c = text.find('|', b + 1);
+		addThreeWaySwitch(w, m, Vec(x, y), id, text.substr(0, a),
+			{text.substr(a + 1, b - a - 1), text.substr(b + 1, c - b - 1), text.substr(c + 1)}, extra);
 		break;
 	}
 	case Kind::JACK:

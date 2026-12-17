@@ -6,14 +6,14 @@ modules, numbered VRU–01 to VRU–29. Rack's module browser lists them under t
 Out shows it. CV from any Rack module can drive the CV inputs, and two modules turn pictures into CV
 and back: Video Probe and Raster.
 
-This is version 2.5.0. It has been tested only on Apple silicon Macs.
+This is version 2.8.1. It has been tested only on Apple silicon Macs.
 
 ## Modules
 
 | No. | Module | What it does |
 | --- | --- | --- |
 | VRU–01 | [Deflection Yoke](#vru01-deflection-yoke) | Bends the raster of a picture with audio-rate deflection signals. |
-| VRU–02 | [Scan Processor](#vru02-scan-processor) | Draws a picture as scan lines lifted by its brightness, or by a second picture. |
+| VRU–02 | [Scan Processor](#vru02-scan-processor) | Draws a picture in lines, rings or XY sweeps. A second picture can lift the lines into a 3D surface. |
 | VRU–03 | [Scope Trace](#vru03-scope-trace) | An oscilloscope and Lissajous source for audio and CV, with phosphor persistence. |
 | VRU–04 | [Line Field](#vru04-line-field) | Turns a picture into a field of scan lines raised like a relief. |
 | VRU–05 | [Video Oscillator](#vru05-video-oscillator) | Three oscillators that make bars, rows and test patterns, with sound outputs. |
@@ -43,6 +43,48 @@ This is version 2.5.0. It has been tested only on Apple silicon Macs.
 | VRU–29 | [Raster](#vru29-raster) | Paints ordinary signals into a picture, line by line. |
 
 They are described in full, grouped by what they do, under [The modules](#the-modules).
+
+## New in 2.8.1
+
+- [Grazing Light](patches/15%20-%20Grazing%20Light.vcv) uses one moving texture to draw a horizon,
+  a diamond and a cylinder. [Source and Scan](patches/16%20-%20Source%20and%20Scan.vcv) shows
+  the source picture and the horizon side by side.
+- [Vasulka Sphere II](patches/14%20-%20Vasulka%20Sphere%20II.vcv) draws a sphere from two scans.
+  Press SEL on Display to compare the bent picture on A, the sphere on B and the source disc on C.
+  The patch uses only VRU and Rack's Notes module.
+- Every knob with exactly three settings is now a labelled switch. Click a word to select it directly
+  or click the lever to cycle. The panel highlights the selected word. The four reference switches on Deflection
+  Yoke, VISIBILITY on Scan Processor and MODE on Keyer keep their saved values. The existing three-way
+  switches on Deflection Yoke, Feedback, Video Mixer and Octoscillator also have clickable labels.
+
+## New in 2.8.0
+
+- [Scan Processor](#vru02-scan-processor) can turn the lifted picture in three dimensions and hide the lines behind a ridge. It can also trace spokes, rings, a spiral or a path drawn by two voltages.
+- Set any count from 8 to 1050 lines. Match [Scan Sync](#vru28-scan-sync) to the number under LINES and the same SLOW setting. The four original line presets still work.
+- Ten presets and [demos 11 to 13](#demo-patches) explore the new controls. The panel is 39 HP. See [Old patches](#old-patches) for a way to give wider panels room.
+
+## New in 2.7.0
+
+- [Deflection Yoke](#vru01-deflection-yoke) locks each coil and zoom independently to a field or a line.
+  A second and third picture can push the beam sideways and up or down. The new controls also cover
+  coil response, slow scan, blanking, intensity, retrace and the colour of the trail.
+- Five new presets and [demo 10](patches/10%20-%20Locked%20Coils.vcv) show what the controls do.
+  The panel is now 37 HP. An older patch with a neighbour immediately on the right may need more space.
+
+## New in 2.6.0
+
+- Display keeps the opening audio while the movie encoder starts. Each take has its own audio buffer,
+  so you can restart REC while the previous movie finishes saving.
+- Video Mixer safely picks up changes to the ALL averaging option while the patch runs.
+- The offline renderer now runs Video Probe and Raster together. Demo 9 shows the reconstructed picture.
+- Video Oscillator draws independent rows in parallel. Bars and Rows reuses matching scanlines.
+  Test cards update when the pattern, picture size or colour settings change. The feedback control still reads the last picture.
+- Focus splits horizontal filtering, vertical filtering and the final mix across the render pool.
+  Deflection Yoke and Scan Processor skip short sections of a line that cannot reach the rows being drawn.
+- Several modules can read the same finished picture directly. On the audio thread, each bus
+  carries only the settings for the module that owns it.
+- Rotator and Feedback handle a rounding error at the wrap seam that could crash a high-resolution render.
+- The [offline renderer](#seeing-a-patch-without-rack) can report where a patch spends its rendering time.
 
 ## New in 2.5.0
 
@@ -210,7 +252,7 @@ plugins can still read and write pictures through the [public bus API](#for-deve
 - Video jacks are labeled BUS, BUS IN, BUS A, BUS B and MATTE BUS. Display has inputs A, B and C
   and output THRU. Scan Processor has outputs BUS 1 and BUS 2, and a second video input, LIFT IN.
   Video Mixer has the VIDEO IN inputs A, B, C and D, then PATTERN, KEY and MATTE, and its output BUS.
-  Video Oscillator has FM IN, and Ramps, Keyer and Color Lab have MOD IN. Every other jack is CV or
+  Video Oscillator has FM IN. Ramps, Keyer and Color Lab have MOD IN. Deflection Yoke has X MOD and Y MOD. Every other jack is CV or
   audio. The Video Mixer's LIVE outputs are gates.
 - Black plates mark outputs, video and CV alike. Inputs sit on the bare panel, except Scope Trace's
   X IN and Y IN, which sit in outlined plates.
@@ -243,13 +285,14 @@ plugins can still read and write pictures through the [public bus API](#for-deve
 
 ### A picture as a control
 
-Four modules take a second picture and let its brightness, at each pixel, move one of their controls
-at that pixel. Each has one video input and an AMT knob. AMT runs from -1 to 1. Zero is the default,
+Five modules let the brightness of another picture move a control at each pixel.
+Each modulation picture has an AMT knob. AMT runs from -1 to 1. Zero is the default,
 and a negative amount reverses the effect. With nothing patched, or AMT at zero, the module makes the
 same picture as without the input.
 
 | Module | Input | What the picture moves |
 | --- | --- | --- |
+| Deflection Yoke (VRU–01) | X MOD and Y MOD | Horizontal and vertical beam displacement. Mid-grey leaves the beam where it was. |
 | Video Oscillator (VRU–05) | FM IN, with FM AMT | The frequency of oscillator A. |
 | Ramps (VRU–06) | MOD IN | The phase of layer A, up to one cycle either way at full AMT. |
 | Keyer (VRU–12) | MOD IN | THRESH, so the key opens at a different brightness in different places. |
@@ -291,6 +334,11 @@ bars, EBU-style 75% bars, EBU-style 100% bars, grayscale ramp, grid, Bars and Ro
 factory preset in the right-click Preset menu. The panel is 29 HP. The left block has three oscillator
 rows A, B and C, each with FREQ, WAVE, RANGE and LOCK in the same columns, then BEND and MIX (row A), FB and AMT
 (row B) and LEVEL (row C). The right block is a table of input jacks, columns A, B and C, rows FREQ, V/OCT, LOCK and IN; under it the other inputs (WAVE A, FB, HUE, BEND, FM IN); and at the bottom the outputs together: BUS, with the FRAME light above it, and SOUND A, B and C.
+
+Click PATTERN to advance one position, wrapping from Snow to Oscillator. Drag up or down to browse in either direction.
+The panel preview shows picture FM at its own resolution. To explore BEND, load **08 Bent Stripes**
+and turn BEND down to straighten the zigzags. For all three voices, load **09 Three Wave Weave**
+and sweep LEVEL to hear how C stays steady at SOUND C while its contribution to the picture changes.
 
 - Bars and Rows runs two oscillators, A and B, against the television scan. Each can draw bars across
   the picture or rows down it, locked to the scan or free running, with WAVE, BEND (B bends A), MIX and
@@ -407,7 +455,7 @@ inputs (BRIGHT, X, Y, R, G, B) and one video bus output, BUS.
   is drawn until a field of signal has arrived.
 
 How much picture there is, and SLOW. At SLOW x1 a line lasts 63.55 us at any LINES setting, so a line has only about 3
-samples at 48 kHz and the picture is about 3 columns wide. SLOW (x1 to x128, on Video Probe, Raster and Scan Sync) makes
+samples at 48 kHz and the picture is about 3 columns wide. SLOW (x1 to x128, on Video Probe, Raster, Scan Sync and Deflection Yoke) makes
 a picture take K fields of the video clock instead of one: with the same LINES every line lasts K times longer and has
 K times the samples. The picture is built over K fields, each field painting its slice into the picture on screen, so you
 see a steady picture being refreshed from the top down. Set SLOW and LINES the same on every module that scans or paints
@@ -457,7 +505,6 @@ Limits.
   ms at 240 lines) behind the sound.
 - Anything between 0 V and 10 V is a brightness. A bipolar audio signal needs an offset to be seen
   below its zero line.
-- Video Probe's outputs stay 0 V in `vru-render-patch`, so Raster is black there. It runs in Rack.
 
 ### Processors
 
@@ -469,13 +516,60 @@ Bends the raster the way a CRT's deflection coils do. Three coil oscillators, H,
 amount, rate, phase and wave. The coil inputs run at audio rate. It also has zoom, curl, twist, flips,
 edge, lines, spot, persistence and glow.
 
+Start with **10 - Locked Coils** and select A, B or C on Display. A shows the result, B the grid
+and C the shape. Set V DRIFT to zero. The grid stops rolling. Click FIELD on V REF and the waves
+run down the picture. Try changing the ratio below the switch.
+
+| Controls | How to use them |
+| --- | --- |
+| H, V, S, Z | The right section has one column per oscillator. Z here means zoom. In FREE the original RATE knob sets Hz. FIELD counts cycles per picture including flyback. LINE counts cycles per sweep and starts over at the top of the picture. |
+| Ratio and DRIFT | The second row divides or multiplies the reference from /16 through x1 to x16. FREE ignores it. DRIFT adds up to 2 Hz either way. Centre DRIFT and FINE for a steady whole ratio. A divided field can take several pictures to repeat. |
+| V/OCT, PHASE and coil inputs | V/OCT and phase CV work in all three modes. A cable in a coil or zoom input replaces its oscillator. DEPTH scales the three coils. Zoom has its own amount. |
+| AUTO, HI RES, SLOW | AUTO keeps the original audio-rate drive for free oscillators. Clock lock or coil shaping selects 256 internal steps per line automatically. HI RES uses those steps for free oscillators too. External cables carry Rack samples. SLOW stretches each sweep, up to x128, so more samples fit. Match Scan Sync to LINES and SLOW. |
+| X MOD, Y MOD | Patch video buses here. At +1 full white moves half a screen right or down before zoom and S rotation. Black moves the other way. The two amounts are independent of DEPTH. To steer with the output, return it through Frame Delay. |
+| COIL, FILTER, RING | COIL sets the cutoff. FILTER blends from direct drive to filtered coils. Try a square wave and bring up RING for overshoot at the corners. Turn FILTER down to let line-rate waves through. |
+| SAT, CROSS, HYST, ASYM | SAT rounds the peaks. CROSS feeds V into H and subtracts H from V. HYST holds the coil during small reversals. ASYM favours one polarity. Use zero to disable each effect. |
+| Z IN, BLANK, RETURN | Z IN controls light at audio rate. −5 V turns the beam off, +5 V doubles it. BLANK above 1 V cuts the beam. RETURN reveals the travel between sweeps. |
+| COMP, SPOT, SPOT X | COMP at full protects brightness as H SIZE or V SIZE collapses. Turn it down to let the light build up. SPOT sets vertical beam spread. SPOT X adds horizontal spread. |
+| R/G/B POS, FRAME, TIMED | POS shifts each colour horizontally. FRAME decays once per render. TIMED follows elapsed Rack audio time and enables R/G/B TIME, each a quarter to four times the PERSIST decay time. |
+
+The original 20 HP of controls stays on the left. All new controls start neutral. A new Yoke still
+has the original H bend, so set DEPTH to zero to see only the picture modulation.
+
 #### VRU–02 Scan Processor
 
-Lifts each scanline by the picture's luma, so the picture becomes a vector-monitor relief. Deflection,
-blank and Z inputs run at audio rate. It has two BUS outputs, BUS 1 and BUS 2, that carry the same bus.
-LIFT IN takes a second picture: its brightness lifts the lines while BUS IN still sets how bright they
-are and what color. That keeps an outline round while the texture changes. With nothing in LIFT IN,
-BUS IN lifts itself.
+Patch a picture into BUS IN and either BUS output into Display. Turn LIFT up. Bright areas rise
+and the dark parts stay near their scanline. For a second source, put a moving shape into LIFT IN.
+Now the shape moves the lines while BUS IN supplies the light and colour. BUS 1 and BUS 2 carry
+the same picture.
+
+Start with **11 - Light and Relief**. On Display, A shows the result, B the colour and C the height
+map. Turn the AMT knobs under TILT and YAW to zero to hold the camera still. Click VEIL on VISIBILITY
+and raise PASS to see the lines behind each ridge. Click CLEAR to see every line. The small knobs
+that show a setting advance one step per click. Drag to go either way.
+
+| Controls | What changes |
+| --- | --- |
+| Line preset, COUNT, SLOW | Park COUNT fully left to select 128, 256, 525 or 1050 on the preset knob. Turn COUNT right to choose 8 through 1050 in single lines. Double-click COUNT to return to the preset. The LINES readout includes CV. SLOW stretches the sweep up to 128 times, giving X, Y, Z and BLANK more samples per line. |
+| H POS, V POS, WIDTH, HEIGHT | Place and scale the image. For a horizontal mirror set WIDTH to −1 and H POS to 1. The 90 DEG setting exchanges the axes after drawing. |
+| LIFT, BLACK, GAMMA | LIFT sets the height and direction. Raise BLACK to flatten the shadows. GAMMA above one lifts midtones. The controls affect the height map, leaving the source colours alone. |
+| NORM, INVERT, UNI, BI | INVERT exchanges high and low areas. In UNI, black rests on the scanline. In BI, middle grey rests there and black and white move in opposite directions. |
+| SMOOTH, DETAIL | SMOOTH averages heights along a line. DETAIL brings back short edges. Try both on a noisy picture. |
+| FLAT, 3D | FLAT lifts lines straight up. In 3D, LIFT becomes height above the surface. DEPTH scales that height. TILT, YAW and ROLL turn it around PIVOT X, Y and Z. LENS adds perspective. DIST moves the camera when LENS is above zero. |
+| CLEAR, HIDE, VEIL | CLEAR draws every stroke. HIDE removes strokes behind the surface. VEIL lets PASS set how much of their light gets through. HIDE and VEIL use an extra depth calculation. |
+| ROWS, ZIGZAG | ROWS reads each line left to right. ZIGZAG reverses the timing of X, Y, Z and BLANK on alternate lines. Patch a signal into one of them to see the alternating direction. |
+| RAYS, RINGS, SPIRAL, ANGLE | RAYS runs from the centre to the rim. RINGS draws concentric circles. Each line in SPIRAL makes one turn and meets the next. ANGLE rotates the sweep in any mode. |
+| WRAP, TRACE | WRAP winds the picture rows around the path. TRACE picks up the colour and height under a rotated, polar or XY sweep. The plain, unrotated raster uses its usual line averages in either setting. Try **12 - Spiral Study**. |
+| X IN, Y IN, XY | Normally these are filtered deflection signals. In XY each patched axis takes an absolute position, −5 V to +5 V from left to right or top to bottom. An open axis keeps its raster sweep. **13 - Drawing by Voltage** patches Vector Osc to both. Start with LIFT at zero. |
+| MONO, RGB, LEVEL, Z GAIN | MONO uses a pale green phosphor. RGB follows BUS IN. LEVEL sets overall light and Z GAIN makes brighter parts of the source shine more strongly. |
+| Z IN, BLANK | These act at each point on the sweep. −5 V at Z IN turns the beam off, +5 V doubles its light. BLANK above 1 V cuts it off. |
+| SPOT, PERSIST, GLOW | Set line thickness, the trail left behind and the light around the beam. |
+| FRAME, TIMED | FRAME decays once per render. TIMED uses elapsed Rack audio time. With PERSIST above zero the three TIME knobs then scale the red, green and blue decay times independently from a quarter to four times the usual length. |
+
+The two banks of knobs with AMT underneath have one CV jack per knob. At full AMT, 5 V adds the
+knob's entire range. Centre AMT to remove the modulation, or turn it left to reverse it. COUNT CV
+starts at the selected preset when COUNT is parked. The four CV jacks at the left retain their own
+scales. LIFT, H POS and V POS add one unit per 5 V. LEVEL covers its whole range in 10 V.
 
 #### VRU–04 Line Field
 
@@ -528,10 +622,9 @@ Drives, biases, folds, mirrors and quantizes the RGB or luma values.
 
 #### VRU–12 Keyer
 
-Cuts a matte from the picture's luma. MODE sends out the Matte, a Color or a Fill. MOD IN takes a
-second picture whose brightness moves the threshold at each pixel, so the key opens at a different
-brightness in different places; AMT sets how far. It still cuts a key anywhere in a chain and puts its
-matte out as a picture.
+Cuts a matte from the picture's luma. Set MODE to MATTE for the greyscale mask, COLOR for the
+mask painted with HUE, or FILL for the source picture seen through the mask. MIX blends the result
+with the original. A second picture on MOD IN shifts the threshold at each pixel. AMT sets how far.
 
 #### VRU–13 Bus Mixer
 
@@ -808,9 +901,9 @@ It has no video bus. It is 10 HP wide, with a LINES knob and four outputs.
   about three samples long (3.05 at 48 kHz), so at SLOW x1 these two are coarse: LINE is a pulse about every third
   sample and ACROSS is a ramp of three steps. SLOW (x1 to x128) slows the picture: a picture takes K fields and a line K
   times as long, TOP pulses once per slow picture, DOWN ramps over the whole of it, and LINE and ACROSS follow the slow
-  line (x32 is about 98 samples a line). Set SLOW and LINES the same as the Video Probe or Raster you are driving. They are
+  line (x32 is about 98 samples a line). Match SLOW and LINES on the modules you connect. They are
   also useful as audio.
-- LINES sets how many visible lines a picture has, 120 to 600 (240 by default, which is 59.94 pictures a
+- LINES sets how many visible lines a picture has, 8 to 1050 (240 by default, which is 59.94 pictures a
   second). Set it to the same number as the scan module you are driving.
 - Patch DOWN into a Deflection Yoke coil input or a Scan Processor's deflection input and you get a
   slanted line that does not move. Patch TOP into a ramp or envelope generator's reset and its ramp starts
@@ -897,6 +990,13 @@ free VCV Fundamental and Core modules. Each patch has a Notes module that says w
 | `7 - Loop Through A Delay.vcv` | A Video Mixer, Rotator and Frame Delay in a loop leave a spiralling trail behind a moving shape. |
 | `8 - One Oscillator Bends Another.vcv` | One Video Oscillator sends its picture into FM IN of a second, so the second one's bars bunch and spread. |
 | `9 - A Picture Through A Signal.vcv` | A Video Probe with SCAN on reads a Shapes picture as a signal, and a Raster paints that signal back into a picture. |
+| `10 - Locked Coils.vcv` | A grid bends around a shape. A delayed copy of the picture drives the other axis. |
+| `11 - Light and Relief.vcv` | Two pictures set the colour and height of a rotating surface. Compare them with Display B and C. |
+| `12 - Spiral Study.vcv` | A star lifts a spiral. Switch between WRAP and TRACE to change how the stripes travel along it. |
+| `13 - Drawing by Voltage.vcv` | Vector Osc draws an XY path across a colour field. |
+| [14 - Vasulka Sphere II.vcv](patches/14%20-%20Vasulka%20Sphere%20II.vcv) | Two Scan Processors bend rows and a spiral around a sphere. Deflection Yoke bends the whole picture. |
+| [15 - Grazing Light.vcv](patches/15%20-%20Grazing%20Light.vcv) | A rippling horizon, a diamond and an open cylinder, all in black and white. Use SEL to change views. |
+| [16 - Source and Scan.vcv](patches/16%20-%20Source%20and%20Scan.vcv) | Two Displays show the source picture and the horizon from demo 15 side by side. |
 | `70s V slow tide.vcv` | A patch that plays itself for leaving running: one film through a Frame Delay, Feedback and a Rotator, moved by slow LFOs. It needs a video (see below) and the free Marbles module from Audible Instruments. |
 
 `Folded-Aurora.vcv` and `Scan-Landscape.vcv` are two older patches in `patches/` that are not in the
@@ -913,11 +1013,67 @@ Right-click the Video Player, choose "Open video file...", and pick the MP4. Any
 too. The original GIF is on Wikimedia Commons:
 https://commons.wikimedia.org/wiki/File:Muybridge_race_horse_animated.gif
 
+### Playing Vasulka Sphere II
+
+Use SEL to follow the picture backwards through the patch.
+
+- **A · Deflection Yoke.** H REF starts at FIELD. Click LINE to move the bend inside each sweep.
+  Return to FIELD and click the ratio below it once to go from ×2 to ×3.
+- **B · Scan Processors.** The left one draws rows, the right one a spiral. On the left,
+  click HIDE to remove the rows that curve out of sight. CLEAR brings them back. In VEIL,
+  turn PASS to set how much of those rows you see. Each scan controls its own strokes.
+- **C · Keyer.** MATTE gives the disc a sharp rim. Try COLOR and FILL, then go back to B.
+  The two colour gradients change while the outline of the sphere stays round.
+
+Shapes makes a disc that fades evenly from white at the centre to black at the edge. Both inputs
+of the first Bus Mixer take that disc. SCREEN turns the slope into a parabola. Both Scan Processors
+read it at LIFT IN with GAMMA at 2. Opposite LIFT settings form the two halves of the sphere.
+The same LFOs move both cameras so their rims meet.
+
+### Grazing Light and Source and Scan
+
+At [18:46 in Steina and Woody Vasulka’s *Objects*](https://www.youtube.com/watch?v=_wBu_q3cRrI&t=1126s),
+two small white peaks rise above a rippling horizon. Go back to [18:27](https://www.youtube.com/watch?v=_wBu_q3cRrI&t=1107s)
+to see the shore. Steina describes sheep feeding on seaweed in Iceland in her account of the related
+[*Variation on Grazing*, pp. 7–8](https://www.espacemultimediagantner.cg90.net/wp-content/uploads/2015/01/GUIDE_EXPO_VASULKA.pdf#page=7).
+These patches make their own moving picture in VRU. They need no movie or network connection.
+
+In **15**, leave SEL on **A** and watch the two peaks cross. The Scan Processor wraps the picture
+around 188 rings viewed almost edge-on. Light builds where the lines crowd together.
+Turn COUNT down toward 90 to see the gaps. Try VEIL and raise PASS to bring back the hidden lines.
+**B** and **C** use the Deflection Yokes on the fourth and fifth rows. Two sine ramps a quarter
+cycle apart bend the picture into a cylinder. Tapering the two signals toward the ends produces
+the diamond. Turn AMT under S COIL on the corresponding Yoke to tilt the form.
+
+In **16**, watch the spots on the left screen become peaks on the right. Each SEL works independently.
+
+| SEL | Left Display | Right Display |
+| --- | --- | --- |
+| A | The moving picture at BUS IN sets the light. | The finished horizon, with focus, contrast and grain. |
+| B | The greys at LIFT IN set the height. | The scan before the final processing. |
+| C | The two moving Shapes on their own. | The frozen frame of Snow that supplies the water texture. |
+
+Set the left Display to **B** and keep the right on **A**. Turn MIX on the first Bus Mixer to the
+right of the Scan Processor from 0.317 toward zero. The ripples flatten while the light keeps moving.
+At zero, SCREEN combines a ramp with itself to give `1 − r²`, where `r` is the ring radius.
+GAMMA at 2 takes the square root, giving the dome its profile.
+
 ## Old patches
 
-Patches saved by earlier versions load in version 2.5.0. The new inputs and options are added so that
-an old patch makes the same picture as before: Feedback's "Fade trails fully to black" loads off, and
-FM IN, MOD IN, LIFT IN and the settings that default to off change nothing until you use them.
+Patches saved by earlier versions load in 2.8.1. The new controls preserve the original settings and
+cables. The wrap seam in Rotator and Feedback now samples the start of the image when rounding used
+to carry it past the end. This fixes a crash and can change a few pixels in an old picture.
+
+Deflection Yoke grew from 20 to 37 HP in 2.7.0 and Scan Processor from 13 to 39 HP in 2.8.0.
+If a panel overlaps its neighbour, move the panels in Rack or use the optional helper in this
+repository. Run it with just a source path to see how many modules would move. With a second
+path it saves a new copy and refuses to overwrite an existing file. It shifts the neighbours
+to the right together and preserves the cables. Compressed Rack patches require `zstd`.
+
+```sh
+python3 scripts/space-vru-panels.py "Original.vcv"
+python3 scripts/space-vru-panels.py "Original.vcv" "Roomier copy.vcv"
+```
 
 Version 2.1.0 gave two modules new internal names: Wobbulator is now DeflectionYoke and RuttEtra is now
 ScanProcessor. Panels, names and every parameter are unchanged, but a patch saved with 2.0.0 that uses the
@@ -965,10 +1121,11 @@ You need the Rack SDK that matches your Rack version and the Xcode command line 
 ./scripts/download-rack-sdk.sh 2.6.6     # use the version that matches your Rack
 export RACK_DIR="$PWD/Rack-SDK"
 make
-make dist                                # writes dist/VideoResearchUnit-<version>-mac-arm64.vcvplugin
+make dist                                # recreates dist and writes the .vcvplugin there
+make test-package VRU_DIR=dist/VideoResearchUnit  # check the unpacked plugin on macOS
 make install                             # builds, then copies the plugin into Rack's plugins folder
 make test                                # unit tests, bus API tests, demo patch render check, Display capture and Syphon round trip
-make tsan                                # thread-sanitizer builds of the bus API service and render pool tests
+make tsan                                # thread checks for the render service, beam modules, clock and buffers
 make bench                               # render timing benchmarks
 ```
 
@@ -980,7 +1137,15 @@ needs python3. To build without Syphon, run `RASTERLAB_SYPHON=0 make`.
 If a build fails with a tapi error such as "unknown architecture", try setting
 `DEVELOPER_DIR=/Library/Developer/CommandLineTools`.
 
-`make release-extras` builds the demo download from `patches/`.
+`make release-extras` builds the demo download from `patches/`. Run it after `make dist` because
+the Rack SDK replaces the whole `dist` directory. Use a separate build directory for each version
+when keeping several builds.
+
+`make test-package` loads the plugin in `VRU_DIR` with the Rack SDK. It checks model registration,
+the bus API, the beam and clock panels, and every three-position control in the catalogue.
+It clicks the switch labels and checks undo and redo. It needs the Rack component SVGs. Set `RACK_RESOURCES`
+to your Rack application's `Contents/Resources` directory if you use a different location from
+`/Applications/VCV Rack 2 Pro.app`. This test runs without a window or a patch open.
 
 ## For developers
 
@@ -1018,7 +1183,7 @@ headers are under the MIT license (see [License](#license)).
 
 ```sh
 export DYLD_LIBRARY_PATH="$RACK_DIR"   # libRack.dylib is found there
-build/vru-render-patch PATCH.vcv --out DIR [--seconds 2] [--frames 4] [--size 640x480] [--seed 1] [--fps 60] [--thread-mode]
+build/vru-render-patch PATCH.vcv --out DIR [--seconds 2] [--frames 4] [--size 640x480] [--seed 1] [--fps 60] [--thread-mode] [--precision] [--profile] [--hash]
 ```
 
 It reads plain JSON patches and zstd tar patches (the second needs `zstd` and `tar` on the PATH). It
@@ -1029,12 +1194,25 @@ second, and the tool writes `--frames` PNGs at evenly spaced times to
 `DIR/display-<module id>-frame-<n>-<ms>ms.png`. It also writes `DIR/report.txt`, which says for every
 module whether it ran for real, was a stand-in, or was unsupported. Read it before you trust a picture.
 The same patch, options and seed give byte-identical PNGs. With `--thread-mode` the service's
-thread-mode tick is driven synchronously; the PNGs are identical to the default mode.
+thread-mode tick is driven synchronously. Video Probe samples its bus at 320 × 240 and can drive Raster,
+as in demo 9. In thread mode, a Probe can sample a larger Display picture of the same bus averaged down
+to that size, as in Rack.
+
+For timing, build the separate optimized tool with `make render-bench`. For example, with
+`DYLD_LIBRARY_PATH` set as above, run
+
+```sh
+build/vru-render-bench "patches/4 - Slow Scan Processor.vcv" --out build/profile --thread-mode --profile --size 1280x960
+```
+
+`--profile` writes the mean and longest render of each bus to the report. A node's time excludes its
+inputs. A shared input counts once. With `--thread-mode`, the TICK line also reports the time for the
+whole render service, including the 95th percentile. These times exclude Rack's interface, playback,
+audio processing and PNG encoding. `--hash` prints a checksum of each Display picture to standard output.
 
 Its limits:
 
-- Every VRU module is real except these. Video Probe runs but its outputs stay 0 V, because its sampler
-  is fed by the widget, and this tool builds no widgets. Video Player and Syphon In have no source
+- Video Player and Syphon In have no source
   offline, so they draw a labelled color-bar test card. Syphon Out is not built, because it has no
   output a Display could show.
 - Other plugins cannot run. Fundamental LFO, VCO, Noise, VCA and 8vert have stand-ins, listed in the

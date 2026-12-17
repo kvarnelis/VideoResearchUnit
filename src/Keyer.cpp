@@ -1,5 +1,6 @@
 #include "plugin.hpp"
 #include "panel_style.hpp"
+#include "three_way_switch.hpp"
 #include "video_bus.hpp"
 
 #include <atomic>
@@ -29,12 +30,14 @@ struct KeyerWidget : ModuleWidget {
 		addKnobLabel(this, Vec(rowX(W, 4, 2, P), 32), "GAIN");
 		addParam(createParamCentered<RoundBlackKnob>(mm2px(Vec(rowX(W, 4, 2, P), 32)), module, Keyer::GAIN_PARAM));
 
-		addKnobLabel(this, Vec(rowX(W, 4, 0, P), 54), "MODE", R_SMALL);
-		addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(rowX(W, 4, 0, P), 54)), module, Keyer::MODE_PARAM));
-		addKnobLabel(this, Vec(rowX(W, 4, 1, P), 54), "SOFT", R_SMALL);
-		addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(rowX(W, 4, 1, P), 54)), module, Keyer::SOFT_PARAM));
-		addKnobLabel(this, Vec(rowX(W, 4, 2, P), 54), "HUE", R_SMALL);
-		addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(rowX(W, 4, 2, P), 54)), module, Keyer::HUE_PARAM));
+		addThreeWaySwitch(this, module, Vec(9.3f, 54.96f), Keyer::MODE_PARAM,
+			"MODE", {"MATTE", "COLOR", "FILL"}, 15.2f);
+		// Leave the jack row in place and space the knobs beside the switch.
+		const Vec soft(21.7f, 54.f), hue(32.7f, 54.f);
+		addKnobLabel(this, soft, "SOFT", R_SMALL);
+		addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(soft), module, Keyer::SOFT_PARAM));
+		addKnobLabel(this, hue, "HUE", R_SMALL);
+		addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(hue), module, Keyer::HUE_PARAM));
 		addKnobLabel(this, Vec(rowX(W, 4, 3, P), 54), "MIX", R_SMALL);
 		addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(rowX(W, 4, 3, P), 54)), module, Keyer::MIX_PARAM));
 

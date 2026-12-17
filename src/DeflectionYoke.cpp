@@ -6,6 +6,9 @@
 #include "crt_beam.hpp"
 #include "video_bus.hpp"
 #include "deflection_yoke_math.hpp"
+#include "slow_param.hpp"
+#include "panel_items.hpp"
+#include "deflection_yoke_layout.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -83,6 +86,15 @@ struct DeflectionYoke : Module {
 		S_WAVE_PARAM,     // S coil waveform
 		Y_PHASE_PARAM,    // V coil phase against the H coil, -0.5..0.5 cycles (0 keeps the quarter-cycle lead)
 		S_PHASE_PARAM,    // S coil phase, -0.5..0.5 cycles
+		// 2.7.0. Axis order matches the signal channels, with zoom before S.
+		H_REF_PARAM, V_REF_PARAM, Z_REF_PARAM, S_REF_PARAM,
+		H_RATIO_PARAM, V_RATIO_PARAM, Z_RATIO_PARAM, S_RATIO_PARAM,
+		H_DRIFT_PARAM, V_DRIFT_PARAM, Z_DRIFT_PARAM, S_DRIFT_PARAM,
+		DETAIL_PARAM, SLOW_PARAM, X_MOD_PARAM, Y_MOD_PARAM,
+		RESPONSE_PARAM, RESONANCE_PARAM, SATURATION_PARAM, COUPLING_PARAM, HYSTERESIS_PARAM, ASYMMETRY_PARAM,
+		RETRACE_PARAM, COMPENSATE_PARAM, SPOT_X_PARAM,
+		R_SHIFT_PARAM, G_SHIFT_PARAM, B_SHIFT_PARAM,
+		TIMED_PARAM, R_TIME_PARAM, G_TIME_PARAM, B_TIME_PARAM,
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -115,6 +127,8 @@ struct DeflectionYoke : Module {
 		GLOW_INPUT,
 		FLIP_H_INPUT,     // gate: above 1 V inverts the switch
 		FLIP_V_INPUT,
+		X_MOD_INPUT, Y_MOD_INPUT, Z_INPUT, BLANK_INPUT,
+		RESPONSE_INPUT, RESONANCE_INPUT, SATURATION_INPUT, COUPLING_INPUT, RETRACE_INPUT, COMPENSATE_INPUT,
 		INPUTS_LEN
 	};
 	enum OutputId {
@@ -151,12 +165,14 @@ struct DeflectionYoke : Module {
 	float zKnobHz = 1.f;
 	float fineKnobRatio = 1.f;
 	DeflectionYokeParams wobble;
+	vclock::Clock scanClock;
+	yoke_drive::Motion motion[4];
 	bool lastActive = false;
 	int lastInputBusId = 0;
 	int lastOutputBusId = 0;
 
 	DeflectionYoke() {
-		signalSlotId = signalRingAllocate();
+		signalSlotId = signalRingAllocateYoke();
 		controlDivider.setDivision(kControlDivision);
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
 
@@ -197,6 +213,43 @@ struct DeflectionYoke : Module {
 		coil->maxHz = kCoilMaxHz;
 		configParam(PERSIST_PARAM, 0.f, 1.f, 0.35f, "Persistence");
 		configParam(GLOW_PARAM, 0.f, 2.f, 0.4f, "Glow");
+
+		const char* names[] = {"H", "V", "Z", "S"};
+		std::vector<std::string> ratios;
+		for (int i = -15; i <= 15; ++i)
+			ratios.push_back((i < 0 ? "/" : "x") + std::to_string(1 + std::abs(i)));
+		for (int i = 0; i < 4; ++i) {
+			const std::string axis(names[i]);
+			const std::string name = i == 2 ? "Zoom" : axis + " coil";
+			configSwitch(H_REF_PARAM + i, 0.f, 2.f, 0.f, name + " reference",
+				{axis + " FREE", axis + " FIELD", axis + " LINE"})->description =
+				"FREE uses RATE. FIELD follows the picture clock. LINE follows the horizontal sweep. A cable in the source jack replaces the oscillator.";
+			configSwitch(H_RATIO_PARAM + i, -15.f, 15.f, 0.f, name + " clock ratio", ratios)->description =
+				"Divide or multiply the field or line rate. Ignored in FREE.";
+			configParam(H_DRIFT_PARAM + i, -2.f, 2.f, 0.f, name + " drift", " Hz")->description =
+				"Fine offset in cycles per second. Centre holds the selected rate.";
+		}
+		configSwitch(DETAIL_PARAM, 0.f, 1.f, 0.f, "Free oscillator resolution", {"AUTO", "HI RES"})->description =
+			"HI RES samples phase at 256 steps per line. Clock lock and coil shaping enable this automatically. Cables stay at Rack rate.";
+		configSlow(this, SLOW_PARAM);
+		configParam(X_MOD_PARAM, -1.f, 1.f, 0.f, "X picture displacement", " widths");
+		configParam(Y_MOD_PARAM, -1.f, 1.f, 0.f, "Y picture displacement", " heights");
+		configParam(RESPONSE_PARAM, 0.f, 1.f, 1.f, "Coil filter mix")->description = "0 bypasses the winding low-pass and its resonance. 1 applies both fully.";
+		configParam(RESONANCE_PARAM, 0.f, 1.f, 0.f, "Coil resonance")->description = "Ringing near the COIL cutoff.";
+		configParam(SATURATION_PARAM, 0.f, 1.f, 0.f, "Coil saturation");
+		configParam(COUPLING_PARAM, -1.f, 1.f, 0.f, "Coupling between H and V");
+		configParam(HYSTERESIS_PARAM, 0.f, 1.f, 0.f, "Coil hysteresis")->description = "How far a drive must reverse before the coil follows.";
+		configParam(ASYMMETRY_PARAM, -1.f, 1.f, 0.f, "Coil asymmetry");
+		configParam(RETRACE_PARAM, 0.f, 1.f, 0.f, "Visible retrace")->description = "Light on the return from the end of each line to the next start.";
+		configParam(COMPENSATE_PARAM, 0.f, 1.f, 1.f, "Collapse compensation")->description = "Turn down for a hotter beam when the raster collapses.";
+		configParam(SPOT_X_PARAM, 0.f, 1.5f, 0.f, "Horizontal spot size", " pitches");
+		configSwitch(TIMED_PARAM, 0.f, 1.f, 0.f, "Phosphor timebase", {"FRAME", "TIMED"})->description =
+			"FRAME retains the original decay per render. TIMED uses elapsed audio time and the RGB decay controls.";
+		for (int c = 0; c < 3; ++c) {
+			const std::string colour = c == 0 ? "Red" : c == 1 ? "Green" : "Blue";
+			configParam(R_SHIFT_PARAM + c, -0.03f, 0.03f, 0.f, colour + " convergence", "%", 0.f, 100.f);
+			configParam(R_TIME_PARAM + c, -2.f, 2.f, 0.f, colour + " decay in TIMED", "x", 2.f);
+		}
 
 		describeParam(X_BEND_PARAM, "How hard the H coil pushes the beam sideways. Negative reverses the push.");
 		describeParam(Y_BEND_PARAM, "How hard the V coil pushes the beam up and down. Negative reverses the push.");
@@ -255,6 +308,16 @@ struct DeflectionYoke : Module {
 		configInput(GLOW_INPUT, "Glow CV");
 		configInput(FLIP_H_INPUT, "Flip horizontal gate");
 		configInput(FLIP_V_INPUT, "Flip vertical gate");
+		configInput(X_MOD_INPUT, "X modulation picture (mid-grey is neutral)");
+		configInput(Y_MOD_INPUT, "Y modulation picture (mid-grey is neutral)");
+		configInput(Z_INPUT, "Beam Z, audio rate (-5 V off, 0 V unchanged, +5 V double)");
+		configInput(BLANK_INPUT, "Beam blanking gate (above 1 V)");
+		configInput(RESPONSE_INPUT, "Coil filter mix CV");
+		configInput(RESONANCE_INPUT, "Resonance CV");
+		configInput(SATURATION_INPUT, "Saturation CV");
+		configInput(COUPLING_INPUT, "Coupling CV");
+		configInput(RETRACE_INPUT, "Retrace CV");
+		configInput(COMPENSATE_INPUT, "Collapse compensation CV");
 		configOutput(VIDEO_BUS_OUTPUT, "Video bus token");
 
 		describeInput(X_BEND_INPUT, "Audio-rate signal for the H coil, +/-5 V full scale. A cable here replaces the oscillator.");
@@ -366,6 +429,75 @@ struct DeflectionYoke : Module {
 		wobble.glow = deflection_yoke::rangeWithCv(params[GLOW_PARAM].getValue(), cv(GLOW_INPUT), 0.f, 2.f);
 		wobble.hSize = deflection_yoke::rangeWithCv(params[H_SIZE_PARAM].getValue(), cv(H_SIZE_INPUT), 0.f, 1.f);
 		wobble.vSize = deflection_yoke::rangeWithCv(params[V_SIZE_PARAM].getValue(), cv(V_SIZE_INPUT), 0.f, 1.f);
+		wobble.slow = vclock::slowFromStep(params[SLOW_PARAM].getValue());
+		scanClock = vclock::Clock(sampleRate, wobble.lines, wobble.slow);
+		auto& drive = wobble.drive;
+		drive.cutoff = cutoff;
+		drive.beamInput = inputs[Z_INPUT].isConnected() || inputs[BLANK_INPUT].isConnected();
+		drive.highResolution = params[DETAIL_PARAM].getValue() >= 0.5f;
+		constexpr int source[4] = {X_BEND_INPUT, Y_BEND_INPUT, ZOOM_INPUT, S_BEND_INPUT};
+		constexpr int wave[4] = {X_WAVE_PARAM, Y_WAVE_PARAM, -1, S_WAVE_PARAM};
+		float* knob[4] = {&xKnobHz, &yKnobHz, &zKnobHz, &sKnobHz};
+		for (int i = 0; i < 4; ++i) {
+			auto& o = drive.osc[i];
+			o.reference = static_cast<int>(std::lround(params[H_REF_PARAM + i].getValue()));
+			o.step = static_cast<int>(std::lround(params[H_RATIO_PARAM + i].getValue()));
+			o.drift = params[H_DRIFT_PARAM + i].getValue();
+			o.external = inputs[source[i]].isConnected();
+			o.wave = wave[i] < 0 ? 0 : static_cast<int>(std::lround(params[wave[i]].getValue()));
+			o.hz = yoke_drive::ratio(o.step) * (o.reference == yoke_drive::Line
+				? 1.0 / scanClock.lineSeconds() : scanClock.fieldRateHz());
+			if (o.reference == yoke_drive::Free) *knob[i] += o.drift;
+		}
+		auto adjusted = [&](int id, int input) { return clamp(params[id].getValue() + 0.2f * cv(input), 0.f, 1.f); };
+		drive.response = adjusted(RESPONSE_PARAM, RESPONSE_INPUT);
+		drive.resonance = adjusted(RESONANCE_PARAM, RESONANCE_INPUT);
+		drive.saturation = adjusted(SATURATION_PARAM, SATURATION_INPUT);
+		drive.coupling = deflection_yoke::amountWithCv(params[COUPLING_PARAM].getValue(), cv(COUPLING_INPUT));
+		drive.hysteresis = params[HYSTERESIS_PARAM].getValue();
+		drive.asymmetry = params[ASYMMETRY_PARAM].getValue();
+		wobble.retrace = adjusted(RETRACE_PARAM, RETRACE_INPUT);
+		wobble.compensation = adjusted(COMPENSATE_PARAM, COMPENSATE_INPUT);
+		wobble.beam.spotX = params[SPOT_X_PARAM].getValue();
+		wobble.beam.timed = params[TIMED_PARAM].getValue() >= 0.5f;
+		for (int c = 0; c < 3; ++c) {
+			wobble.beam.offset[c] = params[R_SHIFT_PARAM + c].getValue();
+			wobble.beam.decay[c] = std::exp2(params[R_TIME_PARAM + c].getValue());
+		}
+		for (int a = 0; a < 2; ++a) {
+			const int id = videoBusIdFromVoltage(cv(X_MOD_INPUT + a));
+			wobble.modBus[a] = id == videoBus.id() ? 0 : id;
+			wobble.modAmount[a] = params[X_MOD_PARAM + a].getValue();
+		}
+	}
+
+	// Keep the extra drive products out of the original winding calculation.
+	// Combining them changes the order of the float products under Rack's optimizer.
+	void pushDrive(const float* samples, const ProcessArgs& args, bool reset, float fine, float depth,
+			float xAmount, float yAmount, float sAmount, float zoomAmount,
+			float phaseOffset, float yPhaseOffset, float sPhaseOffset) {
+		// The original four channels stay unchanged. The side bank lets the renderer
+		// reconstruct a carrier between audio samples and keeps Z and BLANK synchronous.
+		float aux[kYokeAuxChannels] {};
+		constexpr int pitchInput[4] = {RATE_INPUT, Y_RATE_INPUT, Z_RATE_INPUT, S_RATE_INPUT};
+		constexpr int sources[4] = {X_BEND_INPUT, Y_BEND_INPUT, ZOOM_INPUT, S_BEND_INPUT};
+		const double phases[4] = {xPhase, yPhase, zPhase, sPhase};
+		const double offsets[4] = {phaseOffset, phaseOffset + 0.25 + yPhaseOffset, phaseOffset, phaseOffset + sPhaseOffset};
+		for (int i = 0; i < 4; ++i) {
+			const auto& o = wobble.drive.osc[i];
+			double pitch = i == 2 ? 1.0 : fine;
+			if (o.reference != yoke_drive::Free && inputs[pitchInput[i]].isConnected())
+				pitch *= deflection_yoke::octaveRatio(cv(pitchInput[i]));
+			const float phase = motion[i].push(o, phases[i], offsets[i], pitch, reset, args.frame, scanClock);
+			aux[i] = o.external ? cable(sources[i]) : phase;
+		}
+		aux[4] = depth * xAmount * kDeflectFullScale;
+		aux[5] = depth * yAmount * kDeflectFullScale;
+		aux[6] = 2.f * zoomAmount;
+		aux[7] = depth * sAmount;
+		aux[8] = cable(Z_INPUT);
+		aux[9] = cv(BLANK_INPUT) > 1.f ? 1.f : 0.f;
+		signalRingPushYokeAt(signalSlotId, samples, aux, args.frame);
 	}
 
 	void process(const ProcessArgs& args) override {
@@ -373,7 +505,8 @@ struct DeflectionYoke : Module {
 		const bool active = videoBusIsActive(inputBusId) && inputBusId != videoBus.id();
 		const int outputBusId = videoBus.id();
 
-		if (inputs[RESET_INPUT].isConnected() && resetTrigger.process(inputs[RESET_INPUT].getVoltage(), 0.1f, 2.f)) {
+		const bool reset = inputs[RESET_INPUT].isConnected() && resetTrigger.process(inputs[RESET_INPUT].getVoltage(), 0.1f, 2.f);
+		if (reset) {
 			xPhase = 0.0;
 			yPhase = 0.0;
 			zPhase = 0.0;
@@ -428,8 +561,7 @@ struct DeflectionYoke : Module {
 		samples[kDeflectionYokeDeflectY] = coilY.process(depth * yAmount * ySource * kDeflectFullScale);
 		samples[kDeflectionYokeZoom] = 2.f * zoomAmount * zSource;
 		samples[kDeflectionYokeSCoil] = coilS.process(depth * sAmount * sSource);
-		signalRingPushAt(signalSlotId, samples, args.frame);
-
+		pushDrive(samples, args, reset, fine, depth, xAmount, yAmount, sAmount, zoomAmount, phaseOffset, yPhaseOffset, sPhaseOffset);
 		sourceBus.store(inputBusId, std::memory_order_relaxed);
 		hasSignal.store(active, std::memory_order_relaxed);
 
@@ -492,7 +624,7 @@ struct DeflectionYokeWaveKnob : RoundSmallBlackKnob {
 	}
 };
 
-// The panel is 20 HP and every knob has its jack directly under it. A rule at x = 50.8 splits it in two.
+// The original 20 HP section keeps its jacks below the controls. A rule at x = 50.8 splits it in two.
 //   Left block: one column for each coil (H, V, S) and an ALL column for the settings the three share.
 //   The rows are amount, rate, wave and phase, so one coil can be compared with the next by reading across.
 //   Right block: four titled bands for what the beam does to the picture (RASTER), the zoom and the line
@@ -520,10 +652,12 @@ struct DeflectionYokeWidget : ModuleWidget {
 
 	DeflectionYokeWidget(DeflectionYoke* module) {
 		using namespace rasterlab_panel;
-		const float W = 101.6f;	// 20 HP
+		const float W = kYokePanelWidth;
 		setModule(module);
 		setPanel(createPanel(asset::plugin(pluginInstance, "res/DeflectionYoke.svg")));
 		addPanelHeader(this, W, "01", "DEFLECTION YOKE", TITLE_MM, 3.f);
+		PANEL_PLACE_ALL(YOKE_LAYOUT)
+		quickenSlowKnob(this, DeflectionYoke::SLOW_PARAM);
 
 		// ---- Left block: the three coils and the settings they share ----
 		const float colH = 7.8f;
@@ -641,8 +775,9 @@ struct DeflectionYokeWidget : ModuleWidget {
 		addChild(createPanelTextAt(Vec(bandX, videoTitleY), "VIDEO", LABEL_MM, NVG_ALIGN_LEFT));
 		addLabelledControl<RoundSmallBlackKnob>(Vec(c1, videoY), "LINES", R_SMALL, DeflectionYoke::LINES_PARAM);
 		addLabelledInput(Vec(c1, videoJackY), "", DeflectionYoke::LINES_INPUT);
-		addLabelledControl<CKSSThree>(Vec(c2, edgeY), "EDGE", R_KNOB, DeflectionYoke::EDGE_PARAM);
-		addLabelledInput(Vec(c3, videoJackY), "BUS IN", DeflectionYoke::VIDEO_BUS_INPUT);
+		addThreeWaySwitch(this, module, Vec(c2, edgeY), DeflectionYoke::EDGE_PARAM,
+			"EDGE", {"CLAMP", "WRAP", "BLACK"}, 15.2f);
+		addLabelledInput(Vec(c3, videoJackY), "BUS\nIN", DeflectionYoke::VIDEO_BUS_INPUT);
 		addKnobLabel(this, Vec(c4, videoY), "SIG", R_SMALL);
 		addChild(createLightCentered<MediumLight<GreenLight>>(mm2px(Vec(c4, sigY)), module, DeflectionYoke::SIGNAL_LIGHT));
 		addPlatedOutput<PJ301MPort>(this, Vec(c4, videoJackY), "BUS", module, DeflectionYoke::VIDEO_BUS_OUTPUT);

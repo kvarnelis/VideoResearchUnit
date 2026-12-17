@@ -41,8 +41,8 @@ enum class VideoBusNodeType : int {
 	Raster = 20,
 };
 
-// Plain-old-data node stored in a bus. Must stay trivially copyable: it is copied word by word
-// through the seqlock.
+// Snapshot of a bus. The seqlock carries only the active parameter block and its routing.
+// Keep this type standard-layout and trivially copyable, and register new blocks in payloadFor().
 struct VideoBusNode {
 	VideoBusNodeType type = VideoBusNodeType::Empty;
 	VideoParams generator;
