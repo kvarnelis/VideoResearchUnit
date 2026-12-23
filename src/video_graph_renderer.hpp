@@ -171,7 +171,7 @@ private:
 	int delayJobCount = 0;
 	int delayJobNext = 0;  // jobs before this index have had their source drawn in this pass
 	std::array<uint64_t, kVideoBusCount + 1> delayQueued {};
-	FrameRingFrame delayPrev;
+	std::shared_ptr<const FrameRingFrame> delayPrev;
 	int deepest = 0;  // deepest level the walk has reached since it was last reset in renderNode
 	uint64_t passId = 0;
 
@@ -187,23 +187,31 @@ private:
 	};
 	FoldMap foldMap;
 	RampsGeometry rampsGeometry;  // Ramps' ANGLE coordinates at this renderer's picture size (renderRamps)
-	// Bus Mixer's table for byte pictures with no matte (renderBusMixerFrame): the output byte for every pair of input
-	// bytes, kept while MODE and the mix are unchanged. busMixerTableWork is the small picture it is read out of.
-	std::vector<unsigned char> busMixerTable;
+	// Bus Mixer's tables for byte pictures with no matte (renderBusMixerFrame): a small LRU cache of 64 KiB
+	// tables keyed by (mode, mix), so multi-mixer graphs do not rebuild a table on every node every frame.
+	struct BusMixerTableEntry {
+		std::vector<unsigned char> table;
+		int mode = 0;
+		float mix = 0.f;
+		uint64_t used = 0;
+		bool valid = false;
+	};
+	static constexpr size_t kBusMixerTableCacheSize = 16;
+	std::array<BusMixerTableEntry, kBusMixerTableCacheSize> busMixerTables;
+	uint64_t busMixerTableClock = 0;
 	std::vector<unsigned char> busMixerTableWork;
-	int busMixerTableMode = 0;
-	float busMixerTableMix = 0.f;
-	bool busMixerTableValid = false;
 	Frame none;
 	Frame lastGood;
 	int lastGoodBus = 0;
 	int lastGoodWidth = 0;
 	int lastGoodHeight = 0;
-	FreezeFrameData frozenData;
+	std::shared_ptr<const FreezeFrameData> frozenData;
+	std::vector<unsigned char> frozenBytes;
 	Frame frozenResampled;
 	std::vector<unsigned char> delayBytes;  // a float picture rounded to bytes when a Frame Delay is over its float budget
 	std::vector<float> frozenResampledF;
-	FrameRingFrame feedbackPrev;
+	std::shared_ptr<const FrameRingFrame> feedbackPrev;
+	std::vector<unsigned char> feedbackPrevBytes;
 	Frame feedbackResampled;
 	// Feedback's float history, used only while its fade option is on: the stored plane converted from 8-bit when
 	// a frame has none, the plane resampled to this renderer's size, and the plane being written this tick.
@@ -215,7 +223,7 @@ private:
 	std::vector<float> focusPlanes[3];
 	std::vector<float> focusRows;
 	std::vector<float> focusColumn;
-	ExternalVideoFrame externalFrame;
+	std::shared_ptr<const ExternalVideoFrame> externalFrame;
 	// CRT beam state (see crt_beam.hpp). Each beam node on a bus (Scope Trace, DeflectionYoke) has its own
 	// energy field: it decays once per render and takes new beam energy on top, so persistence is a
 	// per-node trail. Kept per renderer, so Display and Syphon Out each have their own trails.
@@ -240,8 +248,22 @@ private:
 		float x2;
 		float y2;
 		float z;
+		float lenA;
+		float lenB;
 	};
 	std::vector<ScopePoint> scopePoints;
+	struct ScopeStroke {
+		float x0;
+		float y0;
+		float x1;
+		float y1;
+		float energy;
+		float minY;
+		float maxY;
+		uint8_t trace;
+	};
+	std::vector<ScopeStroke> scopeStrokes;
+	std::vector<std::array<float, 2>> scopeStrokeBounds;
 	SignalWindow beamWindow;
 	crt::EnergyField beamDraw;
 	std::array<std::vector<float>, 2> yokeMap;

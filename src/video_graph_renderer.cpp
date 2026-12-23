@@ -10,6 +10,7 @@
 #include "focus_filter.hpp"
 #include "raster_scan.hpp"
 #include "render_pool.hpp"
+#include "shared_frame_pool.hpp"
 
 #include <algorithm>
 #include <array>
@@ -208,11 +209,14 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderModulation(int ownBusId, in
 		return Status::Ok;
 	}
 	modLuma.resize(pixels);
+	float* outLuma = modLuma.data();
 	withSource(*picture, [&](auto src) {
-		for (size_t p = 0; p < pixels; ++p) {
-			const size_t i = p * 4u;
-			modLuma[p] = clamp01((src[i + 0] * 0.2126f + src[i + 1] * 0.7152f + src[i + 2] * 0.0722f) / 255.f);
-		}
+		render_pool::parallelSpan(pixels, 16384u, [src, outLuma](size_t begin, size_t end) {
+			for (size_t p = begin; p < end; ++p) {
+				const size_t i = p * 4u;
+				outLuma[p] = clamp01((src[i + 0] * 0.2126f + src[i + 1] * 0.7152f + src[i + 2] * 0.0722f) / 255.f);
+			}
+		});
 	});
 	luma = modLuma.data();
 	return Status::Ok;
@@ -276,14 +280,16 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNodeBody(int busId, const V
 	}
 
 	case VideoBusNodeType::ExternalFrame: {
-		if (!videoExternalFrameRead(node.externalFrameId, externalFrame)) {
+		externalFrame = videoExternalFrameReadShared(node.externalFrameId);
+		if (!externalFrame) {
 			return Status::Empty;
 		}
-		if (externalFrame.width == width && externalFrame.height == height) {
-			out.swap(externalFrame.rgba);
+		if (externalFrame->width == width && externalFrame->height == height) {
+			out.beginU8(externalFrame->rgba.size());
+			shared_frame_pool::copyVector(externalFrame->rgba, static_cast<std::vector<unsigned char>&>(out));
 		}
 		else {
-			resampleInto(externalFrame.rgba, externalFrame.width, externalFrame.height, out, width, height);
+			resampleInto(externalFrame->rgba, externalFrame->width, externalFrame->height, out, width, height);
 		}
 		return out.empty() ? Status::Empty : Status::Ok;
 	}
@@ -421,22 +427,35 @@ void VideoGraphRenderer::renderFrameDelayLeaf(const FrameDelayParams& p, Frame& 
 	// The newest `frames` ticks plus the one being stored now.
 	frameRingSetCapacity(p.ringSlotId, frames + 1);
 	// A picture FRAMES ticks old, or, when FRAMES has just been made longer than the history kept, the oldest one.
-	if (frameRingReadDelayed(p.ringSlotId, p.frameCounter, frames, delayPrev)) {
-		const bool stored32 = !delayPrev.rgbaF.empty() && delayPrev.rgba.empty();
+	delayPrev = frameRingReadDelayedShared(p.ringSlotId, p.frameCounter, frames);
+	if (delayPrev) {
+		const bool stored32 = !delayPrev->rgbaF.empty() && delayPrev->rgba.empty();
 		if (stored32 && passFloat) {
 			// A picture stored as floats comes back as floats: the delay passes it on with nothing rounded.
-			out.format = FrameFormat::F32;
-			static_cast<std::vector<unsigned char>&>(out).clear();
-			if (delayPrev.width == width && delayPrev.height == height) out.f.swap(delayPrev.rgbaF);
-			else resampleIntoF(delayPrev.rgbaF, delayPrev.width, delayPrev.height, out.f, width, height);
+			out.beginF32(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+			if (delayPrev->width == width && delayPrev->height == height) shared_frame_pool::copyVector(delayPrev->rgbaF, out.f);
+			else resampleIntoF(delayPrev->rgbaF, delayPrev->width, delayPrev->height, out.f, width, height);
 			return;
 		}
 		if (stored32) {
-			delayPrev.rgba.resize(delayPrev.rgbaF.size());
-			floatToBytes(delayPrev.rgbaF.data(), delayPrev.rgba.data(), delayPrev.rgbaF.size());
+			if (delayPrev->width == width && delayPrev->height == height) {
+				out.beginU8(delayPrev->rgbaF.size());
+				floatToBytes(delayPrev->rgbaF.data(), out.data(), delayPrev->rgbaF.size());
+			}
+			else {
+				delayBytes.resize(delayPrev->rgbaF.size());
+				floatToBytes(delayPrev->rgbaF.data(), delayBytes.data(), delayPrev->rgbaF.size());
+				resampleInto(delayBytes, delayPrev->width, delayPrev->height, out, width, height);
+			}
+			return;
 		}
-		if (delayPrev.width == width && delayPrev.height == height) out.swap(delayPrev.rgba);
-		else resampleInto(delayPrev.rgba, delayPrev.width, delayPrev.height, out, width, height);
+		if (delayPrev->width == width && delayPrev->height == height) {
+			out.beginU8(delayPrev->rgba.size());
+			shared_frame_pool::copyVector(delayPrev->rgba, static_cast<std::vector<unsigned char>&>(out));
+		}
+		else {
+			resampleInto(delayPrev->rgba, delayPrev->width, delayPrev->height, out, width, height);
+		}
 		return;
 	}
 	// Nothing is stored that has ever been old enough (start, a clear, or a source that has only just appeared): black.
@@ -740,26 +759,41 @@ void VideoGraphRenderer::renderBusMixerFrame(const Frame& a, const Frame& b, con
 		// Byte pictures and no matte: the factor is the same everywhere, so an output byte depends on its two input
 		// bytes and nothing else. The answers for all 65536 pairs are made by the pixel loop itself, run over two small
 		// pictures that hold every pair once (a table worked out by other code could differ in the last bit), and the
-		// picture is then looked up. The table is kept while MODE and the mix stay as they were.
-		if (!busMixerTableValid || busMixerTableMode != mode || busMixerTableMix != baseMix) {
+		// picture is then looked up. A small LRU cache keeps tables across multiple BusMixers in one patch.
+		BusMixerTableEntry* entry = nullptr;
+		BusMixerTableEntry* lru = &busMixerTables[0];
+		for (BusMixerTableEntry& slot : busMixerTables) {
+			if (slot.valid && slot.mode == mode && slot.mix == baseMix) {
+				entry = &slot;
+				break;
+			}
+			if (!slot.valid || (lru->valid && slot.used < lru->used)) {
+				lru = &slot;
+			}
+		}
+		if (!entry) {
+			entry = lru;
 			const BytePairPictures& pairs = bytePairPictures();
 			busMixerTableWork.resize(pairs.a.size());
 			const ByteDest<StoreRule::Truncate> work{busMixerTableWork.data()};
 			render_pool::parallelSpan(pairs.a.size(), 4u * 2048u, [&](size_t spanBegin, size_t spanEnd) {
 				mixSpan(ByteSource{pairs.a.data()}, ByteSource{pairs.b.data()}, ByteSource{nullptr}, work, spanBegin, spanEnd);
 			});
-			busMixerTable.resize(65536u);
+			entry->table.resize(65536u);
+			unsigned char* dstTable = entry->table.data();
+			const unsigned char* workData = busMixerTableWork.data();
 			for (size_t n = 0; n < 65536u; ++n) {
-				busMixerTable[n] = busMixerTableWork[(n / 3u) * 4u + n % 3u];
+				dstTable[n] = workData[(n / 3u) * 4u + n % 3u];
 			}
-			busMixerTableMode = mode;
-			busMixerTableMix = baseMix;
-			busMixerTableValid = true;
+			entry->mode = mode;
+			entry->mix = baseMix;
+			entry->valid = true;
 		}
+		entry->used = ++busMixerTableClock;
 		const unsigned char* pa = a.data();
 		const unsigned char* pb = b.data();
 		unsigned char* po = out.data();
-		const unsigned char* table = busMixerTable.data();
+		const unsigned char* table = entry->table.data();
 		render_pool::parallelSpan(byteCount, 4u * 16384u, [=](size_t spanBegin, size_t spanEnd) {
 			for (size_t i = spanBegin; i < spanEnd; i += 4u) {
 				po[i + 0] = table[(static_cast<size_t>(pa[i + 0]) << 8) | pb[i + 0]];
@@ -865,27 +899,29 @@ void VideoGraphRenderer::renderFreezeFrame(const Frame& source, Frame& out, int 
 	const float hold = clamp01(params.hold);
 	const float blend = clamp01(params.blend);
 	const float amount = clamp01(hold * blend);
-	if (amount <= 0.0001f || !freezeFrameRead(params.freezeSlotId, frozenData)) {
+	frozenData = amount <= 0.0001f ? nullptr : freezeFrameReadShared(params.freezeSlotId);
+	if (!frozenData) {
 		out.copyFrom(source);
 		return;
 	}
 	// The held picture is bytes, or floats when it was captured in full precision. A byte pass that meets a float
 	// one (the setting was just switched off) rounds it half up.
-	if (!passFloat && frozenData.rgba.empty() && !frozenData.rgbaF.empty()) {
-		frozenData.rgba.resize(frozenData.rgbaF.size());
-		floatToBytes(frozenData.rgbaF.data(), frozenData.rgba.data(), frozenData.rgbaF.size());
-		std::vector<float>().swap(frozenData.rgbaF);
+	bool frozenIsFloat = !frozenData->rgbaF.empty();
+	const std::vector<unsigned char>* frozenFrame = &frozenData->rgba;
+	const std::vector<float>* frozenFrameF = &frozenData->rgbaF;
+	if (!passFloat && frozenData->rgba.empty() && frozenIsFloat) {
+		frozenBytes.resize(frozenData->rgbaF.size());
+		floatToBytes(frozenData->rgbaF.data(), frozenBytes.data(), frozenData->rgbaF.size());
+		frozenIsFloat = false;
+		frozenFrame = &frozenBytes;
 	}
-	const bool frozenIsFloat = !frozenData.rgbaF.empty();
-	const std::vector<unsigned char>* frozenFrame = &frozenData.rgba;
-	const std::vector<float>* frozenFrameF = &frozenData.rgbaF;
-	if (frozenData.width != width || frozenData.height != height) {
+	if (frozenData->width != width || frozenData->height != height) {
 		if (frozenIsFloat) {
-			resampleIntoF(frozenData.rgbaF, frozenData.width, frozenData.height, frozenResampledF, width, height);
+			resampleIntoF(*frozenFrameF, frozenData->width, frozenData->height, frozenResampledF, width, height);
 			frozenFrameF = &frozenResampledF;
 		}
 		else {
-			resampleInto(frozenData.rgba, frozenData.width, frozenData.height, frozenResampled, width, height);
+			resampleInto(*frozenFrame, frozenData->width, frozenData->height, frozenResampled, width, height);
 			frozenFrame = &frozenResampled;
 		}
 	}
@@ -895,12 +931,14 @@ void VideoGraphRenderer::renderFreezeFrame(const Frame& source, Frame& out, int 
 	auto mix = [&](auto frozen) {
 		withSource(source, [&](auto src) {
 			withDest<StoreRule::Truncate>(out, [&](auto dst) {
-				for (size_t i = 0; i < byteCount; i += 4u) {
-					dst.put(i + 0, src[i + 0] * (1.f - amount) + frozen[i + 0] * amount);
-					dst.put(i + 1, src[i + 1] * (1.f - amount) + frozen[i + 1] * amount);
-					dst.put(i + 2, src[i + 2] * (1.f - amount) + frozen[i + 2] * amount);
-					dst.put(i + 3, 255.f);
-				}
+				render_pool::parallelSpan(byteCount, 4u * 16384u, [src, frozen, dst, amount](size_t spanBegin, size_t spanEnd) {
+					for (size_t i = spanBegin; i < spanEnd; i += 4u) {
+						dst.put(i + 0, src[i + 0] * (1.f - amount) + frozen[i + 0] * amount);
+						dst.put(i + 1, src[i + 1] * (1.f - amount) + frozen[i + 1] * amount);
+						dst.put(i + 2, src[i + 2] * (1.f - amount) + frozen[i + 2] * amount);
+						dst.put(i + 3, 255.f);
+					}
+				});
 			});
 		});
 	};
@@ -1056,10 +1094,9 @@ void VideoGraphRenderer::depositScopeTrace(crt::EnergyField& energy, int width, 
 		screenY = (1.f - (py * 0.5f + 0.5f)) * static_cast<float>(height - 1);
 	};
 
-	// One stroke of trace, spread by the shared beam layer. meanLen is the mean segment length of the
-	// trace the stroke belongs to (see the law above). A stroke with no finite length is dropped.
-	auto stroke = [&](float x0, float y0, float x1, float y1, float zMid, const float* rgb, float meanLen) {
-		const float len = std::hypot(x1 - x0, y1 - y0);
+	// Build one stroke record with the DWELL law, using the length already computed in Pass 1.
+	scopeStrokes.clear();
+	auto addStroke = [&](float x0, float y0, float x1, float y1, float len, float zMid, uint8_t trace, float meanLen) {
 		if (!std::isfinite(len)) {
 			return;
 		}
@@ -1068,7 +1105,7 @@ void VideoGraphRenderer::depositScopeTrace(crt::EnergyField& energy, int width, 
 		if (dwell > 0.f) {
 			perPx = std::min(base * std::pow(meanLen / std::max(len, kMinDwellLength), dwell), kMaxDwellBoost * base);
 		}
-		crt::depositPath(energy, spot, x0, y0, x1, y1, rgb, perPx * std::max(len, kMinStrokeLength), 0, height);
+		scopeStrokes.push_back(ScopeStroke {x0, y0, x1, y1, perPx * std::max(len, kMinStrokeLength), std::min(y0, y1), std::max(y0, y1), trace});
 	};
 
 	// Pass 1: map the decimated window to screen pixels and add up how long its segments are. A segment
@@ -1118,12 +1155,14 @@ void VideoGraphRenderer::depositScopeTrace(crt::EnergyField& energy, int width, 
 		if (!scopePoints.empty()) {
 			const ScopePoint& last = scopePoints.back();
 			const float lenA = std::hypot(point.x - last.x, point.y - last.y);
+			point.lenA = lenA;
 			if (std::isfinite(lenA)) {
 				lengthSum[0] += lenA;
 				++lengthCount[0];
 			}
 			if (dual) {
 				const float lenB = std::hypot(point.x2 - last.x2, point.y2 - last.y2);
+				point.lenB = lenB;
 				if (std::isfinite(lenB)) {
 					lengthSum[1] += lenB;
 					++lengthCount[1];
@@ -1140,15 +1179,66 @@ void VideoGraphRenderer::depositScopeTrace(crt::EnergyField& energy, int width, 
 	const float meanLenA = std::max(static_cast<float>(lengthSum[0] / std::max(lengthCount[0], 1)), kMinMeanLength);
 	const float meanLenB = std::max(static_cast<float>(lengthSum[1] / std::max(lengthCount[1], 1)), kMinMeanLength);
 
-	// Pass 2: stroke every segment with the DWELL law.
+	// Pass 2: build stroke list (exact original order), group vertical bounds by 32-stroke blocks, and deposit
+	// across disjoint horizontal row bands in parallel so every pixel gets the exact same additions in the same order.
+	scopeStrokes.reserve(static_cast<size_t>(segments) * (dual ? 2u : 1u));
 	for (int i = 1; i <= segments; ++i) {
 		const ScopePoint& a = scopePoints[static_cast<size_t>(i - 1)];
 		const ScopePoint& b = scopePoints[static_cast<size_t>(i)];
 		const float zMid = 0.5f * (a.z + b.z);
-		stroke(a.x, a.y, b.x, b.y, zMid, rgbA, meanLenA);
+		addStroke(a.x, a.y, b.x, b.y, b.lenA, zMid, 0, meanLenA);
 		if (dual) {
-			stroke(a.x2, a.y2, b.x2, b.y2, zMid, rgbB, meanLenB);
+			addStroke(a.x2, a.y2, b.x2, b.y2, b.lenB, zMid, 1, meanLenB);
 		}
+	}
+	const int strokeCount = static_cast<int>(scopeStrokes.size());
+	if (strokeCount == 0) {
+		return;
+	}
+	constexpr int kScopeBlock = 32;
+	const int blocks = (strokeCount + kScopeBlock - 1) / kScopeBlock;
+	scopeStrokeBounds.resize(static_cast<size_t>(blocks));
+	for (int b = 0; b < blocks; ++b) {
+		const int first = b * kScopeBlock;
+		const int end = std::min(first + kScopeBlock, strokeCount);
+		float lo = scopeStrokes[static_cast<size_t>(first)].minY;
+		float hi = scopeStrokes[static_cast<size_t>(first)].maxY;
+		for (int i = first + 1; i < end; ++i) {
+			lo = std::min(lo, scopeStrokes[static_cast<size_t>(i)].minY);
+			hi = std::max(hi, scopeStrokes[static_cast<size_t>(i)].maxY);
+		}
+		scopeStrokeBounds[static_cast<size_t>(b)] = {lo, hi};
+	}
+	const float pad = static_cast<float>(spot.reach()) + 1.f;
+	const ScopeStroke* strokes = scopeStrokes.data();
+	const std::array<float, 2>* bounds = scopeStrokeBounds.data();
+	const int threads = render_pool::threadBudget();
+	const int bands = (threads > 1 && height >= 64) ? threads * 4 : 1;
+	auto depositBand = [&](int bandY0, int bandY1) {
+		const float y0 = static_cast<float>(bandY0);
+		const float y1 = static_cast<float>(bandY1);
+		for (int b = 0; b < blocks; ++b) {
+			if (bounds[b][1] + pad < y0 || bounds[b][0] - pad >= y1) {
+				continue;
+			}
+			const int first = b * kScopeBlock;
+			const int end = std::min(first + kScopeBlock, strokeCount);
+			for (int i = first; i < end; ++i) {
+				const ScopeStroke& st = strokes[i];
+				if (st.maxY + pad < y0 || st.minY - pad >= y1) {
+					continue;
+				}
+				crt::depositPath(energy, spot, st.x0, st.y0, st.x1, st.y1, st.trace == 0 ? rgbA : rgbB, st.energy, bandY0, bandY1);
+			}
+		}
+	};
+	if (bands <= 1) {
+		depositBand(0, height);
+	}
+	else {
+		render_pool::parallelChunks(bands, [&](int t) {
+			depositBand(height * t / bands, height * (t + 1) / bands);
+		});
 	}
 }
 
@@ -1945,7 +2035,9 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 	});
 
 	// Phase 2: deposit. Each thread owns a band of scan rows, so no two threads write one pixel.
-	scanField.resize(SW, SH);
+	// Clear each band in-place before depositing, and when !rotate accumulate into `accumulated` right
+	// while the band is hot in L2 cache (exact same float additions, no single-threaded 18 MB zero-fill).
+	scanField.ensureSize(SW, SH);
 	const int pad = spot.reach() + 1;
 	const ScanProcessorPoint* points = scanProcessorPoints.data();
 	const std::array<float, 2>* bounds = scanProcessorBounds.data();
@@ -1972,19 +2064,26 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 			}
 		});
 	}
-	parallelRanges(SH, threads > 1 ? threads * 4 : 1, [&](int bandY0, int bandY1) {
+	float* dstAcc = accumulated.data();
+	const float* scanAcc = scanField.data();
+	const size_t rowFloats = static_cast<size_t>(SW) * 3u;
+	auto depositBand = [&](auto extTag, auto depthTag, int bandY0, int bandY1) {
+		constexpr bool kExt = decltype(extTag)::value;
+		constexpr bool kDepth = decltype(depthTag)::value;
+		field.clearRows(bandY0, bandY1);
 		const float y0 = static_cast<float>(bandY0);
 		const float y1 = static_cast<float>(bandY1);
+		const float fpad = static_cast<float>(pad);
 		for (int k = 0; k < lines; ++k) {
 			const float lo = bounds[k][0];
 			const float hi = bounds[k][1];
-			if (hi + static_cast<float>(pad) < y0 || lo - static_cast<float>(pad) >= y1) {
+			if (hi + fpad < y0 || lo - fpad >= y1) {
 				continue;
 			}
 			const ScanProcessorPoint* pts = points + static_cast<size_t>(k) * static_cast<size_t>(P);
 			for (int block = 0; block < blocks; ++block) {
 				const auto& range = strokeBounds[static_cast<size_t>(k) * blocks + block];
-				if (range[1] + pad < y0 || range[0] - pad >= y1) continue;
+				if (range[1] + fpad < y0 || range[0] - fpad >= y1) continue;
 				const int first = block * kStrokeBlock;
 				const int end = std::min(first + kStrokeBlock, S);
 				for (int s = first; s < end; ++s) {
@@ -1995,15 +2094,15 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 						continue;  // blanked: no energy
 					}
 					// A stroke that misses this band adds nothing to it; do not walk it once per band.
-					if (std::max(a.y, b.y) + static_cast<float>(pad) < y0 || std::min(a.y, b.y) - static_cast<float>(pad) >= y1) {
+					if (std::max(a.y, b.y) + fpad < y0 || std::min(a.y, b.y) - fpad >= y1) {
 						continue;
 					}
 					const float rgb[3] = {0.5f * (a.r + b.r), 0.5f * (a.g + b.g), 0.5f * (a.b + b.b)};
-					if (extended) {
+					if constexpr (kExt) {
 						const size_t index = static_cast<size_t>(k) * P + s;
 						const float z0 = scanDepth[index], z1 = scanDepth[index + 1];
 						if (z0 == scan_surface::clipped || z1 == scan_surface::clipped) continue;
-						if (testDepth) {
+						if constexpr (kDepth) {
 							// Test long, steep strokes in pieces, sharing their energy.
 							const float dx = b.x - a.x, dy = b.y - a.y;
 							const int steps = std::clamp(static_cast<int>(std::ceil(std::max(std::abs(dx), std::abs(dy)) * 0.75f)), 1, 64);
@@ -2025,21 +2124,22 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 				}
 			}
 		}
+		if (!rotate) {
+			const size_t begin = static_cast<size_t>(bandY0) * rowFloats;
+			const size_t end = static_cast<size_t>(bandY1) * rowFloats;
+			for (size_t i = begin; i < end; ++i) {
+				dstAcc[i] += scanAcc[i];
+			}
+		}
+	};
+	parallelRanges(SH, threads > 1 ? threads * 4 : 1, [&](int bandY0, int bandY1) {
+		if (!extended) depositBand(std::false_type{}, std::false_type{}, bandY0, bandY1);
+		else if (!testDepth) depositBand(std::true_type{}, std::false_type{}, bandY0, bandY1);
+		else depositBand(std::true_type{}, std::true_type{}, bandY0, bandY1);
 	});
 
-	// Add the scan into the node's energy. A rotated scan is transposed: scan row = output column.
-	float* dst = accumulated.data();
-	const float* scan = scanField.data();
-	// Every float of the energy gets exactly one add, so the pieces can go to the pool in any order.
-	if (!rotate) {
-		const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
-		render_pool::parallelSpan(count, 3u * 32768u, [dst, scan](size_t begin, size_t end) {
-			for (size_t i = begin; i < end; ++i) {
-				dst[i] += scan[i];
-			}
-		});
-	}
-	else {
+	// Add the rotated scan into the node's energy (transposed: scan row = output column).
+	if (rotate) {
 		// Bands of output rows. Inside a band the columns are the outer loop: a scan row is then read as one short
 		// run (the band's rows are neighbours in it) instead of one float triple from each of `width` scan rows.
 		render_pool::parallelSpan(static_cast<size_t>(height), 16u, [&](size_t rowBegin, size_t rowEnd) {
@@ -2047,9 +2147,9 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 				for (size_t Y = rowBegin; Y < rowEnd; ++Y) {
 					const size_t d = (Y * static_cast<size_t>(width) + static_cast<size_t>(X)) * 3u;
 					const size_t s = (static_cast<size_t>(X) * static_cast<size_t>(SW) + Y) * 3u;
-					dst[d + 0] += scan[s + 0];
-					dst[d + 1] += scan[s + 1];
-					dst[d + 2] += scan[s + 2];
+					dstAcc[d + 0] += scanAcc[s + 0];
+					dstAcc[d + 1] += scanAcc[s + 1];
+					dstAcc[d + 2] += scanAcc[s + 2];
 				}
 			}
 		});
@@ -2367,6 +2467,90 @@ void VideoGraphRenderer::sampleBilinearF(const std::vector<float>& frame, int wi
 	}
 }
 
+namespace {
+// Inline 4-channel bilinear readers for coordinates already guaranteed in [0, width-1] x [0, height-1]
+// (after inverseMapSource). Exact same 4-channel arithmetic as sampleBilinear / sampleBilinearF so arm64 NEON
+// uses the identical 4-wide FMA tree while eliminating empty/bounds/floor overhead.
+inline void sampleBilinearRgb(const unsigned char* __restrict__ frame, int width, int height, float x, float y, unsigned char* out) {
+	const int x0 = static_cast<int>(x);
+	const int y0 = static_cast<int>(y);
+	const int x1 = std::min(x0 + 1, width - 1);
+	const int y1 = std::min(y0 + 1, height - 1);
+	const float tx = x - static_cast<float>(x0);
+	const float ty = y - static_cast<float>(y0);
+	const float w00 = (1.f - tx) * (1.f - ty);
+	const float w10 = tx * (1.f - ty);
+	const float w01 = (1.f - tx) * ty;
+	const float w11 = tx * ty;
+	const size_t row0 = static_cast<size_t>(y0) * static_cast<size_t>(width);
+	const size_t row1 = static_cast<size_t>(y1) * static_cast<size_t>(width);
+	const unsigned char* p00 = frame + (row0 + static_cast<size_t>(x0)) * 4u;
+	const unsigned char* p10 = frame + (row0 + static_cast<size_t>(x1)) * 4u;
+	const unsigned char* p01 = frame + (row1 + static_cast<size_t>(x0)) * 4u;
+	const unsigned char* p11 = frame + (row1 + static_cast<size_t>(x1)) * 4u;
+	for (size_t c = 0; c < 4u; ++c) {
+		const float v = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+		out[c] = static_cast<unsigned char>(std::clamp(v + 0.5f, 0.f, 255.f));
+	}
+}
+
+inline void sampleBilinearRgbF(const float* __restrict__ frame, int width, int height, float x, float y, float* out) {
+	const int x0 = static_cast<int>(x);
+	const int y0 = static_cast<int>(y);
+	const int x1 = std::min(x0 + 1, width - 1);
+	const int y1 = std::min(y0 + 1, height - 1);
+	const float tx = x - static_cast<float>(x0);
+	const float ty = y - static_cast<float>(y0);
+	const float w00 = (1.f - tx) * (1.f - ty);
+	const float w10 = tx * (1.f - ty);
+	const float w01 = (1.f - tx) * ty;
+	const float w11 = tx * ty;
+	const size_t row0 = static_cast<size_t>(y0) * static_cast<size_t>(width);
+	const size_t row1 = static_cast<size_t>(y1) * static_cast<size_t>(width);
+	const float* p00 = frame + (row0 + static_cast<size_t>(x0)) * 4u;
+	const float* p10 = frame + (row0 + static_cast<size_t>(x1)) * 4u;
+	const float* p01 = frame + (row1 + static_cast<size_t>(x0)) * 4u;
+	const float* p11 = frame + (row1 + static_cast<size_t>(x1)) * 4u;
+	for (size_t c = 0; c < 4u; ++c) {
+		out[c] = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+	}
+}
+
+template <InverseMapEdge kEdge>
+inline bool inverseMapSourceEdge(const InverseMap& m, int width, int height, float x, float y, float& sx, float& sy) {
+	const float dx = x - m.offsetX - m.centreX;
+	const float dy = y - m.offsetY - m.centreY;
+	sx = (m.cosR * dx - m.sinR * dy) * m.invZoom + m.centreX;
+	sy = (m.sinR * dx + m.cosR * dy) * m.invZoom + m.centreY;
+	if constexpr (kEdge == InverseMapEdge::Black) {
+		return sx >= 0.f && sy >= 0.f && sx <= width - 1 && sy <= height - 1;
+	}
+	else if constexpr (kEdge == InverseMapEdge::Wrap) {
+		sx -= std::floor(sx / width) * width;
+		sy -= std::floor(sy / height) * height;
+	}
+	else if constexpr (kEdge == InverseMapEdge::Mirror) {
+		if (width <= 1) sx = 0.f;
+		else {
+			const float period = 2.f * static_cast<float>(width - 1);
+			sx -= std::floor(sx / period) * period;
+			if (sx > static_cast<float>(width - 1)) sx = period - sx;
+		}
+		if (height <= 1) sy = 0.f;
+		else {
+			const float period = 2.f * static_cast<float>(height - 1);
+			sy -= std::floor(sy / period) * period;
+			if (sy > static_cast<float>(height - 1)) sy = period - sy;
+		}
+	}
+	else {
+		sx = std::clamp(sx, 0.f, static_cast<float>(width - 1));
+		sy = std::clamp(sy, 0.f, static_cast<float>(height - 1));
+	}
+	return true;
+}
+}  // namespace
+
 // The Colorizer's gradient, one colour for each of the 256 luma values. The Video Mixer's GRADIENT colouring calls
 // this too, so the two cannot drift apart. Each stop has a hue, a level and its own saturation; the Colorizer gives
 // every stop the same saturation, so its table is what it always was.
@@ -2455,27 +2639,37 @@ constexpr float kFeedbackFadeSnapLevel = 1.f / 1024.f;
 // float-only entries (no byte plane); a byte pass that meets one rounds it half up, and a float pass that meets a byte
 // entry widens it. With the setting off no entry is ever float-only, so the byte pass is unchanged.
 bool VideoGraphRenderer::readFeedbackHistory(int slotId) {
-	if (!frameRingRead(slotId, 0, feedbackPrev)) return false;
-	if (passFloat) {
-		if (feedbackPrev.rgbaF.empty()) feedbackPrev.rgbaF.assign(feedbackPrev.rgba.begin(), feedbackPrev.rgba.end());
-	}
-	else if (feedbackPrev.rgba.empty() && !feedbackPrev.rgbaF.empty()) {
-		feedbackPrev.rgba.resize(feedbackPrev.rgbaF.size());
-		floatToBytes(feedbackPrev.rgbaF.data(), feedbackPrev.rgba.data(), feedbackPrev.rgbaF.size());
-	}
-	return true;
+	feedbackPrev = frameRingReadShared(slotId, 0);
+	return feedbackPrev != nullptr;
 }
 
 // The stored picture as this node's output (another renderer already stored this tick's picture).
 void VideoGraphRenderer::feedbackHistoryAsOutput(Frame& out, int width, int height) {
 	if (passFloat) {
+		const std::vector<float>* srcF = !feedbackPrev->rgbaF.empty() ? &feedbackPrev->rgbaF : nullptr;
+		if (!srcF) {
+			feedbackPrevF.resize(feedbackPrev->rgba.size());
+			bytesToFloat(feedbackPrev->rgba.data(), feedbackPrevF.data(), feedbackPrev->rgba.size());
+			srcF = &feedbackPrevF;
+		}
 		out.beginF32(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
-		if (feedbackPrev.width == width && feedbackPrev.height == height) out.f = feedbackPrev.rgbaF;
-		else resampleIntoF(feedbackPrev.rgbaF, feedbackPrev.width, feedbackPrev.height, out.f, width, height);
+		if (feedbackPrev->width == width && feedbackPrev->height == height) shared_frame_pool::copyVector(*srcF, out.f);
+		else resampleIntoF(*srcF, feedbackPrev->width, feedbackPrev->height, out.f, width, height);
 		return;
 	}
-	if (feedbackPrev.width == width && feedbackPrev.height == height) out.assign(feedbackPrev.rgba.begin(), feedbackPrev.rgba.end());
-	else resampleInto(feedbackPrev.rgba, feedbackPrev.width, feedbackPrev.height, out, width, height);
+	const std::vector<unsigned char>* srcU = !feedbackPrev->rgba.empty() ? &feedbackPrev->rgba : nullptr;
+	if (!srcU) {
+		feedbackPrevBytes.resize(feedbackPrev->rgbaF.size());
+		floatToBytes(feedbackPrev->rgbaF.data(), feedbackPrevBytes.data(), feedbackPrev->rgbaF.size());
+		srcU = &feedbackPrevBytes;
+	}
+	if (feedbackPrev->width == width && feedbackPrev->height == height) {
+		out.beginU8(srcU->size());
+		shared_frame_pool::copyVector(*srcU, static_cast<std::vector<unsigned char>&>(out));
+	}
+	else {
+		resampleInto(*srcU, feedbackPrev->width, feedbackPrev->height, out, width, height);
+	}
 }
 
 // Feedback. With the plugin setting "Full precision between modules" on, the node reads a float source, mixes in
@@ -2499,7 +2693,6 @@ void VideoGraphRenderer::renderFeedbackFrame(const Frame& input, Frame& out, int
 		if (!feedbackPrevF.empty()) std::vector<float>().swap(feedbackPrevF);
 		if (!feedbackResampledF.empty()) std::vector<float>().swap(feedbackResampledF);
 		if (!feedbackOutF.empty()) std::vector<float>().swap(feedbackOutF);
-		if (!feedbackPrev.rgbaF.empty()) std::vector<float>().swap(feedbackPrev.rgbaF);
 	}
 	if (!readFeedbackHistory(p.ringSlotId)) {
 		out.copyFrom(src);
@@ -2507,30 +2700,44 @@ void VideoGraphRenderer::renderFeedbackFrame(const Frame& input, Frame& out, int
 			frameRingPushFloatOnly(p.ringSlotId, p.frameCounter, out.f, width, height);
 		}
 		else if (fade) {
-			feedbackOutF.assign(out.begin(), out.end());
-			frameRingPushFloat(p.ringSlotId, p.frameCounter, out, feedbackOutF, width, height);
+			feedbackOutF.resize(out.size());
+			bytesToFloat(out.data(), feedbackOutF.data(), out.size());
+			frameRingPushFloatSwap(p.ringSlotId, p.frameCounter, out, feedbackOutF, width, height);
 		}
 		else frameRingPush(p.ringSlotId, p.frameCounter, out, width, height);
 		return;
 	}
 	const std::vector<unsigned char>* prev = nullptr;
 	const std::vector<float>* prevF = nullptr;
-	const bool sameSize = feedbackPrev.width == width && feedbackPrev.height == height;
+	const bool sameSize = feedbackPrev->width == width && feedbackPrev->height == height;
 	if (fade) {
 		// The history is the float plane. A frame stored without one (the option was just switched on, or another
 		// writer stored it) is read as its 8-bit picture.
-		if (!passFloat && feedbackPrev.rgbaF.size() != feedbackPrev.rgba.size()) feedbackPrev.rgbaF.assign(feedbackPrev.rgba.begin(), feedbackPrev.rgba.end());
-		prevF = &feedbackPrev.rgbaF;
+		if (!feedbackPrev->rgbaF.empty() && (passFloat || feedbackPrev->rgbaF.size() == feedbackPrev->rgba.size() || feedbackPrev->rgba.empty())) {
+			prevF = &feedbackPrev->rgbaF;
+		}
+		else {
+			feedbackPrevF.resize(feedbackPrev->rgba.size());
+			bytesToFloat(feedbackPrev->rgba.data(), feedbackPrevF.data(), feedbackPrev->rgba.size());
+			prevF = &feedbackPrevF;
+		}
 		if (!sameSize) {
-			resampleIntoF(feedbackPrev.rgbaF, feedbackPrev.width, feedbackPrev.height, feedbackResampledF, width, height);
+			resampleIntoF(*prevF, feedbackPrev->width, feedbackPrev->height, feedbackResampledF, width, height);
 			prevF = &feedbackResampledF;
 		}
 		if (!passFloat) feedbackOutF.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
 	}
 	else {
-		prev = &feedbackPrev.rgba;
+		if (!feedbackPrev->rgba.empty()) {
+			prev = &feedbackPrev->rgba;
+		}
+		else {
+			feedbackPrevBytes.resize(feedbackPrev->rgbaF.size());
+			floatToBytes(feedbackPrev->rgbaF.data(), feedbackPrevBytes.data(), feedbackPrev->rgbaF.size());
+			prev = &feedbackPrevBytes;
+		}
 		if (!sameSize) {
-			resampleInto(feedbackPrev.rgba, feedbackPrev.width, feedbackPrev.height, feedbackResampled, width, height);
+			resampleInto(*prev, feedbackPrev->width, feedbackPrev->height, feedbackResampled, width, height);
 			prev = &feedbackResampled;
 		}
 	}
@@ -2550,93 +2757,122 @@ void VideoGraphRenderer::renderFeedbackFrame(const Frame& input, Frame& out, int
 	if (passFloat) out.beginF32(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
 	else prepare(out, width, height);
 	const float* srcF = passFloat ? src.f.data() : nullptr;
+	const unsigned char* srcU = passFloat ? nullptr : src.data();
 	float* outF = passFloat ? out.f.data() : nullptr;
-	const int threads = render_pool::threadBudget();
-	// The pixel loop is compiled twice, so the byte loop has no float tests in it (full precision is `kF`).
-	auto pixels = [&](auto tag) {
-	constexpr bool kF = decltype(tag)::value;
-	parallelRanges(height, threads, [&](int begin, int end) {
-		for (int y = begin; y < end; ++y) {
-			for (int x = 0; x < width; ++x) {
-				float sx = 0.f, sy = 0.f;
-				unsigned char rgba[4] {};
-				float px[4] {};
-				if (fade) {
-					if (inverseMapSource(map, width, height, static_cast<float>(x), static_cast<float>(y), sx, sy)) {
-						if (p.edge == static_cast<int>(InverseMapEdge::Wrap) && (sx > width - 1 || sy > height - 1)) {
-							sx = wrapSeam(sx, width);
-							sy = wrapSeam(sy, height);
-							const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
-							const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
-							const float tx = sx - x0, ty = sy - y0;
-							for (int ch = 0; ch < 4; ++ch) {
-								const float a = (*prevF)[(static_cast<size_t>(y0)*width+x0)*4+ch] * (1.f-tx) + (*prevF)[(static_cast<size_t>(y0)*width+x1)*4+ch] * tx;
-								const float b = (*prevF)[(static_cast<size_t>(y1)*width+x0)*4+ch] * (1.f-tx) + (*prevF)[(static_cast<size_t>(y1)*width+x1)*4+ch] * tx;
-								px[ch] = std::clamp(a*(1.f-ty)+b*ty, 0.f, 255.f);
+	unsigned char* outU = passFloat ? nullptr : out.data();
+	float* fbOutF = (!passFloat && fade) ? feedbackOutF.data() : nullptr;
+	const float* prevFPtr = prevF ? prevF->data() : nullptr;
+	const unsigned char* prevUPtr = prev ? prev->data() : nullptr;
+	const bool doKey = key > 0.001f;
+	const float keyLo = std::max(0.f, key - 0.1f);
+	const bool mixMode = p.mode == 1;
+	const bool identityHue = p.hue == 0.f;
+	const InverseMapEdge edge = static_cast<InverseMapEdge>(std::clamp(p.edge, 0, 3));
+	// Specialize the hot pixel loop on pass format, fade history, key, blend mode, hue and edge so inner loops are branch-free.
+	auto runPixels = [&](auto fTag, auto fadeTag, auto edgeTag) {
+		constexpr bool kF = decltype(fTag)::value;
+		constexpr bool kFade = decltype(fadeTag)::value;
+		constexpr InverseMapEdge kEdge = decltype(edgeTag)::value;
+		render_pool::parallelSpan(static_cast<size_t>(height), 16u, [&](size_t begin, size_t end) {
+			for (int y = static_cast<int>(begin); y < static_cast<int>(end); ++y) {
+				const float fy = static_cast<float>(y);
+				for (int x = 0; x < width; ++x) {
+					float sx = 0.f, sy = 0.f;
+					float px[4] = {0.f, 0.f, 0.f, 0.f};
+					if (inverseMapSourceEdge<kEdge>(map, width, height, static_cast<float>(x), fy, sx, sy)) {
+						if constexpr (kFade) {
+							if constexpr (kEdge == InverseMapEdge::Wrap) {
+								if (sx > width - 1 || sy > height - 1) {
+									sx = wrapSeam(sx, width);
+									sy = wrapSeam(sy, height);
+									const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
+									const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
+									const float tx = sx - x0, ty = sy - y0;
+									for (int ch = 0; ch < 4; ++ch) {
+										const float a = prevFPtr[(static_cast<size_t>(y0)*width+x0)*4+ch] * (1.f-tx) + prevFPtr[(static_cast<size_t>(y0)*width+x1)*4+ch] * tx;
+										const float b = prevFPtr[(static_cast<size_t>(y1)*width+x0)*4+ch] * (1.f-tx) + prevFPtr[(static_cast<size_t>(y1)*width+x1)*4+ch] * tx;
+										px[ch] = std::clamp(a*(1.f-ty)+b*ty, 0.f, 255.f);
+									}
+								}
+								else sampleBilinearRgbF(prevFPtr, width, height, sx, sy, px);
 							}
+							else sampleBilinearRgbF(prevFPtr, width, height, sx, sy, px);
 						}
-						else sampleBilinearF(*prevF, width, height, sx, sy, px);
-					}
-				}
-				else if (inverseMapSource(map, width, height, static_cast<float>(x), static_cast<float>(y), sx, sy)) {
-					if (p.edge == static_cast<int>(InverseMapEdge::Wrap) && (sx > width - 1 || sy > height - 1)) {
-						sx = wrapSeam(sx, width);
-						sy = wrapSeam(sy, height);
-						// Interpolate across the wrap seam instead of sampling outside the frame.
-						const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
-						const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
-						const float tx = sx - x0, ty = sy - y0;
-						for (int ch = 0; ch < 4; ++ch) {
-							const float a = (*prev)[(static_cast<size_t>(y0)*width+x0)*4+ch] * (1.f-tx) + (*prev)[(static_cast<size_t>(y0)*width+x1)*4+ch] * tx;
-							const float b = (*prev)[(static_cast<size_t>(y1)*width+x0)*4+ch] * (1.f-tx) + (*prev)[(static_cast<size_t>(y1)*width+x1)*4+ch] * tx;
-							rgba[ch] = static_cast<unsigned char>(std::clamp(a*(1.f-ty)+b*ty+0.5f, 0.f, 255.f));
+						else {
+							unsigned char rgba[4] = {0, 0, 0, 0};
+							if constexpr (kEdge == InverseMapEdge::Wrap) {
+								if (sx > width - 1 || sy > height - 1) {
+									sx = wrapSeam(sx, width);
+									sy = wrapSeam(sy, height);
+									const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
+									const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
+									const float tx = sx - x0, ty = sy - y0;
+									for (int ch = 0; ch < 4; ++ch) {
+										const float a = prevUPtr[(static_cast<size_t>(y0)*width+x0)*4+ch] * (1.f-tx) + prevUPtr[(static_cast<size_t>(y0)*width+x1)*4+ch] * tx;
+										const float b = prevUPtr[(static_cast<size_t>(y1)*width+x0)*4+ch] * (1.f-tx) + prevUPtr[(static_cast<size_t>(y1)*width+x1)*4+ch] * tx;
+										rgba[ch] = static_cast<unsigned char>(std::clamp(a*(1.f-ty)+b*ty+0.5f, 0.f, 255.f));
+									}
+								}
+								else sampleBilinearRgb(prevUPtr, width, height, sx, sy, rgba);
+							}
+							else sampleBilinearRgb(prevUPtr, width, height, sx, sy, rgba);
+							px[0] = rgba[0]; px[1] = rgba[1]; px[2] = rgba[2];
 						}
 					}
-					else sampleBilinear(*prev, width, height, sx, sy, rgba);
-				}
-				if (!fade) {
-					for (int ch = 0; ch < 4; ++ch) px[ch] = rgba[ch];
-				}
-				float fb[3];
-				for (int ch = 0; ch < 3; ++ch) {
-					fb[ch] = clamp01((hue[ch][0]*px[0] + hue[ch][1]*px[1] + hue[ch][2]*px[2]) / 255.f);
-				}
-				if (key > 0.001f) {
-					const float luma = fb[0]*0.2126f + fb[1]*0.7152f + fb[2]*0.0722f;
-					const float lo = std::max(0.f, key - 0.1f);
-					const float t = clamp01((luma - lo) / (key - lo));
-					const float k = t*t*(3.f - 2.f*t);
-					for (float& v : fb) v *= k;
-				}
-				const size_t i = (static_cast<size_t>(y)*width+x)*4u;
-				for (int ch = 0; ch < 3; ++ch) {
-					const float input = (kF ? srcF[i+ch] : static_cast<float>(src[i+ch])) / 255.f;
-					const float v = p.mode == 1 ? input*(1.f-blend) + fb[ch]*blend : input + gain*fb[ch];
-					const float level = clamp01(v)*255.f;
+					float fb[3];
+					if (identityHue) {
+						fb[0] = clamp01(px[0] / 255.f);
+						fb[1] = clamp01(px[1] / 255.f);
+						fb[2] = clamp01(px[2] / 255.f);
+					}
+					else {
+						for (int ch = 0; ch < 3; ++ch) {
+							fb[ch] = clamp01((hue[ch][0]*px[0] + hue[ch][1]*px[1] + hue[ch][2]*px[2]) / 255.f);
+						}
+					}
+					if (doKey) {
+						const float luma = fb[0]*0.2126f + fb[1]*0.7152f + fb[2]*0.0722f;
+						const float t = clamp01((luma - keyLo) / (key - keyLo));
+						const float k = t*t*(3.f - 2.f*t);
+						fb[0] *= k; fb[1] *= k; fb[2] *= k;
+					}
+					const size_t i = (static_cast<size_t>(y)*width+x)*4u;
+					for (int ch = 0; ch < 3; ++ch) {
+						const float input = (kF ? srcF[i+ch] : static_cast<float>(srcU[i+ch])) / 255.f;
+						const float v = mixMode ? input*(1.f-blend) + fb[ch]*blend : input + gain*fb[ch];
+						const float level = clamp01(v)*255.f;
+						if constexpr (kF) {
+							outF[i+ch] = level < kFeedbackFadeSnapLevel ? 0.f : level;
+						}
+						else {
+							outU[i+ch] = static_cast<unsigned char>(level + 0.5f);
+							if constexpr (kFade) fbOutF[i+ch] = level < kFeedbackFadeSnapLevel ? 0.f : level;
+						}
+					}
 					if constexpr (kF) {
-						// Full precision: the picture is the float level, snapped like the history.
-						outF[i+ch] = level < kFeedbackFadeSnapLevel ? 0.f : level;
-						continue;
+						outF[i+3] = 255.f;
 					}
-					out[i+ch] = static_cast<unsigned char>(level + 0.5f);
-					// The float history keeps the unrounded level, and snaps a vanishing one to exactly 0, so a
-					// trail ends cleanly and never becomes a denormal.
-					if (fade) feedbackOutF[i+ch] = level < kFeedbackFadeSnapLevel ? 0.f : level;
+					else {
+						outU[i+3] = 255;
+						if constexpr (kFade) fbOutF[i+3] = 255.f;
+					}
 				}
-				if constexpr (kF) {
-					outF[i+3] = 255.f;
-					continue;
-				}
-				out[i+3] = 255;
-				if (fade) feedbackOutF[i+3] = 255.f;
 			}
-		}
-	});
+		});
 	};
-	if (passFloat) pixels(std::true_type{});
-	else pixels(std::false_type{});
+	auto dispatchEdge = [&](auto fTag, auto fadeTag) {
+		switch (edge) {
+		case InverseMapEdge::Black: runPixels(fTag, fadeTag, std::integral_constant<InverseMapEdge, InverseMapEdge::Black>{}); break;
+		case InverseMapEdge::Wrap: runPixels(fTag, fadeTag, std::integral_constant<InverseMapEdge, InverseMapEdge::Wrap>{}); break;
+		case InverseMapEdge::Mirror: runPixels(fTag, fadeTag, std::integral_constant<InverseMapEdge, InverseMapEdge::Mirror>{}); break;
+		default: runPixels(fTag, fadeTag, std::integral_constant<InverseMapEdge, InverseMapEdge::Clamp>{}); break;
+		}
+	};
+	if (passFloat) dispatchEdge(std::true_type{}, std::true_type{});
+	else if (fade) dispatchEdge(std::false_type{}, std::true_type{});
+	else dispatchEdge(std::false_type{}, std::false_type{});
 	const bool stored = passFloat ? frameRingPushFloatOnly(p.ringSlotId, p.frameCounter, out.f, width, height)
-		: fade ? frameRingPushFloat(p.ringSlotId, p.frameCounter, out, feedbackOutF, width, height)
+		: fade ? frameRingPushFloatSwap(p.ringSlotId, p.frameCounter, out, feedbackOutF, width, height)
 		: frameRingPush(p.ringSlotId, p.frameCounter, out, width, height);
 	if (!stored && readFeedbackHistory(p.ringSlotId)) {
 		// A concurrent renderer may have won the write while this pass was being computed.
@@ -2682,20 +2918,30 @@ void VideoGraphRenderer::renderFocusFrame(const Frame& src, Frame& out, int widt
 		}
 	}
 	// The line pad is the largest window any pass here uses, plus its partial pixel.
-	const float maxReach = std::max({focusPx * 0.5f, smearPx * 0.5f, sharp > 0.f ? std::max(1.f, ff::kSharpRadiusFraction * static_cast<float>(width)) : 0.f}) + 3.f;
-	const size_t lineNeed = 3u * (static_cast<size_t>(width) + 2u * static_cast<size_t>(maxReach) + 8u);
-	// Each horizontal job reuses its own padded lines for a band of rows.
+	const float focusHalf = focusPx * 0.5f;  // two passes of this reach focusPx, the stated radius
+	const ff::Window focusWin = ff::makeWindow(focusHalf, focusHalf);
+	const float smearHalf = smearPx * 0.5f;  // two passes, so the tail is about the stated length
+	const ff::Window smearWin = ff::makeWindow(smearHalf * ff::kSmearBehindShare, smearHalf * (1.f - ff::kSmearBehindShare));
+	const float sharpHalf = std::max(1.f, ff::kSharpRadiusFraction * static_cast<float>(width)) * 0.5f;
+	const ff::Window sharpWin = ff::makeWindow(sharpHalf, sharpHalf);
+	int maxPad = 1;
+	if (doFocus) maxPad = std::max(maxPad, ff::reach(focusWin));
+	if (doSmear) maxPad = std::max(maxPad, ff::reach(smearWin));
+	if (doSharp) maxPad = std::max(maxPad, ff::reach(sharpWin));
+	// Each horizontal job runs 4 rows simultaneously in two padded AoSoA buffers (bufA4, bufB4), keeping
+	// working memory in L1 cache and vectorizing the running sums 4-wide across rows with identical float ops.
 	const int jobs = std::min(render_pool::threadBudget() * 2, std::max(1, height / 8));
-	const size_t rowStride = lineNeed + 6u * width;
-	focusRows.resize(jobs * rowStride);
+	const size_t buf4Stride = static_cast<size_t>(width + 2 * maxPad) * 4u;
+	const size_t jobStride = 2u * buf4Stride;
+	focusRows.resize(static_cast<size_t>(jobs) * jobStride);
 	focusColumn.resize(3u * width);
 	float* A = focusPlanes[0].data();
 	float* B = focusPlanes[1].data();
 	float* C = doSharp ? focusPlanes[2].data() : nullptr;
-	// A vertical job owns a disjoint strip for both passes. It always starts at the top,
-	// keeping the running sums bit-identical regardless of the number of workers.
+	// A vertical job owns a disjoint 64-column strip for both passes. It always starts at the top,
+	// keeping the running sums bit-identical regardless of the number of workers, and stays hot in L1/L2.
 	auto vertical = [&](float* plane, const ff::Window& win) {
-		constexpr int stripWidth = 128;
+		constexpr int stripWidth = 64;
 		const int strips = (width + stripWidth - 1) / stripWidth;
 		render_pool::parallelChunks(3 * strips, [&](int part) {
 			const int c = part / strips;
@@ -2709,25 +2955,64 @@ void VideoGraphRenderer::renderFocusFrame(const Frame& src, Frame& out, int widt
 		});
 	};
 
-	// 1. Row by row, while the row is still in cache: load a channel (red slid right and blue slid left for
+	// 1. 4 rows at a time, while the rows are still in L1 cache: load a channel (red slid right and blue slid left for
 	// CONVERGE, linear between pixels), then FOCUS's sideways passes and SMEAR (sideways only), each two passes so
-	// the kernel is a triangle. These sideways steps commute, so doing them per row is the same picture as doing
-	// them on whole planes, with far less memory traffic.
-	const float focusHalf = focusPx * 0.5f;  // two passes of this reach focusPx, the stated radius
-	const ff::Window focusWin = ff::makeWindow(focusHalf, focusHalf);
-	const float smearHalf = smearPx * 0.5f;  // two passes, so the tail is about the stated length
-	const ff::Window smearWin = ff::makeWindow(smearHalf * ff::kSmearBehindShare, smearHalf * (1.f - ff::kSmearBehindShare));
+	// the kernel is a triangle.
 	withSource(src, [&](auto rd) {
 		render_pool::parallelChunks(jobs, [&](int job) {
-			float* line = focusRows.data() + job * rowStride;
-			float* rows = line + lineNeed;
-			float* rowA[3] = {rows, rows + width, rows + 2 * width};
-			float* rowB[3] = {rows + 3 * width, rows + 4 * width, rows + 5 * width};
-			const float* inA[3] = {rowA[0], rowA[1], rowA[2]};
-			const float* inB[3] = {rowB[0], rowB[1], rowB[2]};
-			for (int y = job * height / jobs; y < (job + 1) * height / jobs; ++y) {
-				const size_t rowBase = static_cast<size_t>(y) * width * 4u;
+			const int yBegin = job * height / jobs;
+			const int yEnd = (job + 1) * height / jobs;
+			if (!doFocus && !doSmear) {
+				for (int y = yBegin; y < yEnd; ++y) {
+					const size_t rowBase = static_cast<size_t>(y) * width * 4u;
+					const size_t dstBase = static_cast<size_t>(y) * width;
+					if (!doConverge) {
+						float* __restrict__ a0 = A + dstBase;
+						float* __restrict__ a1 = A + planeCount + dstBase;
+						float* __restrict__ a2 = A + 2 * planeCount + dstBase;
+						for (int x = 0; x < width; ++x) {
+							a0[x] = rd[rowBase + static_cast<size_t>(x) * 4u + 0u];
+							a1[x] = rd[rowBase + static_cast<size_t>(x) * 4u + 1u];
+							a2[x] = rd[rowBase + static_cast<size_t>(x) * 4u + 2u];
+						}
+					}
+					else {
+						for (int c = 0; c < 3; ++c) {
+							float* __restrict__ ac = A + c * planeCount + dstBase;
+							if (c != 1) {
+								const float shift = c == 0 ? -shiftPx : shiftPx;
+								for (int x = 0; x < width; ++x) {
+									const float at = std::clamp(static_cast<float>(x) + shift, 0.f, static_cast<float>(width - 1));
+									const int i0 = static_cast<int>(at);
+									const int i1 = std::min(i0 + 1, width - 1);
+									const float f = at - static_cast<float>(i0);
+									ac[x] = rd[rowBase + i0 * 4 + c] * (1.f - f) + rd[rowBase + i1 * 4 + c] * f;
+								}
+							}
+							else {
+								for (int x = 0; x < width; ++x) {
+									ac[x] = rd[rowBase + static_cast<size_t>(x) * 4u + 1u];
+								}
+							}
+						}
+					}
+				}
+				return;
+			}
+			float* bufA4 = focusRows.data() + static_cast<size_t>(job) * jobStride;
+			float* bufB4 = bufA4 + buf4Stride;
+			const int padF = doFocus ? ff::reach(focusWin) : 0;
+			const int padS = doSmear ? ff::reach(smearWin) : 0;
+			for (int y = yBegin; y < yEnd; y += 4) {
+				const int rows = std::min(4, yEnd - y);
+				const size_t rb[4] = {
+					static_cast<size_t>(y) * width * 4u,
+					static_cast<size_t>(std::min(y + 1, yEnd - 1)) * width * 4u,
+					static_cast<size_t>(std::min(y + 2, yEnd - 1)) * width * 4u,
+					static_cast<size_t>(std::min(y + 3, yEnd - 1)) * width * 4u
+				};
 				for (int c = 0; c < 3; ++c) {
+					float* dstA = bufA4 + static_cast<size_t>(maxPad) * 4u;
 					if (doConverge && c != 1) {
 						const float shift = c == 0 ? -shiftPx : shiftPx;
 						for (int x = 0; x < width; ++x) {
@@ -2735,25 +3020,57 @@ void VideoGraphRenderer::renderFocusFrame(const Frame& src, Frame& out, int widt
 							const int i0 = static_cast<int>(at);
 							const int i1 = std::min(i0 + 1, width - 1);
 							const float f = at - static_cast<float>(i0);
-							rowA[c][x] = rd[rowBase + i0 * 4 + c] * (1.f - f) + rd[rowBase + i1 * 4 + c] * f;
+							const float f1 = 1.f - f;
+							float* d = dstA + static_cast<size_t>(x) * 4u;
+							for (int r = 0; r < 4; ++r) {
+								d[r] = rd[rb[r] + i0 * 4 + c] * f1 + rd[rb[r] + i1 * 4 + c] * f;
+							}
 						}
 					}
 					else {
 						for (int x = 0; x < width; ++x) {
-							rowA[c][x] = rd[rowBase + x * 4 + c];
+							const size_t off = static_cast<size_t>(x) * 4u + static_cast<size_t>(c);
+							float* d = dstA + static_cast<size_t>(x) * 4u;
+							d[0] = rd[rb[0] + off];
+							d[1] = rd[rb[1] + off];
+							d[2] = rd[rb[2] + off];
+							d[3] = rd[rb[3] + off];
 						}
 					}
-				}
-				if (doFocus) {
-					ff::boxRow3(inA, rowB, width, focusWin, line);
-					ff::boxRow3(inB, rowA, width, focusWin, line);
-				}
-				if (doSmear) {
-					ff::boxRow3(inA, rowB, width, smearWin, line);
-					ff::boxRow3(inB, rowA, width, smearWin, line);
-				}
-				for (int c = 0; c < 3; ++c) {
-					std::copy(rowA[c], rowA[c] + width, A + c * planeCount + static_cast<size_t>(y) * width);
+					if (doFocus) {
+						ff::padRow4(bufA4 + static_cast<size_t>(maxPad - padF) * 4u, width, padF);
+						ff::boxRow4(bufA4 + static_cast<size_t>(maxPad - padF) * 4u, bufB4 + static_cast<size_t>(maxPad - padF) * 4u, width, focusWin, padF);
+						ff::padRow4(bufB4 + static_cast<size_t>(maxPad - padF) * 4u, width, padF);
+						ff::boxRow4(bufB4 + static_cast<size_t>(maxPad - padF) * 4u, bufA4 + static_cast<size_t>(maxPad - padF) * 4u, width, focusWin, padF);
+					}
+					if (doSmear) {
+						ff::padRow4(bufA4 + static_cast<size_t>(maxPad - padS) * 4u, width, padS);
+						ff::boxRow4(bufA4 + static_cast<size_t>(maxPad - padS) * 4u, bufB4 + static_cast<size_t>(maxPad - padS) * 4u, width, smearWin, padS);
+						ff::padRow4(bufB4 + static_cast<size_t>(maxPad - padS) * 4u, width, padS);
+						ff::boxRow4(bufB4 + static_cast<size_t>(maxPad - padS) * 4u, bufA4 + static_cast<size_t>(maxPad - padS) * 4u, width, smearWin, padS);
+					}
+					float* outRows[4] = {
+						A + c * planeCount + static_cast<size_t>(y) * width,
+						A + c * planeCount + static_cast<size_t>(std::min(y + 1, yEnd - 1)) * width,
+						A + c * planeCount + static_cast<size_t>(std::min(y + 2, yEnd - 1)) * width,
+						A + c * planeCount + static_cast<size_t>(std::min(y + 3, yEnd - 1)) * width
+					};
+					if (rows == 4) {
+						float* __restrict__ o0 = outRows[0];
+						float* __restrict__ o1 = outRows[1];
+						float* __restrict__ o2 = outRows[2];
+						float* __restrict__ o3 = outRows[3];
+						for (int x = 0; x < width; ++x) {
+							const float* s = dstA + static_cast<size_t>(x) * 4u;
+							o0[x] = s[0]; o1[x] = s[1]; o2[x] = s[2]; o3[x] = s[3];
+						}
+					}
+					else {
+						for (int x = 0; x < width; ++x) {
+							const float* s = dstA + static_cast<size_t>(x) * 4u;
+							for (int r = 0; r < rows; ++r) outRows[r][x] = s[r];
+						}
+					}
 				}
 			}
 		});
@@ -2764,26 +3081,54 @@ void VideoGraphRenderer::renderFocusFrame(const Frame& src, Frame& out, int widt
 
 	// 3. SHARP: unsharp mask. C is a small blur of the picture; the difference is added back.
 	if (doSharp) {
-		const float r = std::max(1.f, ff::kSharpRadiusFraction * static_cast<float>(width)) * 0.5f;
-		const ff::Window win = ff::makeWindow(r, r);
+		const int padSh = ff::reach(sharpWin);
 		render_pool::parallelChunks(jobs, [&](int job) {
-			float* line = focusRows.data() + job * rowStride;
-			float* rows = line + lineNeed;
-			float* tmp[3] = {rows, rows + width, rows + 2 * width};
-			const float* tmpIn[3] = {tmp[0], tmp[1], tmp[2]};
-			for (int y = job * height / jobs; y < (job + 1) * height / jobs; ++y) {
-				const size_t base = static_cast<size_t>(y) * width;
-				const float* inRows[3] = {A + base, A + planeCount + base, A + 2 * planeCount + base};
-				float* dst[3] = {C + base, C + planeCount + base, C + 2 * planeCount + base};
-				ff::boxRow3(inRows, tmp, width, win, line);
-				ff::boxRow3(tmpIn, dst, width, win, line);
+			const int yBegin = job * height / jobs;
+			const int yEnd = (job + 1) * height / jobs;
+			float* bufA4 = focusRows.data() + static_cast<size_t>(job) * jobStride;
+			float* bufB4 = bufA4 + buf4Stride;
+			float* dstA = bufA4 + static_cast<size_t>(maxPad) * 4u;
+			for (int y = yBegin; y < yEnd; y += 4) {
+				const int rows = std::min(4, yEnd - y);
+				for (int c = 0; c < 3; ++c) {
+					const float* in0 = A + c * planeCount + static_cast<size_t>(y) * width;
+					const float* in1 = A + c * planeCount + static_cast<size_t>(std::min(y + 1, yEnd - 1)) * width;
+					const float* in2 = A + c * planeCount + static_cast<size_t>(std::min(y + 2, yEnd - 1)) * width;
+					const float* in3 = A + c * planeCount + static_cast<size_t>(std::min(y + 3, yEnd - 1)) * width;
+					for (int x = 0; x < width; ++x) {
+						float* d = dstA + static_cast<size_t>(x) * 4u;
+						d[0] = in0[x]; d[1] = in1[x]; d[2] = in2[x]; d[3] = in3[x];
+					}
+					ff::padRow4(bufA4 + static_cast<size_t>(maxPad - padSh) * 4u, width, padSh);
+					ff::boxRow4(bufA4 + static_cast<size_t>(maxPad - padSh) * 4u, bufB4 + static_cast<size_t>(maxPad - padSh) * 4u, width, sharpWin, padSh);
+					ff::padRow4(bufB4 + static_cast<size_t>(maxPad - padSh) * 4u, width, padSh);
+					ff::boxRow4(bufB4 + static_cast<size_t>(maxPad - padSh) * 4u, bufA4 + static_cast<size_t>(maxPad - padSh) * 4u, width, sharpWin, padSh);
+					float* o0 = C + c * planeCount + static_cast<size_t>(y) * width;
+					float* o1 = C + c * planeCount + static_cast<size_t>(std::min(y + 1, yEnd - 1)) * width;
+					float* o2 = C + c * planeCount + static_cast<size_t>(std::min(y + 2, yEnd - 1)) * width;
+					float* o3 = C + c * planeCount + static_cast<size_t>(std::min(y + 3, yEnd - 1)) * width;
+					if (rows == 4) {
+						for (int x = 0; x < width; ++x) {
+							const float* s = dstA + static_cast<size_t>(x) * 4u;
+							o0[x] = s[0]; o1[x] = s[1]; o2[x] = s[2]; o3[x] = s[3];
+						}
+					}
+					else {
+						float* o[4] = {o0, o1, o2, o3};
+						for (int x = 0; x < width; ++x) {
+							const float* s = dstA + static_cast<size_t>(x) * 4u;
+							for (int r = 0; r < rows; ++r) o[r][x] = s[r];
+						}
+					}
+				}
 			}
 		});
-		vertical(C, win);
+		vertical(C, sharpWin);
 	}
 
 	// 4. Pass the scalars by value so the SDK's fast maths uses the same grouping as
 	// the former whole-picture loop, including when SHARP and full precision are on.
+	// Single contiguous pass per row writes R, G, B, A together instead of 4 strided passes.
 	const float amount = sharp * ff::kSharpMaxAmount;
 	withSource(src, [&](auto in) {
 		withDest<StoreRule::RoundHalfUp>(out, [&](auto dst) {
@@ -2792,19 +3137,39 @@ void VideoGraphRenderer::renderFocusFrame(const Frame& src, Frame& out, int widt
 						bool doSharp, auto in, auto dst, float amount, float mix) {
 					for (int y = begin; y < end; ++y) {
 						const size_t base = static_cast<size_t>(y) * width;
-						for (int ch = 0; ch < 3; ++ch) {
-							const float* a = A + ch * planeCount + base;
-							const float* d = doSharp ? C + ch * planeCount + base : nullptr;
+						const size_t base4 = base * 4u;
+						const float* a0 = A + base;
+						const float* a1 = A + planeCount + base;
+						const float* a2 = A + 2 * planeCount + base;
+						if (doSharp) {
+							const float* d0 = C + base;
+							const float* d1 = C + planeCount + base;
+							const float* d2 = C + 2 * planeCount + base;
 							for (int x = 0; x < width; ++x) {
-								float v = a[x];
-								if (d) v += amount * (v - d[x]);
-								const float dry = in[base * 4u + x * 4 + ch];
-								v = dry + (v - dry) * mix;
-								dst.put(base * 4u + x * 4 + ch, v);
+								const size_t p = base4 + static_cast<size_t>(x) * 4u;
+								float v0 = a0[x]; v0 += amount * (v0 - d0[x]);
+								float v1 = a1[x]; v1 += amount * (v1 - d1[x]);
+								float v2 = a2[x]; v2 += amount * (v2 - d2[x]);
+								const float dry0 = in[p + 0];
+								const float dry1 = in[p + 1];
+								const float dry2 = in[p + 2];
+								dst.put(p + 0, dry0 + (v0 - dry0) * mix);
+								dst.put(p + 1, dry1 + (v1 - dry1) * mix);
+								dst.put(p + 2, dry2 + (v2 - dry2) * mix);
+								dst.put(p + 3, 255.f);
 							}
 						}
-						for (int x = 0; x < width; ++x) {
-							dst.put(base * 4u + x * 4 + 3, 255.f);
+						else {
+							for (int x = 0; x < width; ++x) {
+								const size_t p = base4 + static_cast<size_t>(x) * 4u;
+								const float dry0 = in[p + 0];
+								const float dry1 = in[p + 1];
+								const float dry2 = in[p + 2];
+								dst.put(p + 0, dry0 + (a0[x] - dry0) * mix);
+								dst.put(p + 1, dry1 + (a1[x] - dry1) * mix);
+								dst.put(p + 2, dry2 + (a2[x] - dry2) * mix);
+								dst.put(p + 3, 255.f);
+							}
 						}
 					}
 				};
@@ -2883,78 +3248,95 @@ void VideoGraphRenderer::renderRotatorFrame(const Frame& input, Frame& out, int 
 			cachedPoints = foldMap.points.data();
 		}
 	}
-	const int threads = render_pool::threadBudget();
-	if (useFloat) {
-		out.beginF32(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
-		float* dst = out.f.data();
-		parallelRanges(height, threads, [&](int begin, int end) {
-			for (int y = begin; y < end; ++y) {
+	const bool doFolds = folds > 1;
+	if (useFloat) out.beginF32(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+	else prepare(out, width, height);
+	const float* srcFPtr = useFloat ? src.f.data() : nullptr;
+	const unsigned char* srcUPtr = useFloat ? nullptr : src.data();
+	float* dstFPtr = useFloat ? out.f.data() : nullptr;
+	unsigned char* dstUPtr = useFloat ? nullptr : out.data();
+	auto runRotator = [&](auto fTag, auto foldTag, auto edgeTag) {
+		constexpr bool kF = decltype(fTag)::value;
+		constexpr bool kFolds = decltype(foldTag)::value;
+		constexpr InverseMapEdge kEdge = decltype(edgeTag)::value;
+		render_pool::parallelSpan(static_cast<size_t>(height), 16u, [&](size_t begin, size_t end) {
+			for (int y = static_cast<int>(begin); y < static_cast<int>(end); ++y) {
+				const float fy = static_cast<float>(y);
 				for (int x = 0; x < width; ++x) {
-					float px = static_cast<float>(x), py = static_cast<float>(y);
-					if (folds > 1) {
+					float px = static_cast<float>(x), py = fy;
+					if constexpr (kFolds) {
 						const auto point = cachedPoints ? cachedPoints[static_cast<size_t>(y) * width + x] : foldPoint(px, py);
 						px = point[0];
 						py = point[1];
 					}
 					float sx = 0.f, sy = 0.f;
-					float rgba[4] = {0.f, 0.f, 0.f, 255.f};
-					if (inverseMapSource(map, width, height, px, py, sx, sy)) {
-						if (edge == InverseMapEdge::Wrap && (sx > width - 1 || sy > height - 1)) {
-							sx = wrapSeam(sx, width);
-							sy = wrapSeam(sy, height);
-							const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
-							const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
-							const float tx = sx - x0, ty = sy - y0;
-							for (int ch = 0; ch < 4; ++ch) {
-								const float a = src.f[(static_cast<size_t>(y0) * width + x0) * 4 + ch] * (1.f - tx) + src.f[(static_cast<size_t>(y0) * width + x1) * 4 + ch] * tx;
-								const float b = src.f[(static_cast<size_t>(y1) * width + x0) * 4 + ch] * (1.f - tx) + src.f[(static_cast<size_t>(y1) * width + x1) * 4 + ch] * tx;
-								rgba[ch] = std::clamp(a * (1.f - ty) + b * ty, 0.f, 255.f);
-							}
-						}
-						else sampleBilinearF(src.f, width, height, sx, sy, rgba);
-					}
 					const size_t i = (static_cast<size_t>(y) * width + x) * 4u;
-					dst[i] = rgba[0]; dst[i + 1] = rgba[1]; dst[i + 2] = rgba[2];
-					dst[i + 3] = 255.f;
+					if constexpr (kF) {
+						float rgba[4] = {0.f, 0.f, 0.f, 255.f};
+						if (inverseMapSourceEdge<kEdge>(map, width, height, px, py, sx, sy)) {
+							if constexpr (kEdge == InverseMapEdge::Wrap) {
+								if (sx > width - 1 || sy > height - 1) {
+									sx = wrapSeam(sx, width);
+									sy = wrapSeam(sy, height);
+									const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
+									const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
+									const float tx = sx - x0, ty = sy - y0;
+									for (int ch = 0; ch < 4; ++ch) {
+										const float a = srcFPtr[(static_cast<size_t>(y0) * width + x0) * 4 + ch] * (1.f - tx) + srcFPtr[(static_cast<size_t>(y0) * width + x1) * 4 + ch] * tx;
+										const float b = srcFPtr[(static_cast<size_t>(y1) * width + x0) * 4 + ch] * (1.f - tx) + srcFPtr[(static_cast<size_t>(y1) * width + x1) * 4 + ch] * tx;
+										rgba[ch] = std::clamp(a * (1.f - ty) + b * ty, 0.f, 255.f);
+									}
+								}
+								else sampleBilinearRgbF(srcFPtr, width, height, sx, sy, rgba);
+							}
+							else sampleBilinearRgbF(srcFPtr, width, height, sx, sy, rgba);
+						}
+						dstFPtr[i] = rgba[0]; dstFPtr[i + 1] = rgba[1]; dstFPtr[i + 2] = rgba[2];
+						dstFPtr[i + 3] = 255.f;
+					}
+					else {
+						unsigned char rgba[4] = {0, 0, 0, 255};
+						if (inverseMapSourceEdge<kEdge>(map, width, height, px, py, sx, sy)) {
+							if constexpr (kEdge == InverseMapEdge::Wrap) {
+								if (sx > width - 1 || sy > height - 1) {
+									sx = wrapSeam(sx, width);
+									sy = wrapSeam(sy, height);
+									const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
+									const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
+									const float tx = sx - x0, ty = sy - y0;
+									for (int ch = 0; ch < 4; ++ch) {
+										const float a = srcUPtr[(static_cast<size_t>(y0) * width + x0) * 4 + ch] * (1.f - tx) + srcUPtr[(static_cast<size_t>(y0) * width + x1) * 4 + ch] * tx;
+										const float b = srcUPtr[(static_cast<size_t>(y1) * width + x0) * 4 + ch] * (1.f - tx) + srcUPtr[(static_cast<size_t>(y1) * width + x1) * 4 + ch] * tx;
+										rgba[ch] = static_cast<unsigned char>(std::clamp(a * (1.f - ty) + b * ty + 0.5f, 0.f, 255.f));
+									}
+								}
+								else sampleBilinearRgb(srcUPtr, width, height, sx, sy, rgba);
+							}
+							else sampleBilinearRgb(srcUPtr, width, height, sx, sy, rgba);
+						}
+						dstUPtr[i] = rgba[0]; dstUPtr[i + 1] = rgba[1]; dstUPtr[i + 2] = rgba[2];
+						dstUPtr[i + 3] = 255;
+					}
 				}
 			}
 		});
-		return;
-	}
-	prepare(out, width, height);
-	parallelRanges(height, threads, [&](int begin, int end) {
-		for (int y = begin; y < end; ++y) {
-			for (int x = 0; x < width; ++x) {
-				float px = static_cast<float>(x), py = static_cast<float>(y);
-				if (folds > 1) {
-					const auto point = cachedPoints ? cachedPoints[static_cast<size_t>(y) * width + x] : foldPoint(px, py);
-					px = point[0];
-					py = point[1];
-				}
-				float sx = 0.f, sy = 0.f;
-				unsigned char rgba[4] = {0, 0, 0, 255};
-				if (inverseMapSource(map, width, height, px, py, sx, sy)) {
-					if (edge == InverseMapEdge::Wrap && (sx > width - 1 || sy > height - 1)) {
-						sx = wrapSeam(sx, width);
-						sy = wrapSeam(sy, height);
-						// Interpolate across the repeat seam instead of sampling outside the frame.
-						const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
-						const int x1 = (x0 + 1) % width, y1 = (y0 + 1) % height;
-						const float tx = sx - x0, ty = sy - y0;
-						for (int ch = 0; ch < 4; ++ch) {
-							const float a = src[(static_cast<size_t>(y0) * width + x0) * 4 + ch] * (1.f - tx) + src[(static_cast<size_t>(y0) * width + x1) * 4 + ch] * tx;
-							const float b = src[(static_cast<size_t>(y1) * width + x0) * 4 + ch] * (1.f - tx) + src[(static_cast<size_t>(y1) * width + x1) * 4 + ch] * tx;
-							rgba[ch] = static_cast<unsigned char>(std::clamp(a * (1.f - ty) + b * ty + 0.5f, 0.f, 255.f));
-						}
-					}
-					else sampleBilinear(src, width, height, sx, sy, rgba);
-				}
-				const size_t i = (static_cast<size_t>(y) * width + x) * 4u;
-				out[i] = rgba[0]; out[i + 1] = rgba[1]; out[i + 2] = rgba[2];
-				out[i + 3] = 255;
-			}
+	};
+	auto dispatchEdge = [&](auto fTag, auto foldTag) {
+		switch (edge) {
+		case InverseMapEdge::Black: runRotator(fTag, foldTag, std::integral_constant<InverseMapEdge, InverseMapEdge::Black>{}); break;
+		case InverseMapEdge::Wrap: runRotator(fTag, foldTag, std::integral_constant<InverseMapEdge, InverseMapEdge::Wrap>{}); break;
+		case InverseMapEdge::Mirror: runRotator(fTag, foldTag, std::integral_constant<InverseMapEdge, InverseMapEdge::Mirror>{}); break;
+		default: runRotator(fTag, foldTag, std::integral_constant<InverseMapEdge, InverseMapEdge::Clamp>{}); break;
 		}
-	});
+	};
+	if (useFloat) {
+		if (doFolds) dispatchEdge(std::true_type{}, std::true_type{});
+		else dispatchEdge(std::true_type{}, std::false_type{});
+	}
+	else {
+		if (doFolds) dispatchEdge(std::false_type{}, std::true_type{});
+		else dispatchEdge(std::false_type{}, std::false_type{});
+	}
 }
 
 VideoGraphRenderer::Status VideoGraphRenderer::renderVideoMixerNode(const VideoMixerParams& p, int width, int height, int depth, Frame& out) {

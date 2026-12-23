@@ -45,14 +45,18 @@ inline unsigned char storeByte(float v) {
 
 // Whole-plane conversions. Float to byte is round half up, the rule every picture that leaves the graph gets.
 inline void floatToBytes(const float* src, unsigned char* dst, size_t count) {
-	for (size_t i = 0; i < count; ++i) {
-		dst[i] = storeByte<StoreRule::RoundHalfUp>(src[i]);
-	}
+	render_pool::parallelSpan(count, 4u * 16384u, [src, dst](size_t begin, size_t end) {
+		for (size_t i = begin; i < end; ++i) {
+			dst[i] = storeByte<StoreRule::RoundHalfUp>(src[i]);
+		}
+	});
 }
 inline void bytesToFloat(const unsigned char* src, float* dst, size_t count) {
-	for (size_t i = 0; i < count; ++i) {
-		dst[i] = static_cast<float>(src[i]);
-	}
+	render_pool::parallelSpan(count, 4u * 16384u, [src, dst](size_t begin, size_t end) {
+		for (size_t i = begin; i < end; ++i) {
+			dst[i] = static_cast<float>(src[i]);
+		}
+	});
 }
 
 class VideoFrame : public std::vector<unsigned char> {
@@ -220,6 +224,13 @@ struct ByteDest {
 	void put(size_t i, float v) const {
 		p[i] = storeByte<Rule>(v);
 	}
+	void putGrey(size_t i, float v) const {
+		const unsigned char g = storeByte<Rule>(v);
+		p[i] = g;
+		p[i + 1] = g;
+		p[i + 2] = g;
+		p[i + 3] = 255;
+	}
 	// `x` already carries the half level added by round-half-up (the caller wrote `v * 255.f + 0.5f`, which the
 	// compiler fuses into one multiply-add; adding the half inside a helper would round once more and could move a
 	// pixel by one level). The byte is x cut off.
@@ -231,6 +242,13 @@ struct FloatDest {
 	float* p;
 	void put(size_t i, float v) const {
 		p[i] = std::clamp(v, 0.f, 255.f);
+	}
+	void putGrey(size_t i, float v) const {
+		const float g = std::clamp(v, 0.f, 255.f);
+		p[i] = g;
+		p[i + 1] = g;
+		p[i + 2] = g;
+		p[i + 3] = 255.f;
 	}
 	void putBiased(size_t i, float x) const {
 		p[i] = std::clamp(x - 0.5f, 0.f, 255.f);

@@ -463,12 +463,34 @@ void RenderService::forget(const void* owner) {
 	{
 		std::lock_guard<std::mutex> lock(pubMutex);
 		threadRegs.erase(std::remove_if(threadRegs.begin(), threadRegs.end(), [owner](const ThreadReg& r) { return r.owner == owner; }), threadRegs.end());
+		frameSinks.erase(std::remove_if(frameSinks.begin(), frameSinks.end(), [owner](const SinkReg& s) { return s.owner == owner; }), frameSinks.end());
 	}
 	if (threadOn.load(std::memory_order_acquire)) {
 		return;  // thread mode: the UI-driven registrations were cleared when the mode went on, and must not wait for a render
 	}
 	std::lock_guard<std::mutex> lock(mutex);
 	registrations.erase(std::remove_if(registrations.begin(), registrations.end(), [owner](const Registration& r) { return r.owner == owner; }), registrations.end());
+}
+
+void RenderService::setFrameSink(const void* owner, FrameSink sink) {
+	if (!owner) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(pubMutex);
+	for (auto it = frameSinks.begin(); it != frameSinks.end(); ++it) {
+		if (it->owner == owner) {
+			if (sink) {
+				it->sink = std::move(sink);
+			}
+			else {
+				frameSinks.erase(it);
+			}
+			return;
+		}
+	}
+	if (sink) {
+		frameSinks.push_back(SinkReg {owner, std::move(sink)});
+	}
 }
 
 uint64_t RenderService::renderTotal() const {
@@ -638,6 +660,7 @@ void RenderService::clear() {
 	registrations.clear();
 	std::lock_guard<std::mutex> pubLock(pubMutex);
 	threadRegs.clear();
+	frameSinks.clear();
 	pubs.clear();
 	floatAsks.clear();
 	floatAskCount.store(0, std::memory_order_release);
@@ -1111,6 +1134,8 @@ void RenderService::runTick(double t) {
 
 			// Publish: the slot's buffer is shared as it is, with no copy. It is never written again, and goes back to
 			// the size's pool when the slot, this publication and every consumer have let go of it.
+			std::vector<FrameSink> matchedSinks;
+			std::shared_ptr<const Frame> published;
 			{
 				std::lock_guard<std::mutex> pubLock(pubMutex);
 				Pub& pub = pubs[PubKey(key, j.busId)];
@@ -1120,8 +1145,24 @@ void RenderService::runTick(double t) {
 				pub.ok = entry.ok;
 				pub.stamp = ++pubCounter;
 				pub.tick = serial;
+				if (!frameSinks.empty() && entry.signal && entry.good) {
+					published = entry.good;
+					for (const SinkReg& sr : frameSinks) {
+						for (const ThreadReg& r : threadRegs) {
+							if (r.owner == sr.owner && r.busId == j.busId && r.width == j.width && r.height == j.height) {
+								matchedSinks.push_back(sr.sink);
+								break;
+							}
+						}
+					}
+				}
 			}
 			pubCv.notify_all();
+			if (!matchedSinks.empty() && published && published->size() == static_cast<size_t>(j.width) * static_cast<size_t>(j.height) * 4u) {
+				for (const FrameSink& sink : matchedSinks) {
+					sink(published->data(), j.width, j.height);
+				}
+			}
 		}
 	}
 

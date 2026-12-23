@@ -249,8 +249,10 @@ struct Display : Module {
 	bool recordingOn = false;      // between the first REC press and the second (not saved in the patch)
 
 	display_capture::ShotWriter shotWriter;
-	std::unique_ptr<display_recorder::Session> session;                  // the recording in progress
-	std::vector<std::unique_ptr<display_recorder::Session>> finishing;   // stopped; their files are being closed
+	std::shared_ptr<display_recorder::Session> session;                  // the recording in progress
+	std::vector<std::shared_ptr<display_recorder::Session>> finishing;   // stopped; their files are being closed
+	int recWidth = 0;                                                    // locked render size while recording
+	int recHeight = 0;
 
 	// Cue state. Times are nowSeconds(); a start time of -1e9 means "never".
 	double shotOkAt = -1e9;
@@ -496,6 +498,29 @@ struct Display : Module {
 		pendingRecAt = now;
 	}
 
+	void requestShot() {
+		const double now = nowSeconds();
+		pendingShot = true;
+		pendingShotAt = now;
+	}
+
+	void requestToggleRecording() {
+		toggleRecording(nowSeconds());
+	}
+
+	bool hasLockedRecSize(int& w, int& h) const {
+		if (recordingOn && recWidth > 0 && recHeight > 0) {
+			w = recWidth;
+			h = recHeight;
+			return true;
+		}
+		return false;
+	}
+
+	double recElapsedSeconds() const {
+		return (recordingOn && session) ? std::max(0.0, nowSeconds() - recStartedAt) : 0.0;
+	}
+
 	void startRecording(const unsigned char* rgba, int width, int height) {
 		// The worker picks the file name and opens the encoder; it must not touch this module, so it gets copies.
 		display_recorder::SessionOptions options;
@@ -514,7 +539,9 @@ struct Display : Module {
 			options.audio = audioInput.start(rate);
 			options.audioSampleRate = static_cast<int>(rate + 0.5f);
 		}
-		session = std::make_unique<display_recorder::Session>(std::move(options), rgba, width, height);
+		session = std::make_shared<display_recorder::Session>(std::move(options), rgba, width, height);
+		recWidth = width;
+		recHeight = height;
 		recStartedAt = nowSeconds();
 	}
 
@@ -523,6 +550,8 @@ struct Display : Module {
 	void stopRecording() {
 		recordingOn = false;
 		pendingRecStart = false;
+		recWidth = 0;
+		recHeight = 0;
 		audioInput.disconnect();
 		if (session) {
 			session->requestStop();
@@ -558,12 +587,16 @@ struct Display : Module {
 			audioInput.disconnect();
 			session.reset();
 			recordingOn = false;
+			recWidth = 0;
+			recHeight = 0;
 			recFailed(now, why);
 		}
 		// The recorder ended itself: the engine sample rate changed while sound was being recorded. The file
 		// is complete up to that point. Pressing REC again starts a new movie at the new rate.
 		if (session && session->state() == display_recorder::SessionState::Finished) {
 			recordingOn = false;
+			recWidth = 0;
+			recHeight = 0;
 			audioInput.disconnect();
 			finishing.push_back(std::move(session));
 		}
@@ -693,13 +726,57 @@ struct FullscreenPicture : OpaqueWidget {
 #ifdef __APPLE__
 	void* wakeWatch = nullptr;
 #endif
+	struct HudState {
+		Display::RecBadge badge = Display::RecBadge::None;
+		bool recording = false;
+		float recGlow = 0.f;
+		double recElapsed = 0.0;
+		bool shotFlashing = false;
+		bool shotFailed = false;
+	};
 	std::function<void(const DrawArgs&)> paint;
+	std::function<HudState()> queryHud;
+	std::function<void()> onShot;
+	std::function<void()> onToggleRec;
 	bool restoreWindow = false;
 	std::function<void()> closed;
 
 	// Wall time includes time spent asleep on macOS.
 	std::chrono::system_clock::time_point lastStep = std::chrono::system_clock::now();
-	std::chrono::steady_clock::time_point hintUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+	Vec lastMouse {-1.f, -1.f};
+	bool hasMouse = false;
+	Rect lastRecBadgeRect {};
+
+	Rect hudBarRect() const {
+		const float barW = 288.f;
+		const float barH = 34.f;
+		return Rect(Vec((box.size.x - barW) * 0.5f, box.size.y - barH - 18.f), Vec(barW, barH));
+	}
+	Rect shotBtnRect() const {
+		const Rect bar = hudBarRect();
+		return Rect(Vec(bar.pos.x + 8.f, bar.pos.y + 5.f), Vec(74.f, bar.size.y - 10.f));
+	}
+	Rect recBtnRect() const {
+		const Rect bar = hudBarRect();
+		return Rect(Vec(bar.pos.x + 88.f, bar.pos.y + 5.f), Vec(118.f, bar.size.y - 10.f));
+	}
+	Rect exitBtnRect() const {
+		const Rect bar = hudBarRect();
+		return Rect(Vec(bar.pos.x + 212.f, bar.pos.y + 5.f), Vec(68.f, bar.size.y - 10.f));
+	}
+	// Only show the bottom bar when the cursor is intentionally moved near the bottom edge.
+	bool hudVisible() const {
+		return hasMouse && box.size.y > 0.f && lastMouse.y >= box.size.y - 68.f;
+	}
+
+	static std::string formatElapsed(double seconds) {
+		const int total = std::max(0, static_cast<int>(seconds));
+		const int mins = total / 60;
+		const int secs = total % 60;
+		char buf[24];
+		std::snprintf(buf, sizeof(buf), "%d:%02d", mins, secs);
+		return std::string(buf);
+	}
 
 	void step() override {
 		const auto now = std::chrono::system_clock::now();
@@ -718,41 +795,155 @@ struct FullscreenPicture : OpaqueWidget {
 		nvgFillColor(args.vg, nvgRGB(0, 0, 0));
 		nvgFill(args.vg);
 		if (paint) paint(args);
-		if (std::chrono::steady_clock::now() < hintUntil) {
-			const char* text = "Click anywhere or press Esc to return to Rack";
+
+		const HudState hud = queryHud ? queryHud() : HudState {};
+		lastRecBadgeRect = Rect {};
+		// Simple top-left REC indicator (red dot + REC) whenever recording is active or failed.
+		// Drawn with NanoVG over the finished picture, so never inside recorded frames or screenshots.
+		float badgeBottom = 16.f;
+		if (hud.badge != Display::RecBadge::None) {
+			const bool failed = hud.badge == Display::RecBadge::Failed;
+			const std::string text = failed ? "REC FAILED" : ("REC  " + formatElapsed(hud.recElapsed));
+			const float margin = 16.f;
+			const float height = 24.f;
+			const float padding = 9.f;
+			const float dotRadius = 4.5f;
+			const float gap = 6.f;
 			rasterlab_panel::useLabelFont(args.vg);
-			nvgFontSize(args.vg, 14.f);
-			nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-			const float x = box.size.x * .5f;
-			const float y = box.size.y - 30.f;
-			const float width = nvgTextBounds(args.vg, 0.f, 0.f, text, nullptr, nullptr) + 24.f;
+			nvgFontSize(args.vg, 13.f);
+			nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+			const float textWidth = nvgTextBounds(args.vg, 0.f, 0.f, text.c_str(), nullptr, nullptr);
+			const float width = padding + dotRadius * 2.f + gap + textWidth + padding;
+			lastRecBadgeRect = Rect(Vec(margin, margin), Vec(width, height));
+			badgeBottom = margin + height + 8.f;
 			nvgBeginPath(args.vg);
-			nvgRoundedRect(args.vg, x - width * .5f, y - 13.f, width, 26.f, 5.f);
-			nvgFillColor(args.vg, nvgRGBA(0, 0, 0, 195));
+			nvgRoundedRect(args.vg, margin, margin, width, height, height * 0.5f);
+			nvgFillColor(args.vg, nvgRGBA(0, 0, 0, 185));
 			nvgFill(args.vg);
-			nvgFillColor(args.vg, nvgRGB(255, 255, 255));
-			nvgText(args.vg, x, y, text, nullptr);
+			const float glow = failed ? 1.f : std::clamp(hud.recGlow, 0.45f, 1.f);
+			nvgBeginPath(args.vg);
+			nvgCircle(args.vg, margin + padding + dotRadius, margin + height * 0.5f, dotRadius);
+			nvgFillColor(args.vg, nvgRGBA(237, 44, 36, static_cast<unsigned char>(255.f * glow)));
+			nvgFill(args.vg);
+			nvgFillColor(args.vg, nvgRGB(245, 245, 245));
+			nvgText(args.vg, margin + padding + dotRadius * 2.f + gap, margin + height * 0.5f, text.c_str(), nullptr);
+		}
+		if (hud.shotFlashing || hud.shotFailed) {
+			const char* text = hud.shotFailed ? "SHOT FAILED" : "SHOT SAVED";
+			const float margin = 16.f;
+			const float height = 22.f;
+			const float padding = 9.f;
+			rasterlab_panel::useLabelFont(args.vg);
+			nvgFontSize(args.vg, 12.f);
+			nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+			const float textWidth = nvgTextBounds(args.vg, 0.f, 0.f, text, nullptr, nullptr);
+			const float width = padding * 2.f + textWidth;
+			nvgBeginPath(args.vg);
+			nvgRoundedRect(args.vg, margin, badgeBottom, width, height, height * 0.5f);
+			nvgFillColor(args.vg, nvgRGBA(0, 0, 0, 185));
+			nvgFill(args.vg);
+			nvgFillColor(args.vg, hud.shotFailed ? nvgRGB(237, 88, 80) : nvgRGB(245, 245, 245));
+			nvgText(args.vg, margin + padding, badgeBottom + height * 0.5f, text, nullptr);
+		}
+
+		if (hudVisible()) {
+			const Rect bar = hudBarRect();
+			const Rect shotR = shotBtnRect();
+			const Rect recR = recBtnRect();
+			const Rect exitR = exitBtnRect();
+			rasterlab_panel::useLabelFont(args.vg);
+			nvgBeginPath(args.vg);
+			nvgRoundedRect(args.vg, bar.pos.x, bar.pos.y, bar.size.x, bar.size.y, 7.f);
+			nvgFillColor(args.vg, nvgRGBA(12, 12, 14, 210));
+			nvgFill(args.vg);
+			nvgStrokeColor(args.vg, nvgRGBA(255, 255, 255, 36));
+			nvgStrokeWidth(args.vg, 1.f);
+			nvgStroke(args.vg);
+
+			auto drawPill = [&](const Rect& r, const char* label, bool hot, bool redDot, float dotGlow) {
+				nvgBeginPath(args.vg);
+				nvgRoundedRect(args.vg, r.pos.x, r.pos.y, r.size.x, r.size.y, 4.f);
+				nvgFillColor(args.vg, hot ? nvgRGBA(255, 255, 255, 42) : nvgRGBA(255, 255, 255, 18));
+				nvgFill(args.vg);
+				nvgFontSize(args.vg, 12.f);
+				nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+				float tx = r.pos.x + r.size.x * 0.5f;
+				const float ty = r.pos.y + r.size.y * 0.5f;
+				if (redDot) {
+					nvgBeginPath(args.vg);
+					nvgCircle(args.vg, r.pos.x + 12.f, ty, 4.f);
+					nvgFillColor(args.vg, nvgRGBA(237, 44, 36, static_cast<unsigned char>(255.f * std::clamp(dotGlow, 0.45f, 1.f))));
+					nvgFill(args.vg);
+					tx += 6.f;
+				}
+				nvgFillColor(args.vg, nvgRGB(245, 245, 245));
+				nvgText(args.vg, tx, ty, label, nullptr);
+			};
+
+			drawPill(shotR, "SHOT (S)", shotR.contains(lastMouse), false, 0.f);
+			const std::string recLabel = hud.recording ? ("STOP " + formatElapsed(hud.recElapsed)) : std::string("REC (R)");
+			drawPill(recR, recLabel.c_str(), recR.contains(lastMouse), hud.recording, hud.recGlow);
+			drawPill(exitR, "EXIT", exitR.contains(lastMouse), false, 0.f);
 		}
 	}
 
 	void onHover(const HoverEvent& e) override {
-		if (e.mouseDelta.x != 0.f || e.mouseDelta.y != 0.f)
-			hintUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+		lastMouse = e.pos;
+		hasMouse = true;
 		OpaqueWidget::onHover(e);
 	}
 
 	void onButton(const ButtonEvent& e) override {
+		lastMouse = e.pos;
+		hasMouse = true;
 		OpaqueWidget::onButton(e);
-		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS)
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
+			if (lastRecBadgeRect.size.x > 0.f && lastRecBadgeRect.contains(e.pos)) {
+				if (onToggleRec) onToggleRec();
+				e.consume(this);
+				return;
+			}
+			if (hudVisible()) {
+				if (shotBtnRect().contains(e.pos)) {
+					if (onShot) onShot();
+					e.consume(this);
+					return;
+				}
+				if (recBtnRect().contains(e.pos)) {
+					if (onToggleRec) onToggleRec();
+					e.consume(this);
+					return;
+				}
+				if (exitBtnRect().contains(e.pos)) {
+					e.consume(this);
+					requestDelete();
+					return;
+				}
+			}
 			requestDelete();
+		}
 	}
 
 	void onHoverKey(const HoverKeyEvent& e) override {
-		if (e.key == GLFW_KEY_ESCAPE && e.action == GLFW_PRESS) {
-			e.consume(this);
-			requestDelete();
+		if (e.action == GLFW_PRESS) {
+			if (e.key == GLFW_KEY_ESCAPE) {
+				e.consume(this);
+				requestDelete();
+				return;
+			}
+			// isKeyCommand checks the layout-mapped keyName (works on Dvorak, QWERTY, AZERTY, etc.).
+			if (e.isKeyCommand(GLFW_KEY_R)) {
+				if (onToggleRec) onToggleRec();
+				e.consume(this);
+				return;
+			}
+			if (e.isKeyCommand(GLFW_KEY_S)) {
+				if (onShot) onShot();
+				e.consume(this);
+				return;
+			}
 		}
-		else OpaqueWidget::onHoverKey(e);
+		OpaqueWidget::onHoverKey(e);
 	}
 
 	void onRemove(const RemoveEvent& e) override {
@@ -774,6 +965,7 @@ struct DisplayFrameWidget : TransparentWidget {
 
 	std::shared_ptr<int> lifetime = std::make_shared<int>(0);
 	bool presenting = false;
+	std::weak_ptr<display_recorder::Session> sinkSession;
 
 	void onButton(const ButtonEvent& e) override {
 		if (module && e.button == GLFW_MOUSE_BUTTON_LEFT) e.consume(this);
@@ -783,6 +975,7 @@ struct DisplayFrameWidget : TransparentWidget {
 		if (!module || presenting) return;
 		e.consume(this);
 		auto* overlay = new FullscreenPicture;
+		overlay->box.size = APP->scene->box.size;
 		overlay->restoreWindow = !APP->window->isFullScreen();
 		presenting = true;
 		std::weak_ptr<int> alive = lifetime;
@@ -798,6 +991,25 @@ struct DisplayFrameWidget : TransparentWidget {
 			nvgScale(args.vg, scale, scale);
 			drawPicture(args, true);
 			nvgRestore(args.vg);
+		};
+		overlay->queryHud = [this, alive]() {
+			FullscreenPicture::HudState s;
+			if (!alive.expired() && module) {
+				const double now = nowSeconds();
+				s.badge = module->recBadge();
+				s.recording = module->recordingOn;
+				s.recGlow = module->recGlow;
+				s.recElapsed = module->recElapsedSeconds();
+				s.shotFlashing = now - module->shotOkAt < 1.2;
+				s.shotFailed = now - module->shotFailAt < 2.5;
+			}
+			return s;
+		};
+		overlay->onShot = [this, alive]() {
+			if (!alive.expired() && module) module->requestShot();
+		};
+		overlay->onToggleRec = [this, alive]() {
+			if (!alive.expired() && module) module->requestToggleRecording();
 		};
 		overlay->closed = [this, alive]() { if (!alive.expired()) presenting = false; };
 		APP->scene->addChild(overlay);
@@ -819,6 +1031,29 @@ struct DisplayFrameWidget : TransparentWidget {
 		renderService().forget(this);
 	}
 
+	void syncRecordingSink() {
+		if (!module) {
+			return;
+		}
+		std::shared_ptr<display_recorder::Session> active = module->recordingOn ? module->session : nullptr;
+		std::shared_ptr<display_recorder::Session> prev = sinkSession.lock();
+		if (active == prev) {
+			return;
+		}
+		sinkSession = active;
+		if (active) {
+			std::weak_ptr<display_recorder::Session> weak = active;
+			renderService().setFrameSink(this, [weak](const unsigned char* rgba, int w, int h) {
+				if (auto s = weak.lock()) {
+					s->submit(rgba, w, h);
+				}
+			});
+		}
+		else {
+			renderService().setFrameSink(this, nullptr);
+		}
+	}
+
 	// Runs every UI frame from the module widget's step(), drawn or not. Registers the bus with the render service,
 	// which draws it when no draw() does, and passes each new picture to SHOT and REC. So SHOT and REC work with the
 	// Display scrolled out of view. With the plugin setting "Keep video running when hidden" off, nothing happens
@@ -827,6 +1062,7 @@ struct DisplayFrameWidget : TransparentWidget {
 		if (!module) {
 			return;
 		}
+		syncRecordingSink();
 		int width = 0;
 		int height = 0;
 		renderSize(width, height);
@@ -836,9 +1072,11 @@ struct DisplayFrameWidget : TransparentWidget {
 		}
 		if (taken.signal && taken.pixels->size() == static_cast<size_t>(width) * static_cast<size_t>(height) * 4u) {
 			module->onFrame(taken.pixels->data(), width, height);
+			syncRecordingSink();
 		}
 		else if (!taken.signal) {
 			module->onNoSignal();
+			syncRecordingSink();
 		}
 	}
 
@@ -850,8 +1088,12 @@ struct DisplayFrameWidget : TransparentWidget {
 	}
 
 	// The picture is 4:3. Rows follow the on-screen height, clamped to [480, the Display's picture size choice],
-	// and width is four thirds of the rows, capped at 2048.
+	// and width is four thirds of the rows, capped at 2048. While a recording is active, lock the size so zooming
+	// or entering fullscreen does not reallocate the renderer or force bilinear scaling in the recorder.
 	void renderSize(int& width, int& height) {
+		if (module && module->hasLockedRecSize(width, height)) {
+			return;
+		}
 		displayPictureSize(box.size.y * devicePixelScale(), module ? module->pictureLines : displayPreferredLines.load(), width, height);
 	}
 

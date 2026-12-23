@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -159,6 +160,11 @@ public:
 	Taken touch(const void* owner, int busId, int width, int height, bool mayDerive = false);
 	// Drops the registration of `owner` (call when the widget is destroyed).
 	void forget(const void* owner);
+	// Optional direct frame callback for `owner` in thread mode: called on the render thread right after a fresh
+	// picture for `owner`'s registered bus and size is published. Keeps a recording fed smoothly even while macOS
+	// pauses the UI thread during a fullscreen transition. Pass an empty function to clear.
+	using FrameSink = std::function<void(const unsigned char*, int, int)>;
+	void setFrameSink(const void* owner, FrameSink sink);
 
 	// The picture of `busId` at width x height for the current tick (a UI consumer: Display, Syphon Out, Probe).
 	Result frame(int busId, int width, int height);
@@ -337,6 +343,11 @@ private:
 	mutable std::mutex pubMutex;
 	std::condition_variable pubCv;
 	std::vector<ThreadReg> threadRegs;
+	struct SinkReg {
+		const void* owner = nullptr;
+		FrameSink sink;
+	};
+	std::vector<SinkReg> frameSinks;
 	std::map<PubKey, Pub> pubs;
 	uint64_t pubCounter = 0;
 	double lastLive = 0.0;  // the last time a registration was live (steady seconds or the injected clock)

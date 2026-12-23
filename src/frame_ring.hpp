@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 // Render-side frame history shared by all renderers of a module. Each stored frame costs
@@ -47,6 +48,8 @@ bool frameRingPush(int slotId, int frameCounter, const std::vector<unsigned char
 // As frameRingPush, and the entry also keeps rgbaF (width x height x 4 floats, 0..255). frameRingPush on an entry
 // frees its float plane, so a module that stops using it gives the memory back at its next store.
 bool frameRingPushFloat(int slotId, int frameCounter, const std::vector<unsigned char>& rgba, const std::vector<float>& rgbaF, int width, int height);
+// Same as frameRingPushFloat, swapping `rgbaF` into the ring entry to avoid copying the float plane.
+bool frameRingPushFloatSwap(int slotId, int frameCounter, const std::vector<unsigned char>& rgba, std::vector<float>& rgbaF, int width, int height);
 // A float-only entry: rgbaF (width x height x 4 floats, 0..255) with an empty byte plane, so the entry costs
 // width x height x 16 bytes, not x 20. Full precision uses it for Frame Delay; a reader that wants bytes rounds the
 // floats half up. Same first-writer-wins rule as frameRingPush.
@@ -54,6 +57,8 @@ bool frameRingPushFloatOnly(int slotId, int frameCounter, const std::vector<floa
 bool frameRingIsStored(int slotId, int frameCounter);
 // Age 0 is newest. Copies into out under the slot mutex.
 bool frameRingRead(int slotId, int age, FrameRingFrame& out);
+// Zero-copy shared read of age 0..count-1. Returns null when unavailable.
+std::shared_ptr<const FrameRingFrame> frameRingReadShared(int slotId, int age);
 int frameRingCount(int slotId);
 // The newest stored picture that is at least minAge ticks older than frameCounter, copied under the slot mutex.
 // Age is frameCounter minus the stored counter, taken modulo the counter's wrap (2^30), so it survives the wrap;
@@ -65,5 +70,7 @@ bool frameRingReadAtLeastAge(int slotId, int frameCounter, int minAge, FrameRing
 // black for as many ticks as it was lengthened by. Before the first picture (the start, a clear, a new slot) it
 // fails exactly as frameRingReadAtLeastAge does.
 bool frameRingReadDelayed(int slotId, int frameCounter, int minAge, FrameRingFrame& out);
+// Zero-copy shared version of frameRingReadDelayed. Returns null when none qualifies.
+std::shared_ptr<const FrameRingFrame> frameRingReadDelayedShared(int slotId, int frameCounter, int minAge);
 // Each clear counter is handled once; a new push can follow the clear immediately.
 void frameRingClear(int slotId, int clearCounter);

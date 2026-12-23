@@ -11,13 +11,30 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
 
+#ifdef __APPLE__
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
+
 namespace render_pool {
+
+inline void cpuPause() {
+#if defined(__aarch64__) || defined(__arm64__)
+	asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+	asm volatile("pause" ::: "memory");
+#else
+	std::this_thread::yield();
+#endif
+}
 
 // A non-owning reference to a callable taking an int. Unlike std::function it never allocates, which matters because
 // pictures are drawn every frame. The callable must outlive the call that receives the reference.
@@ -44,7 +61,7 @@ public:
 	~Pool() {
 		{
 			std::lock_guard<std::mutex> lock(m);
-			quit = true;
+			quit.store(true, std::memory_order_release);
 		}
 		wake.notify_all();
 		for (std::thread& t : threads) {
@@ -67,64 +84,101 @@ public:
 			return;
 		}
 		std::atomic<int> next{0};
-		{
-			std::lock_guard<std::mutex> lock(m);
-			current = &fn;
-			nextChunk = &next;
-			chunkCount = count;
-			active = true;
-			++generation;
+		current = &fn;
+		nextChunk = &next;
+		chunkCount = count;
+		generation.fetch_add(1, std::memory_order_release);
+		active.store(true, std::memory_order_seq_cst);
+		if (sleeping.load(std::memory_order_seq_cst) > 0) {
+			{
+				std::lock_guard<std::mutex> lock(m);
+			}
+			wake.notify_all();
 		}
-		wake.notify_all();
 		takeChunks(fn, next, count);
-		std::unique_lock<std::mutex> lock(m);
-		active = false;  // a helper that wakes now finds no job
-		done.wait(lock, [this] { return helpersInside == 0; });
+		active.store(false, std::memory_order_seq_cst);
+		int spins = 0;
+		while (helpersInside.load(std::memory_order_seq_cst) > 0) {
+			if (spins < 256) {
+				++spins;
+				cpuPause();
+			}
+			else {
+				std::this_thread::yield();
+			}
+		}
 		current = nullptr;
 		nextChunk = nullptr;
 	}
 
 private:
 	static void takeChunks(ChunkFn fn, std::atomic<int>& next, int count) {
-		for (int c = next.fetch_add(1); c < count; c = next.fetch_add(1)) {
+		for (int c = next.fetch_add(1, std::memory_order_relaxed); c < count; c = next.fetch_add(1, std::memory_order_relaxed)) {
 			fn(c);
 		}
 	}
 
 	void helperMain() {
-		std::unique_lock<std::mutex> lock(m);
-		unsigned long seen = 0;
+#ifdef __APPLE__
+		pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+		uint64_t seen = 0;
 		for (;;) {
-			wake.wait(lock, [this, &seen] { return quit || (active && generation != seen); });
-			if (quit) {
-				return;
+			// Stay warm briefly between back-to-back nodes in a render pass so consecutive parallel
+			// dispatches avoid kernel sleep/wake overhead (~50-150 us per barrier).
+			bool ready = false;
+			for (int spin = 0; spin < 4096; ++spin) {
+				if (quit.load(std::memory_order_acquire)) {
+					return;
+				}
+				if (active.load(std::memory_order_acquire) && generation.load(std::memory_order_acquire) != seen) {
+					ready = true;
+					break;
+				}
+				cpuPause();
 			}
-			seen = generation;
+			if (!ready) {
+				sleeping.fetch_add(1, std::memory_order_seq_cst);
+				{
+					std::unique_lock<std::mutex> lock(m);
+					wake.wait(lock, [this, seen] {
+						return quit.load(std::memory_order_acquire) ||
+							(active.load(std::memory_order_acquire) && generation.load(std::memory_order_acquire) != seen);
+					});
+				}
+				sleeping.fetch_sub(1, std::memory_order_relaxed);
+				if (quit.load(std::memory_order_acquire)) {
+					return;
+				}
+			}
+			helpersInside.fetch_add(1, std::memory_order_seq_cst);
+			const bool isActive = active.load(std::memory_order_seq_cst);
+			const uint64_t g = generation.load(std::memory_order_acquire);
+			if (!isActive || g == seen) {
+				helpersInside.fetch_sub(1, std::memory_order_release);
+				continue;
+			}
+			seen = g;
 			const ChunkFn* fn = current;
 			std::atomic<int>* next = nextChunk;
 			const int count = chunkCount;
-			++helpersInside;
-			lock.unlock();
 			takeChunks(*fn, *next, count);
-			lock.lock();
-			if (--helpersInside == 0) {
-				done.notify_all();
-			}
+			helpersInside.fetch_sub(1, std::memory_order_release);
 		}
 	}
 
 	std::mutex m;
 	std::mutex jobMutex;
 	std::condition_variable wake;
-	std::condition_variable done;
 	std::vector<std::thread> threads;
 	const ChunkFn* current = nullptr;
 	std::atomic<int>* nextChunk = nullptr;
 	int chunkCount = 0;
-	unsigned long generation = 0;
-	int helpersInside = 0;
-	bool active = false;
-	bool quit = false;
+	alignas(64) std::atomic<uint64_t> generation{0};
+	alignas(64) std::atomic<bool> active{false};
+	alignas(64) std::atomic<int> helpersInside{0};
+	alignas(64) std::atomic<int> sleeping{0};
+	std::atomic<bool> quit{false};
 };
 
 // How many threads a picture is spread over, counting the caller: the hardware threads, at most 8. A machine with 16

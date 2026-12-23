@@ -29,6 +29,7 @@ struct SessionShared {
 	int outHeight = 2;
 
 	mutable std::mutex mutex;
+	std::mutex submitMutex;
 	std::condition_variable changed;
 
 	std::vector<unsigned char> slots[3];
@@ -485,8 +486,9 @@ Session::~Session() {
 void Session::submit(const unsigned char* rgba, int width, int height) {
 	if (!rgba || width <= 0 || height <= 0)
 		return;
-	const Clock::time_point now = Clock::now();
 	SessionShared& s = *shared;
+	std::lock_guard<std::mutex> submitLock(s.submitMutex);
+	const Clock::time_point now = Clock::now();
 	{
 		std::lock_guard<std::mutex> lock(s.mutex);
 		if (s.stopRequested || (s.state != SessionState::Starting && s.state != SessionState::Recording))

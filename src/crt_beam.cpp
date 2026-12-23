@@ -21,29 +21,54 @@ void splat(EnergyField& field, const BeamSpot& spot, float px, float py, const f
 	const float fy = std::floor(py);
 	const int ix = static_cast<int>(fx);
 	const int iy = static_cast<int>(fy);
-	const float ax = px - fx;
-	const int phase = std::clamp(static_cast<int>((py - fy) * BeamSpot::kPhases + 0.5f), 0, BeamSpot::kPhases);
-	const float* w = spot.weights(phase);
 	const int top = std::max(rowLo, 0);
 	const int bottom = std::min(rowHi, height);
-	float* base = field.data();
+	const int row0 = iy + spot.first();
+	const int t0 = std::max(0, top - row0);
+	const int t1 = std::min(spot.taps(), bottom - row0);
+	if (t0 >= t1 || ix + 1 < 0 || ix >= width) {
+		return;
+	}
+	const float ax = px - fx;
+	const float ax0 = 1.f - ax;
+	const int phase = std::clamp(static_cast<int>((py - fy) * BeamSpot::kPhases + 0.5f), 0, BeamSpot::kPhases);
+	const float* __restrict__ w = spot.weights(phase);
+	const float r0 = rgb[0], r1 = rgb[1], r2 = rgb[2];
+	const size_t rowStride = static_cast<size_t>(width) * 3u;
+	float* __restrict__ base = field.data();
 
-	for (int t = 0; t < spot.taps(); ++t) {
-		const int row = iy + spot.first() + t;
-		if (row < top || row >= bottom) {
-			continue;
+	if (ix >= 0 && ix + 1 < width) {
+		float* __restrict__ p = base + static_cast<size_t>(row0 + t0) * rowStride + static_cast<size_t>(ix) * 3u;
+		for (int t = t0; t < t1; ++t) {
+			const float wr = w[t];
+			const float wc0 = ax0 * wr;
+			const float wc1 = ax * wr;
+			p[0] += wc0 * r0;
+			p[1] += wc0 * r1;
+			p[2] += wc0 * r2;
+			p[3] += wc1 * r0;
+			p[4] += wc1 * r1;
+			p[5] += wc1 * r2;
+			p += rowStride;
 		}
+		return;
+	}
+	for (int t = t0; t < t1; ++t) {
+		const int row = row0 + t;
 		const float wr = w[t];
-		for (int c = 0; c < 2; ++c) {
-			const int col = ix + c;
-			if (col < 0 || col >= width) {
-				continue;
-			}
-			const float wc = (c == 0 ? 1.f - ax : ax) * wr;
-			float* p = base + (static_cast<size_t>(row) * static_cast<size_t>(width) + static_cast<size_t>(col)) * 3u;
-			p[0] += wc * rgb[0];
-			p[1] += wc * rgb[1];
-			p[2] += wc * rgb[2];
+		if (ix >= 0 && ix < width) {
+			const float wc = ax0 * wr;
+			float* p = base + static_cast<size_t>(row) * rowStride + static_cast<size_t>(ix) * 3u;
+			p[0] += wc * r0;
+			p[1] += wc * r1;
+			p[2] += wc * r2;
+		}
+		if (ix + 1 >= 0 && ix + 1 < width) {
+			const float wc = ax * wr;
+			float* p = base + static_cast<size_t>(row) * rowStride + static_cast<size_t>(ix + 1) * 3u;
+			p[0] += wc * r0;
+			p[1] += wc * r1;
+			p[2] += wc * r2;
 		}
 	}
 }
@@ -56,10 +81,6 @@ void splatRound(EnergyField& field, const BeamSpot& spot, float px, float py, co
 	const float fy = std::floor(py);
 	const int ix = static_cast<int>(fx);
 	const int iy = static_cast<int>(fy);
-	const int phaseX = std::clamp(static_cast<int>((px - fx) * BeamSpot::kPhases + 0.5f), 0, BeamSpot::kPhases);
-	const int phaseY = std::clamp(static_cast<int>((py - fy) * BeamSpot::kPhases + 0.5f), 0, BeamSpot::kPhases);
-	const float* wx = spot.weights(phaseX);
-	const float* wy = spot.weights(phaseY);
 	const int taps = spot.taps();
 	const int colStart = ix + spot.first();
 	// Taps whose column is inside the field: [u0, u1).
@@ -70,22 +91,31 @@ void splatRound(EnergyField& field, const BeamSpot& spot, float px, float py, co
 	}
 	const int top = std::max(rowLo, 0);
 	const int bottom = std::min(rowHi, height);
-	float* base = field.data();
+	const int row0 = iy + spot.first();
+	const int t0 = std::max(0, top - row0);
+	const int t1 = std::min(taps, bottom - row0);
+	if (t0 >= t1) {
+		return;
+	}
+	const int phaseX = std::clamp(static_cast<int>((px - fx) * BeamSpot::kPhases + 0.5f), 0, BeamSpot::kPhases);
+	const int phaseY = std::clamp(static_cast<int>((py - fy) * BeamSpot::kPhases + 0.5f), 0, BeamSpot::kPhases);
+	const float* __restrict__ wx = spot.weights(phaseX);
+	const float* __restrict__ wy = spot.weights(phaseY);
+	const float r0 = rgb[0], r1 = rgb[1], r2 = rgb[2];
+	const size_t rowStride = static_cast<size_t>(width) * 3u;
+	float* __restrict__ rowPtr = field.data() + static_cast<size_t>(row0 + t0) * rowStride + static_cast<size_t>(colStart + u0) * 3u;
 
-	for (int t = 0; t < taps; ++t) {
-		const int row = iy + spot.first() + t;
-		if (row < top || row >= bottom) {
-			continue;
-		}
+	for (int t = t0; t < t1; ++t) {
 		const float wr = wy[t];
-		float* p = base + (static_cast<size_t>(row) * static_cast<size_t>(width) + static_cast<size_t>(colStart + u0)) * 3u;
+		float* __restrict__ p = rowPtr;
 		for (int u = u0; u < u1; ++u) {
 			const float w = wr * wx[u];
-			p[0] += w * rgb[0];
-			p[1] += w * rgb[1];
-			p[2] += w * rgb[2];
+			p[0] += w * r0;
+			p[1] += w * r1;
+			p[2] += w * r2;
 			p += 3;
 		}
+		rowPtr += rowStride;
 	}
 }
 
@@ -123,13 +153,31 @@ const ToneLut& toneLut() {
 // ---- EnergyField ----
 
 void EnergyField::resize(int width, int height) {
+	ensureSize(width, height);
+	clear();
+}
+
+void EnergyField::ensureSize(int width, int height) {
 	width_ = std::max(0, width);
 	height_ = std::max(0, height);
-	rgb_.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 3u, 0.f);
+	rgb_.resize(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 3u);
 }
 
 void EnergyField::clear() {
-	std::fill(rgb_.begin(), rgb_.end(), 0.f);
+	float* data = rgb_.data();
+	render_pool::parallelSpan(rgb_.size(), 3u * 32768u, [data](size_t begin, size_t end) {
+		std::fill(data + begin, data + end, 0.f);
+	});
+}
+
+void EnergyField::clearRows(int rowLo, int rowHi) {
+	const int top = std::max(rowLo, 0);
+	const int bottom = std::min(rowHi, height_);
+	if (top >= bottom || width_ <= 0) {
+		return;
+	}
+	const size_t rowFloats = static_cast<size_t>(width_) * 3u;
+	std::fill(rgb_.data() + static_cast<size_t>(top) * rowFloats, rgb_.data() + static_cast<size_t>(bottom) * rowFloats, 0.f);
 }
 
 void EnergyField::decay(float retain) {
@@ -188,18 +236,34 @@ void depositPath(EnergyField& field, const BeamSpot& spot, float x0, float y0, f
 	}
 	const float dx = x1 - x0;
 	const float dy = y1 - y0;
-	const float length = std::sqrt(dx * dx + dy * dy);
 	const bool round = spot.shape() == BeamSpot::Shape::Round;
 	const float stepPx = round ? std::max(kStepPx, kRoundStepSigmas * spot.sigma()) : kStepPx;
+	const float lenSq = dx * dx + dy * dy;
+	// Fast path for the common 1-step segment (length <= stepPx): avoids sqrt, ceil and two divisions while
+	// producing the exact same midpoint (x0 + dx * 0.5f, y0 + dy * 0.5f) and energy.
+	if (lenSq <= stepPx * stepPx) {
+		const float weighted[3] = {rgb[0] * energy, rgb[1] * energy, rgb[2] * energy};
+		if (round) {
+			splatRound(field, spot, x0 + dx * 0.5f, y0 + dy * 0.5f, weighted, rowLo, rowHi);
+		}
+		else {
+			splat(field, spot, x0 + dx * 0.5f, y0 + dy * 0.5f, weighted, rowLo, rowHi);
+		}
+		return;
+	}
+	const float length = std::sqrt(lenSq);
 	const int steps = std::clamp(static_cast<int>(std::ceil(length / stepPx)), 1, kMaxSteps);
 	const float each = energy / static_cast<float>(steps);
 	const float weighted[3] = {rgb[0] * each, rgb[1] * each, rgb[2] * each};
-	for (int s = 0; s < steps; ++s) {
-		const float t = (static_cast<float>(s) + 0.5f) / static_cast<float>(steps);
-		if (round) {
+	if (round) {
+		for (int s = 0; s < steps; ++s) {
+			const float t = (static_cast<float>(s) + 0.5f) / static_cast<float>(steps);
 			splatRound(field, spot, x0 + dx * t, y0 + dy * t, weighted, rowLo, rowHi);
 		}
-		else {
+	}
+	else {
+		for (int s = 0; s < steps; ++s) {
+			const float t = (static_cast<float>(s) + 0.5f) / static_cast<float>(steps);
 			splat(field, spot, x0 + dx * t, y0 + dy * t, weighted, rowLo, rowHi);
 		}
 	}
@@ -257,32 +321,72 @@ void Glow::compute(const EnergyField& energy, float amount) {
 	// Cell rows are independent. A cell adds its pixels in the order it always did (row by row, left to right,
 	// starting from zero), in three local sums, and divides by its own count: the last row or column can cover
 	// fewer than kDown pixels.
+	const size_t srcRowFloats = static_cast<size_t>(width) * 3u;
 	render_pool::parallelSpan(static_cast<size_t>(sh), 16u, [&](size_t cellBegin, size_t cellEnd) {
 		VRU_FP_KEEP_ORDER
 		for (size_t cy = cellBegin; cy < cellEnd; ++cy) {
 			const int y0 = static_cast<int>(cy) * kDown;
 			const int rows = std::min(kDown, height - y0);
 			float* cells = small + cy * static_cast<size_t>(sw) * 3u;
-			for (int cx = 0; cx < sw; ++cx) {
-				const int x0 = cx * kDown;
-				const int cols = std::min(kDown, width - x0);
-				float sum0 = 0.f;
-				float sum1 = 0.f;
-				float sum2 = 0.f;
-				for (int r = 0; r < rows; ++r) {
-					const float* px = src + (static_cast<size_t>(y0 + r) * static_cast<size_t>(width) + static_cast<size_t>(x0)) * 3u;
-					for (int c = 0; c < cols; ++c) {
-						sum0 += px[0];
-						sum1 += px[1];
-						sum2 += px[2];
-						px += 3;
+			const int fullCols = width / kDown;
+			if (rows == kDown) {
+				const float* r0 = src + static_cast<size_t>(y0 + 0) * srcRowFloats;
+				const float* r1 = src + static_cast<size_t>(y0 + 1) * srcRowFloats;
+				const float* r2 = src + static_cast<size_t>(y0 + 2) * srcRowFloats;
+				const float* r3 = src + static_cast<size_t>(y0 + 3) * srcRowFloats;
+				constexpr float norm16 = 1.f / 16.f;
+				for (int cx = 0; cx < fullCols; ++cx) {
+					const size_t o = static_cast<size_t>(cx) * 12u;
+					float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f;
+					const float* rp[4] = {r0 + o, r1 + o, r2 + o, r3 + o};
+					for (int r = 0; r < 4; ++r) {
+						const float* px = rp[r];
+						sum0 += px[0]; sum1 += px[1]; sum2 += px[2];
+						sum0 += px[3]; sum1 += px[4]; sum2 += px[5];
+						sum0 += px[6]; sum1 += px[7]; sum2 += px[8];
+						sum0 += px[9]; sum1 += px[10]; sum2 += px[11];
 					}
+					cells[0] = sum0 * norm16;
+					cells[1] = sum1 * norm16;
+					cells[2] = sum2 * norm16;
+					cells += 3;
 				}
-				const float norm = 1.f / static_cast<float>(rows * cols);
-				cells[0] = sum0 * norm;
-				cells[1] = sum1 * norm;
-				cells[2] = sum2 * norm;
-				cells += 3;
+				for (int cx = fullCols; cx < sw; ++cx) {
+					const int x0 = cx * kDown;
+					const int cols = std::min(kDown, width - x0);
+					float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f;
+					for (int r = 0; r < rows; ++r) {
+						const float* px = src + (static_cast<size_t>(y0 + r) * static_cast<size_t>(width) + static_cast<size_t>(x0)) * 3u;
+						for (int c = 0; c < cols; ++c) {
+							sum0 += px[0]; sum1 += px[1]; sum2 += px[2];
+							px += 3;
+						}
+					}
+					const float norm = 1.f / static_cast<float>(rows * cols);
+					cells[0] = sum0 * norm;
+					cells[1] = sum1 * norm;
+					cells[2] = sum2 * norm;
+					cells += 3;
+				}
+			}
+			else {
+				for (int cx = 0; cx < sw; ++cx) {
+					const int x0 = cx * kDown;
+					const int cols = std::min(kDown, width - x0);
+					float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f;
+					for (int r = 0; r < rows; ++r) {
+						const float* px = src + (static_cast<size_t>(y0 + r) * static_cast<size_t>(width) + static_cast<size_t>(x0)) * 3u;
+						for (int c = 0; c < cols; ++c) {
+							sum0 += px[0]; sum1 += px[1]; sum2 += px[2];
+							px += 3;
+						}
+					}
+					const float norm = 1.f / static_cast<float>(rows * cols);
+					cells[0] = sum0 * norm;
+					cells[1] = sum1 * norm;
+					cells[2] = sum2 * norm;
+					cells += 3;
+				}
 			}
 		}
 	});
@@ -294,10 +398,30 @@ void Glow::compute(const EnergyField& energy, float amount) {
 	const size_t rowFloats = static_cast<size_t>(sw) * 3u;
 	for (int pass = 0; pass < 2; ++pass) {
 		render_pool::parallelSpan(static_cast<size_t>(sh), 32u, [&](size_t rowBegin, size_t rowEnd) {
+			VRU_FP_KEEP_ORDER
 			for (size_t y = rowBegin; y < rowEnd; ++y) {
-				const float* in = small + y * rowFloats;
-				float* out = temp + y * rowFloats;
-				for (int x = 0; x < sw; ++x) {
+				const float* __restrict__ in = small + y * rowFloats;
+				float* __restrict__ out = temp + y * rowFloats;
+				const int innerBegin = std::min(kRadius, sw);
+				const int innerEnd = std::max(innerBegin, sw - kRadius);
+				for (int x = 0; x < innerBegin; ++x) {
+					for (int c = 0; c < 3; ++c) {
+						float sum = 0.f;
+						for (int k = -kRadius; k <= kRadius; ++k) {
+							const int xx = std::clamp(x + k, 0, sw - 1);
+							sum += in[static_cast<size_t>(xx) * 3u + static_cast<size_t>(c)];
+						}
+						out[static_cast<size_t>(x) * 3u + static_cast<size_t>(c)] = sum * boxNorm;
+					}
+				}
+				for (int x = innerBegin; x < innerEnd; ++x) {
+					const float* p = in + static_cast<size_t>(x - 2) * 3u;
+					float* d = out + static_cast<size_t>(x) * 3u;
+					for (int c = 0; c < 3; ++c) {
+						d[c] = (p[c] + p[3 + c] + p[6 + c] + p[9 + c] + p[12 + c]) * boxNorm;
+					}
+				}
+				for (int x = innerEnd; x < sw; ++x) {
 					for (int c = 0; c < 3; ++c) {
 						float sum = 0.f;
 						for (int k = -kRadius; k <= kRadius; ++k) {
@@ -310,17 +434,17 @@ void Glow::compute(const EnergyField& energy, float amount) {
 			}
 		});
 		render_pool::parallelSpan(static_cast<size_t>(sh), 32u, [&](size_t rowBegin, size_t rowEnd) {
+			VRU_FP_KEEP_ORDER
 			for (size_t y = rowBegin; y < rowEnd; ++y) {
-				float* out = small + y * rowFloats;
-				for (int x = 0; x < sw; ++x) {
-					for (int c = 0; c < 3; ++c) {
-						float sum = 0.f;
-						for (int k = -kRadius; k <= kRadius; ++k) {
-							const int yy = std::clamp(static_cast<int>(y) + k, 0, sh - 1);
-							sum += temp[(static_cast<size_t>(yy) * static_cast<size_t>(sw) + static_cast<size_t>(x)) * 3u + static_cast<size_t>(c)];
-						}
-						out[static_cast<size_t>(x) * 3u + static_cast<size_t>(c)] = sum * boxNorm;
-					}
+				const int iy = static_cast<int>(y);
+				const float* __restrict__ r0 = temp + static_cast<size_t>(std::clamp(iy - 2, 0, sh - 1)) * rowFloats;
+				const float* __restrict__ r1 = temp + static_cast<size_t>(std::clamp(iy - 1, 0, sh - 1)) * rowFloats;
+				const float* __restrict__ r2 = temp + static_cast<size_t>(iy) * rowFloats;
+				const float* __restrict__ r3 = temp + static_cast<size_t>(std::clamp(iy + 1, 0, sh - 1)) * rowFloats;
+				const float* __restrict__ r4 = temp + static_cast<size_t>(std::clamp(iy + 2, 0, sh - 1)) * rowFloats;
+				float* __restrict__ out = small + y * rowFloats;
+				for (size_t i = 0; i < rowFloats; ++i) {
+					out[i] = (r0[i] + r1[i] + r2[i] + r3[i] + r4[i]) * boxNorm;
 				}
 			}
 		});
@@ -375,60 +499,69 @@ const float* Glow::data() const {
 namespace {
 // Rows [rowBegin, rowEnd) of the picture: energy plus glow through the curve, handed to `store` a channel at a time.
 // The glow row is worked out into a buffer of this thread's own and added from there.
-template <class Store>
-void toneMapRows(const EnergyField& energy, const Glow* glow, float k, size_t rowBegin, size_t rowEnd, const Store& store) {
+template <bool kWithGlow, class StorePixel>
+void toneMapRowsImpl(const EnergyField& energy, const Glow* glow, float k, size_t rowBegin, size_t rowEnd, const StorePixel& storePixel) {
 	const ToneLut& lut = toneLut();
 	const size_t width = static_cast<size_t>(energy.width());
-	const float* e = energy.data();
-	const bool withGlow = glow != nullptr && glow->active();
+	const float* __restrict__ e = energy.data();
 	thread_local std::vector<float> glowRow;
 	thread_local std::vector<float> cellRow;
-	if (withGlow) {
+	if constexpr (kWithGlow) {
 		glowRow.resize(glow->rowFloats());
 		cellRow.resize(glow->cellRowFloats());
 	}
 	for (size_t y = rowBegin; y < rowEnd; ++y) {
-		if (withGlow) {
+		if constexpr (kWithGlow) {
 			glow->row(static_cast<int>(y), glowRow.data(), cellRow.data());
 		}
-		const float* g = glowRow.data();
+		const float* __restrict__ g = kWithGlow ? glowRow.data() : nullptr;
 		const size_t first = y * width;
+		const float* __restrict__ er = e + first * 3u;
 		for (size_t x = 0; x < width; ++x) {
-			const size_t p = first + x;
-			for (size_t c = 0; c < 3u; ++c) {
-				float value = e[p * 3u + c];
-				if (withGlow) {
-					value += g[x * 3u + c];
-				}
-				store(p * 4u + c, lut.at(k * value));
+			float v0 = er[x * 3u + 0u];
+			float v1 = er[x * 3u + 1u];
+			float v2 = er[x * 3u + 2u];
+			if constexpr (kWithGlow) {
+				v0 += g[x * 3u + 0u];
+				v1 += g[x * 3u + 1u];
+				v2 += g[x * 3u + 2u];
 			}
+			storePixel((first + x) * 4u, lut.at(k * v0), lut.at(k * v1), lut.at(k * v2));
 		}
+	}
+}
+
+template <class StorePixel>
+void toneMapRows(const EnergyField& energy, const Glow* glow, float k, size_t rowBegin, size_t rowEnd, const StorePixel& storePixel) {
+	if (glow != nullptr && glow->active()) {
+		toneMapRowsImpl<true>(energy, glow, k, rowBegin, rowEnd, storePixel);
+	}
+	else {
+		toneMapRowsImpl<false>(energy, glow, k, rowBegin, rowEnd, storePixel);
 	}
 }
 }  // namespace
 
 void toneMap(const EnergyField& energy, const Glow* glow, float k, unsigned char* rgba) {
 	render_pool::parallelSpan(static_cast<size_t>(energy.height()), 16u, [&](size_t rowBegin, size_t rowEnd) {
-		toneMapRows(energy, glow, k, rowBegin, rowEnd, [rgba](size_t i, float lit) {
-			rgba[i] = static_cast<unsigned char>(std::clamp(lit * 255.f + 0.5f, 0.f, 255.f));
+		toneMapRows(energy, glow, k, rowBegin, rowEnd, [rgba](size_t p, float r, float g, float b) {
+			rgba[p + 0u] = static_cast<unsigned char>(std::clamp(r * 255.f + 0.5f, 0.f, 255.f));
+			rgba[p + 1u] = static_cast<unsigned char>(std::clamp(g * 255.f + 0.5f, 0.f, 255.f));
+			rgba[p + 2u] = static_cast<unsigned char>(std::clamp(b * 255.f + 0.5f, 0.f, 255.f));
+			rgba[p + 3u] = 255;
 		});
-		const size_t width = static_cast<size_t>(energy.width());
-		for (size_t p = rowBegin * width; p < rowEnd * width; ++p) {
-			rgba[p * 4u + 3] = 255;
-		}
 	});
 }
 
 // The same curve into a float picture (0..255 units, alpha 255): no rounding, so a faint trail keeps its fraction of a level.
 void toneMapF(const EnergyField& energy, const Glow* glow, float k, float* rgba) {
 	render_pool::parallelSpan(static_cast<size_t>(energy.height()), 16u, [&](size_t rowBegin, size_t rowEnd) {
-		toneMapRows(energy, glow, k, rowBegin, rowEnd, [rgba](size_t i, float lit) {
-			rgba[i] = std::clamp(lit * 255.f, 0.f, 255.f);
+		toneMapRows(energy, glow, k, rowBegin, rowEnd, [rgba](size_t p, float r, float g, float b) {
+			rgba[p + 0u] = std::clamp(r * 255.f, 0.f, 255.f);
+			rgba[p + 1u] = std::clamp(g * 255.f, 0.f, 255.f);
+			rgba[p + 2u] = std::clamp(b * 255.f, 0.f, 255.f);
+			rgba[p + 3u] = 255.f;
 		});
-		const size_t width = static_cast<size_t>(energy.width());
-		for (size_t p = rowBegin * width; p < rowEnd * width; ++p) {
-			rgba[p * 4u + 3] = 255.f;
-		}
 	});
 }
 

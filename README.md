@@ -6,7 +6,7 @@ modules, numbered VRU–01 to VRU–29. Rack's module browser lists them under t
 Out shows it. CV from any Rack module can drive the CV inputs, and two modules turn pictures into CV
 and back: Video Probe and Raster.
 
-This is version 2.8.2. It has been tested only on Apple silicon Macs.
+This is version 2.8.3. It has been tested only on Apple silicon Macs.
 
 ## Modules
 
@@ -43,6 +43,22 @@ This is version 2.8.2. It has been tested only on Apple silicon Macs.
 | VRU–29 | [Raster](#vru29-raster) | Paints ordinary signals into a picture, line by line. |
 
 They are described in full, grouped by what they do, under [The modules](#the-modules).
+
+## New in 2.8.3
+
+- Faster rendering. Heavy multi-module patches and a Scope Trace patch drew about 1.2 to 1.5 times faster
+  than in 2.8.2, measured at 720×540 and 1440×1080 on Apple silicon. The changes: lock-free render-pool barriers
+  with macOS `USER_INITIATED` QoS, zero-copy pooled frame hand-off for Feedback/Frame Delay/Freeze Frame/Syphon,
+  a 16-entry Bus Mixer LUT cache, 1D fast paths in Ramps, parallel Scope Trace/Freeze Frame/modulation/float
+  conversions, 4-row SIMD horizontal blur in Focus, specialized Rotator/Feedback loops, and faster CRT beam
+  splatting, glow, and tone mapping.
+- Pictures match 2.8.2 to within rounding, not bit for bit. Most patches differ by one brightness level in a
+  few pixels. Feedback loops, keys and folds can enlarge that on isolated pixels. Deflection Yoke, Scan
+  Processor, Scope Trace, Focus, Feedback, Rotator and Ramps are the modules affected.
+- Fullscreen Display recording: shows a clean top-left breathing red dot and `REC` elapsed-time badge while
+  recording (clickable to stop), supports layout-aware `R` (record) and `S` (screenshot) shortcuts (including
+  Dvorak/AZERTY/Colemak), keeps bottom controls hidden unless you move to the bottom edge, locks render size
+  while recording, and feeds the recorder directly from the render thread to avoid fullscreen transition stutter.
 
 ## New in 2.8.2
 
@@ -1067,7 +1083,7 @@ GAMMA at 2 takes the square root, giving the dome its profile.
 
 ## Old patches
 
-Patches saved by earlier versions load in 2.8.2. The new controls preserve the original settings and
+Patches saved by earlier versions load in 2.8.3. The new controls preserve the original settings and
 cables. The wrap seam in Rotator and Feedback now samples the start of the image when rounding used
 to carry it past the end. This fixes a crash and can change a few pixels in an old picture.
 

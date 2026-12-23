@@ -776,24 +776,105 @@ void rampsInto(Dest dst, int width, int height, const RampsParams& params, const
 		}
 		return from + (to - from) * m.t;
 	};
+	// Keep the 1D precompute opaque to axis constant-folding so Clang under -funsafe-math-optimizations
+	// preserves the exact same float grouping for (x / width) * freq + phase as the 2D loop.
+	auto layer1D = [&layer](int axis, float freq, float phase, const Morph& m, int x, int y)
+#if defined(__GNUC__) || defined(__clang__)
+		__attribute__((noinline))
+#endif
+	{
+		return layer(axis, freq, phase, m, x, y);
+	};
+	// Precompute 1D Horizontal layers (axis == 0, no MOD IN) once per picture, and Vertical layers (axis == 1, no MOD IN)
+	// once per row. Calling the exact same `layer` expression keeps every pixel bit-for-bit identical.
+	const bool needB = p.mix != 0;
+	const bool aIsH = modLuma == nullptr && p.axisA != 1 && p.axisA != 2 && p.axisA != 3;
+	const bool aIsV = modLuma == nullptr && p.axisA == 1;
+	const bool bIsH = needB && p.axisB != 1 && p.axisB != 2 && p.axisB != 3;
+	const bool bIsV = needB && p.axisB == 1;
+	std::vector<float> rowA;
+	std::vector<float> rowB;
+	if (aIsH) {
+		rowA.resize(static_cast<size_t>(width));
+		for (int x = 0; x < width; ++x) {
+			rowA[static_cast<size_t>(x)] = layer1D(p.axisA, p.freqA, p.phaseA, morphA, x, 0);
+		}
+	}
+	if (bIsH) {
+		rowB.resize(static_cast<size_t>(width));
+		for (int x = 0; x < width; ++x) {
+			rowB[static_cast<size_t>(x)] = layer1D(p.axisB, p.freqB, p.phaseB, morphB, x, 0);
+		}
+	}
+	const float* rowAData = aIsH ? rowA.data() : nullptr;
+	const float* rowBData = bIsH ? rowB.data() : nullptr;
+
 	// Rows are independent, so bands of rows go to the pool; every pixel is computed exactly as before.
+	if (aIsH && (!needB || bIsH)) {
+		// Every row is identical: compute row 0 once and copy it to all other rows in parallel.
+		for (int x = 0; x < width; ++x) {
+			const float a = rowAData[x];
+			float v = a;
+			if (needB) {
+				const float b = rowBData[x];
+				if (p.mix == 1) v = 0.5f * (a + b);
+				else if (p.mix == 2) v = 0.5f + 0.5f * (a - b);
+				else if (p.mix == 3) v = a * b;
+			}
+			dst.putGrey(static_cast<size_t>(x) * 4u, 255.f * clamp01(v));
+		}
+		const size_t rowStride = static_cast<size_t>(width) * 4u;
+		const auto* firstRow = dst.p;
+		auto* outPtr = dst.p;
+		render_pool::parallelSpan(static_cast<size_t>(height - 1), 16u, [firstRow, outPtr, rowStride](size_t begin, size_t end) {
+			for (size_t r = begin; r < end; ++r) {
+				std::memcpy(outPtr + (r + 1u) * rowStride, firstRow, rowStride * sizeof(*outPtr));
+			}
+		});
+		return;
+	}
+
 	render_pool::parallelSpan(static_cast<size_t>(height), 8u, [&](size_t rowBegin, size_t rowEnd) {
 	for (int y = static_cast<int>(rowBegin); y < static_cast<int>(rowEnd); ++y) {
-		for (int x = 0; x < width; ++x) {
-			// MOD IN: the picture offsets layer A's phase, up to one cycle either way at full amount.
-			const float phaseA = modLuma != nullptr ? p.phaseA + p.modAmount * 2.f * (modLuma[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] - 0.5f) : p.phaseA;
-			const float a = layer(p.axisA, p.freqA, phaseA, morphA, x, y);
-			const float b = layer(p.axisB, p.freqB, p.phaseB, morphB, x, y);
-			float v = a;
-			if (p.mix == 1) v = 0.5f * (a + b);
-			else if (p.mix == 2) v = 0.5f + 0.5f * (a - b);
-			else if (p.mix == 3) v = a * b;
+		const float aConst = aIsV ? layer1D(p.axisA, p.freqA, p.phaseA, morphA, 0, y) : 0.f;
+		const float bConst = bIsV ? layer1D(p.axisB, p.freqB, p.phaseB, morphB, 0, y) : 0.f;
+		const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(width);
+		if (aIsV && (!needB || bIsV)) {
+			float v = aConst;
+			if (needB) {
+				if (p.mix == 1) v = 0.5f * (aConst + bConst);
+				else if (p.mix == 2) v = 0.5f + 0.5f * (aConst - bConst);
+				else if (p.mix == 3) v = aConst * bConst;
+			}
 			const float grey = 255.f * clamp01(v);
-			const size_t i = (static_cast<size_t>(y) * width + x) * 4u;
-			dst.put(i, grey);
-			dst.put(i + 1, grey);
-			dst.put(i + 2, grey);
-			dst.put(i + 3, 255.f);
+			for (int x = 0; x < width; ++x) {
+				dst.putGrey((rowBase + static_cast<size_t>(x)) * 4u, grey);
+			}
+			continue;
+		}
+		for (int x = 0; x < width; ++x) {
+			float a;
+			if (aIsH) {
+				a = rowAData[x];
+			}
+			else if (aIsV) {
+				a = aConst;
+			}
+			else {
+				// MOD IN: the picture offsets layer A's phase, up to one cycle either way at full amount.
+				const float phaseA = modLuma != nullptr ? p.phaseA + p.modAmount * 2.f * (modLuma[rowBase + static_cast<size_t>(x)] - 0.5f) : p.phaseA;
+				a = layer(p.axisA, p.freqA, phaseA, morphA, x, y);
+			}
+			float v = a;
+			if (needB) {
+				const float b = bIsH ? rowBData[x] : (bIsV ? bConst : layer(p.axisB, p.freqB, p.phaseB, morphB, x, y));
+				if (p.mix == 1) v = 0.5f * (a + b);
+				else if (p.mix == 2) v = 0.5f + 0.5f * (a - b);
+				else if (p.mix == 3) v = a * b;
+			}
+			const float grey = 255.f * clamp01(v);
+			const size_t i = (rowBase + static_cast<size_t>(x)) * 4u;
+			dst.putGrey(i, grey);
 		}
 	}
 	});
@@ -867,10 +948,7 @@ void shapesInto(Dest dst, int width, int height, const ShapesParams& params) {
 				const float v = shapes_field::shade(scene, wx, wy);
 				const float grey = 255.f * v;
 				const size_t px = rowStart + static_cast<size_t>(i) * 4u;
-				dst.put(px, grey);
-				dst.put(px + 1, grey);
-				dst.put(px + 2, grey);
-				dst.put(px + 3, 255.f);
+				dst.putGrey(px, grey);
 			}
 		}
 	};

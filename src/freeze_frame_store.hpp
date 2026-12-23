@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 #include <vector>
 
 // Frame store for Freeze Frame modules. Slots are claimed per module instance and released
@@ -31,3 +32,5 @@ bool freezeFrameWouldCapture(int slotId, int captureCounter);
 void freezeFrameClear(int slotId, int captureCounter);
 // Copies the held frame (the byte plane or the float plane, whichever was captured). False when the slot holds nothing.
 bool freezeFrameRead(int slotId, FreezeFrameData& frame);
+// Zero-copy shared read of the held frame. Returns null when the slot holds nothing.
+std::shared_ptr<const FreezeFrameData> freezeFrameReadShared(int slotId);

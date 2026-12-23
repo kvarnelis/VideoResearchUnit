@@ -1,4 +1,4 @@
-Video Research Unit 2.8.2 demos
+Video Research Unit 2.8.3 demos
 
 Open a numbered patch in VCV Rack 2. The Notes module in each patch suggests
 controls to try. Demos 10 through 16 use VRU and Rack's own Notes module.

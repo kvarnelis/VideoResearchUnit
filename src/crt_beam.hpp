@@ -45,7 +45,11 @@ class EnergyField {
 public:
 	// Reallocates to width x height and clears to zero.
 	void resize(int width, int height);
+	// Ensures dimensions are width x height without zeroing existing storage. Caller must clear or overwrite rows.
+	void ensureSize(int width, int height);
 	void clear();
+	// Clears rows [rowLo, rowHi) to zero (no lock, disjoint row bands may run in parallel).
+	void clearRows(int rowLo, int rowHi);
 	// Phosphor persistence: every value is multiplied by retain (0 = forget, 1 = keep).
 	void decay(float retain);
 

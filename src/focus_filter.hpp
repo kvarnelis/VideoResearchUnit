@@ -112,6 +112,53 @@ inline void boxRow3(const float* const in[3], float* const out[3], int width, co
 	}
 }
 
+// Pads the left and right `pad` columns of a 4-row interleaved buffer (`(width + 2 * pad) * 4` floats)
+// by repeating column 0 and column width - 1.
+inline void padRow4(float* __restrict__ buf, int width, int pad) {
+	const float* __restrict__ first = buf + static_cast<size_t>(pad) * 4u;
+	const float* __restrict__ last = buf + static_cast<size_t>(pad + width - 1) * 4u;
+	float* __restrict__ right = buf + static_cast<size_t>(pad + width) * 4u;
+	for (int i = 0; i < pad; ++i) {
+		float* l = buf + static_cast<size_t>(i) * 4u;
+		float* r = right + static_cast<size_t>(i) * 4u;
+		for (int k = 0; k < 4; ++k) {
+			l[k] = first[k];
+			r[k] = last[k];
+		}
+	}
+}
+
+// One horizontal box pass over 4 independent rows packed as 4 floats per column (AoSoA: `(width + 2 * pad) * 4`
+// floats in both `inBuf` and `outBuf`). Each row executes the exact same operations in the exact same order as
+// `boxRow` / `boxRow3`, while the inner 4-lane loop vectorizes directly to 128-bit SIMD across the 4 rows.
+// `inBuf` must already have its `pad` borders filled (via padRow4); writes outputs to `outBuf + pad * 4`.
+inline void boxRow4(const float* __restrict__ inBuf, float* __restrict__ outBuf, int width, const Window& win, int pad) {
+	const int a = win.behindWhole;
+	const int b = win.aheadWhole;
+	const float* __restrict__ p = inBuf + static_cast<size_t>(pad) * 4u;
+	float* __restrict__ dst = outBuf + static_cast<size_t>(pad) * 4u;
+	float sum[4] = {0.f, 0.f, 0.f, 0.f};
+	for (int k = -a; k <= b; ++k) {
+		const float* __restrict__ pk = p + static_cast<ptrdiff_t>(k) * 4;
+		for (int r = 0; r < 4; ++r) {
+			sum[r] += pk[r];
+		}
+	}
+	const float wb = win.behindPart;
+	const float wa = win.aheadPart;
+	const float norm = win.norm;
+	for (int x = 0; x < width; ++x) {
+		const float* __restrict__ pb = p + static_cast<ptrdiff_t>(x - a - 1) * 4;
+		const float* __restrict__ pa = p + static_cast<ptrdiff_t>(x + b + 1) * 4;
+		const float* __restrict__ pl = p + static_cast<ptrdiff_t>(x - a) * 4;
+		float* __restrict__ d = dst + static_cast<size_t>(x) * 4u;
+		for (int r = 0; r < 4; ++r) {
+			d[r] = (sum[r] + wb * pb[r] + wa * pa[r]) * norm;
+			sum[r] += pa[r] - pl[r];
+		}
+	}
+}
+
 // The same pass over a whole plane.
 inline void boxRows(const float* in, float* out, int width, int height, const Window& win, float* line) {
 	for (int y = 0; y < height; ++y) {
@@ -121,30 +168,33 @@ inline void boxRows(const float* in, float* out, int width, int height, const Wi
 
 // One vertical pass over a plane, done row by row with a running sum per column, so memory is read in order.
 // column must hold width floats.
-inline void boxColumnRange(const float* in, float* out, int width, int height, const Window& win, float* column, int begin, int end) {
+inline void boxColumnRange(const float* __restrict__ in, float* __restrict__ out, int width, int height, const Window& win, float* __restrict__ column, int begin, int end) {
 	const int a = win.behindWhole;
 	const int b = win.aheadWhole;
+	const float wb = win.behindPart;
+	const float wa = win.aheadPart;
+	const float norm = win.norm;
 	auto rowAt = [&](int y) { return in + static_cast<size_t>(std::clamp(y, 0, height - 1)) * width; };
-	for (int x = begin; x < end; ++x) {
-		column[x] = 0.f;
+	const int count = end - begin;
+	float localCol[64];
+	float* __restrict__ col = count <= 64 ? localCol : (column + begin);
+	for (int i = 0; i < count; ++i) {
+		col[i] = 0.f;
 	}
 	for (int k = -a; k <= b; ++k) {
-		const float* r = rowAt(k);
-		for (int x = begin; x < end; ++x) {
-			column[x] += r[x];
+		const float* __restrict__ r = rowAt(k) + begin;
+		for (int i = 0; i < count; ++i) {
+			col[i] += r[i];
 		}
 	}
 	for (int y = 0; y < height; ++y) {
-		float* dst = out + static_cast<size_t>(y) * width;
-		const float* rb = rowAt(y - a - 1);
-		const float* ra = rowAt(y + b + 1);
-		const float* rLeave = rowAt(y - a);
-		const float wb = win.behindPart;
-		const float wa = win.aheadPart;
-		const float norm = win.norm;
-		for (int x = begin; x < end; ++x) {
-			dst[x] = (column[x] + wb * rb[x] + wa * ra[x]) * norm;
-			column[x] += ra[x] - rLeave[x];
+		float* __restrict__ dst = out + static_cast<size_t>(y) * width + begin;
+		const float* __restrict__ rb = rowAt(y - a - 1) + begin;
+		const float* __restrict__ ra = rowAt(y + b + 1) + begin;
+		const float* __restrict__ rLeave = rowAt(y - a) + begin;
+		for (int i = 0; i < count; ++i) {
+			dst[i] = (col[i] + wb * rb[i] + wa * ra[i]) * norm;
+			col[i] += ra[i] - rLeave[i];
 		}
 	}
 }
