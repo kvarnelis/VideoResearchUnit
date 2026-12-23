@@ -113,6 +113,8 @@ private:
 	void renderColorizerFrame(const Frame& src, Frame& out, int width, int height, const ColorizerParams& params);
 	void renderColorLabFrame(const Frame& src, Frame& out, int width, int height, const ColorLabParams& params, const float* modLuma = nullptr);
 	void renderKeyerFrame(const Frame& src, Frame& out, int width, int height, const KeyerParams& params, const float* modLuma = nullptr);
+	// One span of the Keyer's picture, bytes spanBegin up to spanEnd; renderKeyerFrame shares the spans out over the pool.
+	static void renderKeyerSpan(const Frame& src, Frame& out, size_t spanBegin, size_t spanEnd, const KeyerParams& params, const float* modLuma);
 	void renderBusMixerFrame(const Frame& a, const Frame& b, const Frame* matte, Frame& out, int width, int height, const BusMixerParams& params);
 	void renderWaveShaperFrame(const Frame& src, Frame& out, int width, int height, const WaveShaperParams& params);
 	void renderFreezeFrame(const Frame& src, Frame& out, int width, int height, const FreezeFrameParams& params);
@@ -174,6 +176,16 @@ private:
 	uint64_t passId = 0;
 
 	std::vector<float> modLuma;  // brightness of the modulation picture, one value per pixel (renderModulation)
+	struct FoldMap {
+		int width = 0;
+		int height = 0;
+		int folds = 0;
+		float centerX = 0.f;
+		float centerY = 0.f;
+		bool ready = false;
+		std::vector<std::array<float, 2>> points;
+	};
+	FoldMap foldMap;
 	RampsGeometry rampsGeometry;  // Ramps' ANGLE coordinates at this renderer's picture size (renderRamps)
 	// Bus Mixer's table for byte pictures with no matte (renderBusMixerFrame): the output byte for every pair of input
 	// bytes, kept while MODE and the mix are unchanged. busMixerTableWork is the small picture it is read out of.

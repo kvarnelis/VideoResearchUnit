@@ -6,7 +6,7 @@ modules, numbered VRU–01 to VRU–29. Rack's module browser lists them under t
 Out shows it. CV from any Rack module can drive the CV inputs, and two modules turn pictures into CV
 and back: Video Probe and Raster.
 
-This is version 2.8.1. It has been tested only on Apple silicon Macs.
+This is version 2.8.2. It has been tested only on Apple silicon Macs.
 
 ## Modules
 
@@ -43,6 +43,13 @@ This is version 2.8.1. It has been tested only on Apple silicon Macs.
 | VRU–29 | [Raster](#vru29-raster) | Paints ordinary signals into a picture, line by line. |
 
 They are described in full, grouped by what they do, under [The modules](#the-modules).
+
+## New in 2.8.2
+
+- Pictures draw faster where a picture is resized, where Rotator folds it, and where Wave Shaper runs
+  with "Full precision between modules" on. The pictures themselves are the same as in 2.8.1.
+- Keyer now spreads its picture across CPU cores, as most other modules already did, and draws several
+  times faster. Its pictures are unchanged too.
 
 ## New in 2.8.1
 
@@ -1060,7 +1067,7 @@ GAMMA at 2 takes the square root, giving the dome its profile.
 
 ## Old patches
 
-Patches saved by earlier versions load in 2.8.1. The new controls preserve the original settings and
+Patches saved by earlier versions load in 2.8.2. The new controls preserve the original settings and
 cables. The wrap seam in Rotator and Feedback now samples the start of the image when rounding used
 to carry it past the end. This fixes a crash and can change a few pixels in an old picture.
 

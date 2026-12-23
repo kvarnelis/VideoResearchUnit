@@ -6,12 +6,19 @@
 // output byte for every pair of input bytes, for the Wave Shaper the output byte for every input byte. A picture
 // large enough to use the table is then checked against that reference, byte by byte, for every blend mode and a
 // set of mixes, and for a set of Wave Shaper settings. Every one of the 65536 pairs (256 values) is in the pictures.
+//
+// The Keyer has no table, but it shares a large picture out over the render pool a span at a time
+// (renderKeyerFrame, renderKeyerSpan). A picture small enough is still one span, so strips of the same picture give
+// the reference there too, in bytes and in full precision, with and without MOD IN.
 
 #include "video_bus.hpp"
 #include "video_external_frame.hpp"
 #include "video_frame.hpp"
 #include "video_graph_renderer.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <vector>
 
@@ -249,11 +256,157 @@ void testWaveShaper() {
 	videoBusClear(kBusOut);
 }
 
+void testWaveShaperFloatTable() {
+	Source source(kBusA);
+	VideoGraphRenderer renderer;
+	renderer.setFullPrecision(true);
+	WaveShaperParams params;
+	params.drive = 2.6f;
+	params.fold = 0.83f;
+	params.mix = 0.85f;
+	videoBusPublishWaveShaper(kBusOut, kBusA, params);
+
+	// Every row has the same RGB ramp. One row uses the pixel loop. Sixteen rows use the table.
+	auto draw = [&](int height, VideoFrame& out) {
+		Bytes input = picture(256, height);
+		for (size_t i = 0; i < input.size(); i += 4) {
+			const unsigned char level = static_cast<unsigned char>(i / 4);
+			input[i] = level;
+			input[i + 1] = 255 - level;
+			input[i + 2] = static_cast<unsigned char>(7 * level);
+		}
+		source.publish(input, 256, height);
+		renderer.beginPass();
+		return renderer.renderBusInPass(kBusOut, 256, height, out, true) == VideoGraphRenderer::Status::Ok
+			&& out.precise.size() == input.size();
+	};
+	VideoFrame oneRow, manyRows;
+	const bool drawn = draw(1, oneRow) && draw(16, manyRows);
+	check(drawn, "both Wave Shaper renders provide their full-precision plane");
+	if (drawn) {
+		check(std::any_of(oneRow.precise.begin(), oneRow.precise.end(), [](float v) { return v != std::floor(v); }),
+			"the reference includes fractional channel values");
+		bool matches = true;
+		for (size_t i = 0; i < manyRows.precise.size(); ++i) {
+			if (manyRows.precise[i] != oneRow.precise[i % oneRow.precise.size()]) matches = false;
+		}
+		check(matches, "the RGB table preserves every float produced by the small pixel loop");
+	}
+	videoBusClear(kBusOut);
+}
+
+// ---- Keyer ----
+
+// 256 x 200 is 51200 pixels: seven spans of 8192 pixels, the last one short. A strip of 256 x 50 is 12800 pixels,
+// which the pool leaves as one span, so it is drawn by one call of the loop from its first pixel to its last.
+constexpr int kKeyerW = 256;
+constexpr int kKeyerH = 200;
+constexpr int kKeyerStripH = 50;
+
+void testKeyerSpans() {
+	std::printf("Keyer shared out in spans against one span\n");
+	Source a(kBusA);
+	Source m(kBusB);
+
+	// Every pixel differs from its neighbours, in the picture and in the MOD IN picture.
+	Bytes in = picture(kKeyerW, kKeyerH);
+	Bytes mod = picture(kKeyerW, kKeyerH);
+	unsigned int seed = 12345u;
+	auto next = [&seed] {
+		seed = seed * 1664525u + 1013904223u;
+		return static_cast<unsigned char>(seed >> 24);
+	};
+	for (size_t i = 0; i < in.size(); i += 4u) {
+		in[i + 0] = next();
+		in[i + 1] = next();
+		in[i + 2] = next();
+		mod[i + 0] = next();
+		mod[i + 1] = mod[i + 0];
+		mod[i + 2] = next();
+	}
+	const size_t stripBytes = static_cast<size_t>(kKeyerW) * static_cast<size_t>(kKeyerStripH) * 4u;
+
+	struct Setting { float threshold, softness, gain; int mode; bool invert; float hue, mix, modAmount; };
+	const Setting settings[] = {
+		{0.5f, 0.12f, 1.f, 0, false, 0.33f, 1.f, 0.f},
+		{0.164f, 0.184f, 1.f, 0, false, 0.33f, 1.f, 0.113f},
+		{0.835f, 0.063f, 1.f, 0, false, 0.33f, 1.f, 0.04f},
+		{0.4f, 0.3f, 1.7f, 1, false, 0.71f, 0.6f, -0.5f},
+		{0.6f, 0.02f, 0.8f, 2, true, 0.1f, 0.85f, 1.f},
+		{0.3f, 1.f, 2.f, 2, false, 0.5f, 0.37f, 0.f},
+		{0.7f, 0.001f, 1.f, 1, true, 0.9f, 1.f, 0.25f},
+	};
+
+	// Draws the Keyer's picture of `rows` rows starting at row `top`, as bytes or as full-precision floats.
+	auto draw = [&](bool precise, int top, int rows, std::vector<float>& out) {
+		const size_t first = static_cast<size_t>(top) * static_cast<size_t>(kKeyerW) * 4u;
+		const size_t count = static_cast<size_t>(rows) * static_cast<size_t>(kKeyerW) * 4u;
+		a.publish(Bytes(in.begin() + static_cast<std::ptrdiff_t>(first), in.begin() + static_cast<std::ptrdiff_t>(first + count)), kKeyerW, rows);
+		m.publish(Bytes(mod.begin() + static_cast<std::ptrdiff_t>(first), mod.begin() + static_cast<std::ptrdiff_t>(first + count)), kKeyerW, rows);
+		VideoGraphRenderer renderer;
+		renderer.setFullPrecision(precise);
+		renderer.beginPass();
+		VideoFrame frame;
+		if (renderer.renderBusInPass(kBusOut, kKeyerW, rows, frame, precise) != VideoGraphRenderer::Status::Ok) return false;
+		if (precise) {
+			if (frame.precise.size() != count) return false;
+			out.insert(out.end(), frame.precise.begin(), frame.precise.end());
+		}
+		else {
+			if (frame.size() != count) return false;
+			out.insert(out.end(), frame.begin(), frame.end());
+		}
+		return true;
+	};
+
+	int count = 0;
+	size_t wrong = 0;
+	bool drawn = true;
+	bool fractional = false;
+	for (const Setting& s : settings) {
+		KeyerParams p;
+		p.threshold = s.threshold;
+		p.softness = s.softness;
+		p.gain = s.gain;
+		p.mode = s.mode;
+		p.invert = s.invert;
+		p.hue = s.hue;
+		p.mix = s.mix;
+		p.modBusId = s.modAmount != 0.f ? kBusB : 0;
+		p.modAmount = s.modAmount;
+		videoBusPublishKeyer(kBusOut, kBusA, p);
+		for (int precise = 0; precise < 2; ++precise) {
+			std::vector<float> strips, whole;
+			for (int top = 0; top < kKeyerH; top += kKeyerStripH) {
+				drawn = drawn && draw(precise == 1, top, kKeyerStripH, strips);
+			}
+			drawn = drawn && draw(precise == 1, 0, kKeyerH, whole);
+			if (!drawn || strips.size() != whole.size() || strips.size() != stripBytes * static_cast<size_t>(kKeyerH / kKeyerStripH)) {
+				drawn = false;
+				break;
+			}
+			for (size_t i = 0; i < whole.size(); ++i) {
+				if (whole[i] != strips[i]) ++wrong;
+				if (precise == 1 && whole[i] != std::floor(whole[i])) fractional = true;
+			}
+			++count;
+		}
+		if (!drawn) break;
+	}
+	std::printf("  %d pictures of %d x %d: %zu values differ\n", count, kKeyerW, kKeyerH, wrong);
+	check(drawn, "every Keyer picture rendered at its own size");
+	check(fractional, "the full-precision Keyer pictures include fractional values");
+	check(wrong == 0, "the Keyer shared out in spans gives every value one span gives, in bytes and in floats");
+	videoBusClear(kBusOut);
+}
+
 }  // namespace
 
 int main() {
 	testBusMixer();
 	testWaveShaper();
+	testWaveShaperFloatTable();
+	testKeyerSpans();
 	std::printf("%d checks, %d failures\n", checks, failures);
 	return failures == 0 ? 0 : 1;
 }

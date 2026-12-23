@@ -479,26 +479,35 @@ void VideoGraphRenderer::drawDelaySources(int width, int height) {
 
 void VideoGraphRenderer::resampleInto(const std::vector<unsigned char>& src, int srcWidth, int srcHeight, Frame& out, int width, int height) {
 	prepare(out, width, height);
-	for (int y = 0; y < height; ++y) {
-		const float sourceY = height > 1 ? (static_cast<float>(y) / static_cast<float>(height - 1)) * static_cast<float>(srcHeight - 1) : 0.f;
-		for (int x = 0; x < width; ++x) {
-			const float sourceX = width > 1 ? (static_cast<float>(x) / static_cast<float>(width - 1)) * static_cast<float>(srcWidth - 1) : 0.f;
-			const size_t index = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
-			sampleBilinear(src, srcWidth, srcHeight, sourceX, sourceY, &out[index]);
+	render_pool::parallelSpan(static_cast<size_t>(height), 8u, [&](size_t first, size_t last) {
+		// By-value sizes let the compiler hoist the coordinate divisions as it did in the serial loop.
+		// Read through the capture they round differently under the release maths flags.
+		const int outWidth = width, outHeight = height, inWidth = srcWidth, inHeight = srcHeight;
+		for (int y = static_cast<int>(first); y < static_cast<int>(last); ++y) {
+			const float sourceY = outHeight > 1 ? (static_cast<float>(y) / static_cast<float>(outHeight - 1)) * static_cast<float>(inHeight - 1) : 0.f;
+			for (int x = 0; x < outWidth; ++x) {
+				const float sourceX = outWidth > 1 ? (static_cast<float>(x) / static_cast<float>(outWidth - 1)) * static_cast<float>(inWidth - 1) : 0.f;
+				const size_t index = (static_cast<size_t>(y) * static_cast<size_t>(outWidth) + static_cast<size_t>(x)) * 4u;
+				sampleBilinear(src, inWidth, inHeight, sourceX, sourceY, &out[index]);
+			}
 		}
-	}
+	});
 }
 
 void VideoGraphRenderer::resampleIntoF(const std::vector<float>& src, int srcWidth, int srcHeight, std::vector<float>& out, int width, int height) {
 	out.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
-	for (int y = 0; y < height; ++y) {
-		const float sourceY = height > 1 ? (static_cast<float>(y) / static_cast<float>(height - 1)) * static_cast<float>(srcHeight - 1) : 0.f;
-		for (int x = 0; x < width; ++x) {
-			const float sourceX = width > 1 ? (static_cast<float>(x) / static_cast<float>(width - 1)) * static_cast<float>(srcWidth - 1) : 0.f;
-			const size_t index = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
-			sampleBilinearF(src, srcWidth, srcHeight, sourceX, sourceY, &out[index]);
+	render_pool::parallelSpan(static_cast<size_t>(height), 8u, [&](size_t first, size_t last) {
+		// By-value sizes, as in resampleInto.
+		const int outWidth = width, outHeight = height, inWidth = srcWidth, inHeight = srcHeight;
+		for (int y = static_cast<int>(first); y < static_cast<int>(last); ++y) {
+			const float sourceY = outHeight > 1 ? (static_cast<float>(y) / static_cast<float>(outHeight - 1)) * static_cast<float>(inHeight - 1) : 0.f;
+			for (int x = 0; x < outWidth; ++x) {
+				const float sourceX = outWidth > 1 ? (static_cast<float>(x) / static_cast<float>(outWidth - 1)) * static_cast<float>(inWidth - 1) : 0.f;
+				const size_t index = (static_cast<size_t>(y) * static_cast<size_t>(outWidth) + static_cast<size_t>(x)) * 4u;
+				sampleBilinearF(src, inWidth, inHeight, sourceX, sourceY, &out[index]);
+			}
 		}
-	}
+	});
 }
 
 // The beam layer's output: the tone-mapped energy plus glow (in `glow`) as bytes, or as floats in full precision.
@@ -587,9 +596,16 @@ void VideoGraphRenderer::renderColorLabFrame(const Frame& source, Frame& out, in
 	});
 }
 
-void VideoGraphRenderer::renderKeyerFrame(const Frame& source, Frame& out, int width, int height, const KeyerParams& params, const float* modLuma) {
-	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-	beginOutput(out, byteCount);
+// The Keyer's pixels from byte offset spanBegin up to spanEnd of an output that is already allocated.
+//
+// This is the serial loop the Keyer always had, kept in a function of its own and never inlined. The plugin is built
+// with -funsafe-math-optimizations, which lets the compiler rearrange the mix sum and the division by `softness`; how
+// it does so depends on the code around the loop. With the loop written straight into the worker lambda a float
+// picture differs from the serial one in its last bits (vru-render-bench --precision --hash).
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void VideoGraphRenderer::renderKeyerSpan(const Frame& source, Frame& out, size_t spanBegin, size_t spanEnd, const KeyerParams& params, const float* modLuma) {
 	const float threshold = clamp01(params.threshold);
 	const float softness = std::clamp(params.softness, 0.001f, 1.f);
 	const float gain = std::clamp(params.gain, 0.f, 2.f);
@@ -598,7 +614,7 @@ void VideoGraphRenderer::renderKeyerFrame(const Frame& source, Frame& out, int w
 	hsvToRgb(params.hue, 0.9f, 1.f, kr, kg, kb);
 	withSource(source, [&](auto src) {
 		withDest<StoreRule::Truncate>(out, [&](auto dst) {
-			for (size_t i = 0; i < byteCount; i += 4u) {
+			for (size_t i = spanBegin; i < spanEnd; i += 4u) {
 				const float l = clamp01((src[i + 0] * 0.2126f + src[i + 1] * 0.7152f + src[i + 2] * 0.0722f) / 255.f);
 				// MOD IN: the picture moves the threshold, so the key opens at a different brightness in different places.
 				const float thresholdHere = modLuma != nullptr ? clamp01(threshold + params.modAmount * 2.f * (modLuma[i / 4u] - 0.5f)) : threshold;
@@ -614,6 +630,16 @@ void VideoGraphRenderer::renderKeyerFrame(const Frame& source, Frame& out, int w
 				dst.put(i + 3, matte * 255.f);
 			}
 		});
+	});
+}
+
+void VideoGraphRenderer::renderKeyerFrame(const Frame& source, Frame& out, int width, int height, const KeyerParams& params, const float* modLuma) {
+	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+	beginOutput(out, byteCount);
+	// Every pixel is worked out from its own source pixel (and its own MOD IN value), so the picture is shared out
+	// over the pool, as Color Lab's is.
+	render_pool::parallelSpan(byteCount, 4u * 8192u, [&](size_t spanBegin, size_t spanEnd) {
+		renderKeyerSpan(source, out, spanBegin, spanEnd, params, modLuma);
 	});
 }
 
@@ -786,27 +812,27 @@ void VideoGraphRenderer::renderWaveShaperFrame(const Frame& source, Frame& out, 
 			dst.put(i + 3, 255.f);
 		}
 	};
-	if (!source.isFloat() && !out.isFloat() && params.mode != 1 && byteCount >= kWaveShaperTableMinBytes) {
-		// RGB mode on a byte picture: an output byte depends on its input byte and nothing else. The 256 answers are
-		// made by the pixel loop itself, run over a small picture that holds every byte value once, and the picture is
-		// then looked up.
-		const std::array<unsigned char, kByteRampBytes>& ramp = byteRampPicture();
-		std::array<unsigned char, kByteRampBytes> shaped;
-		shapeSpan(ByteSource{ramp.data()}, ByteDest<StoreRule::Truncate>{shaped.data()}, 0u, kByteRampBytes);
-		std::array<unsigned char, 256> table;
-		for (size_t n = 0; n < 256u; ++n) {
-			table[n] = shaped[(n / 3u) * 4u + n % 3u];
-		}
-		const unsigned char* ps = source.data();
-		unsigned char* po = out.data();
-		const unsigned char* t = table.data();
-		render_pool::parallelSpan(byteCount, 4u * 16384u, [=](size_t spanBegin, size_t spanEnd) {
-			for (size_t i = spanBegin; i < spanEnd; i += 4u) {
-				po[i + 0] = t[ps[i + 0]];
-				po[i + 1] = t[ps[i + 1]];
-				po[i + 2] = t[ps[i + 2]];
-				po[i + 3] = 255;
+	if (!source.isFloat() && params.mode != 1 && byteCount >= kWaveShaperTableMinBytes) {
+		// RGB mode has 256 possible inputs per channel, including when the result stays float.
+		// Build the table with the same pixel loop and destination type as the full picture.
+		const auto& ramp = byteRampPicture();
+		withDest<StoreRule::Truncate>(out, [&](auto dst) {
+			using Scalar = std::remove_pointer_t<decltype(dst.p)>;
+			std::array<Scalar, kByteRampBytes> shaped;
+			shapeSpan(ByteSource{ramp.data()}, decltype(dst){shaped.data()}, 0u, kByteRampBytes);
+			std::array<Scalar, 256> table;
+			for (size_t n = 0; n < table.size(); ++n) {
+				table[n] = shaped[(n / 3u) * 4u + n % 3u];
 			}
+			const unsigned char* pixels = source.data();
+			render_pool::parallelSpan(byteCount, 4u * 16384u, [&](size_t first, size_t last) {
+				for (size_t i = first; i < last; i += 4u) {
+					dst.p[i] = table[pixels[i]];
+					dst.p[i + 1] = table[pixels[i + 1]];
+					dst.p[i + 2] = table[pixels[i + 2]];
+					dst.p[i + 3] = 255;
+				}
+			});
 		});
 		return;
 	}
@@ -2820,6 +2846,43 @@ void VideoGraphRenderer::renderRotatorFrame(const Frame& input, Frame& out, int 
 	const float foldX = map.centreX + map.offsetX;
 	const float foldY = map.centreY + map.offsetY;
 	const float wedge = 2.f * kPi / static_cast<float>(folds);
+	// Folds run in screen space before zoom and rotation. With a steady fold centre the
+	// same screen coordinates can be reused even while ANGLE and ZOOM move.
+	auto foldPoint = [&](float x, float y) -> std::array<float, 2> {
+		const float dx = x - foldX, dy = y - foldY;
+		const float r = std::sqrt(dx * dx + dy * dy);
+		float a = std::atan2(dy, dx);
+		a -= std::floor(a / wedge) * wedge;
+		if (a > wedge * 0.5f) a = wedge - a;
+		return {foldX + r * std::cos(a), foldY + r * std::sin(a)};
+	};
+	const std::array<float, 2>* cachedPoints = nullptr;
+	if (folds > 1) {
+		const bool same = foldMap.width == width && foldMap.height == height && foldMap.folds == folds
+			&& foldMap.centerX == foldX && foldMap.centerY == foldY;
+		if (!same) {
+			foldMap.width = width;
+			foldMap.height = height;
+			foldMap.folds = folds;
+			foldMap.centerX = foldX;
+			foldMap.centerY = foldY;
+			foldMap.ready = false;
+		}
+		else {
+			if (!foldMap.ready) {
+				foldMap.points.resize(static_cast<size_t>(width) * height);
+				render_pool::parallelSpan(static_cast<size_t>(height), 8u, [&](size_t first, size_t last) {
+					for (size_t y = first; y < last; ++y) {
+						for (int x = 0; x < width; ++x) {
+							foldMap.points[y * width + x] = foldPoint(static_cast<float>(x), static_cast<float>(y));
+						}
+					}
+				});
+				foldMap.ready = true;
+			}
+			cachedPoints = foldMap.points.data();
+		}
+	}
 	const int threads = render_pool::threadBudget();
 	if (useFloat) {
 		out.beginF32(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
@@ -2829,13 +2892,9 @@ void VideoGraphRenderer::renderRotatorFrame(const Frame& input, Frame& out, int 
 				for (int x = 0; x < width; ++x) {
 					float px = static_cast<float>(x), py = static_cast<float>(y);
 					if (folds > 1) {
-						const float dx = px - foldX, dy = py - foldY;
-						const float r = std::sqrt(dx * dx + dy * dy);
-						float a = std::atan2(dy, dx);
-						a -= std::floor(a / wedge) * wedge;
-						if (a > wedge * 0.5f) a = wedge - a;
-						px = foldX + r * std::cos(a);
-						py = foldY + r * std::sin(a);
+						const auto point = cachedPoints ? cachedPoints[static_cast<size_t>(y) * width + x] : foldPoint(px, py);
+						px = point[0];
+						py = point[1];
 					}
 					float sx = 0.f, sy = 0.f;
 					float rgba[4] = {0.f, 0.f, 0.f, 255.f};
@@ -2868,14 +2927,9 @@ void VideoGraphRenderer::renderRotatorFrame(const Frame& input, Frame& out, int 
 			for (int x = 0; x < width; ++x) {
 				float px = static_cast<float>(x), py = static_cast<float>(y);
 				if (folds > 1) {
-					// Kaleidoscope: fold the screen angle about the pivot into one wedge and its mirror image.
-					const float dx = px - foldX, dy = py - foldY;
-					const float r = std::sqrt(dx * dx + dy * dy);
-					float a = std::atan2(dy, dx);
-					a -= std::floor(a / wedge) * wedge;
-					if (a > wedge * 0.5f) a = wedge - a;
-					px = foldX + r * std::cos(a);
-					py = foldY + r * std::sin(a);
+					const auto point = cachedPoints ? cachedPoints[static_cast<size_t>(y) * width + x] : foldPoint(px, py);
+					px = point[0];
+					py = point[1];
 				}
 				float sx = 0.f, sy = 0.f;
 				unsigned char rgba[4] = {0, 0, 0, 255};

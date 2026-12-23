@@ -8577,6 +8577,44 @@ void testRotatorFolds() {
 	saveProof("rotator_kaleidoscope.png", {rig.card, six, twelve});
 }
 
+void testRotatorFoldCache() {
+	RotatorRig rig;
+	for (bool fullPrecision : {false, true}) {
+		rig.r.setFullPrecision(fullPrecision);
+		RotatorParams params;
+		params.folds = 6;
+		auto compare = [&](int width, int height, const char* label) {
+			videoBusPublishRotator(2, 1, params);
+			VideoGraphRenderer fresh;
+			fresh.setFullPrecision(fullPrecision);
+			fresh.beginPass();
+			VideoFrame expected;
+			bool equal = fresh.renderBusInPass(2, width, height, expected, true) == VideoGraphRenderer::Status::Ok;
+			// Compare both the first draw after the change and the next draw with cached coordinates.
+			for (int draw = 0; draw < 2; ++draw) {
+				rig.r.beginPass();
+				VideoFrame actual;
+				const auto status = rig.r.renderBusInPass(2, width, height, actual, true);
+				equal = equal && status == VideoGraphRenderer::Status::Ok && actual == expected
+					&& actual.precise == expected.precise;
+			}
+			check(equal, label);
+		};
+		compare(kW, kH, "cached folds match a fresh renderer at the initial size");
+		params.angle = 0.13f;
+		params.zoom = 1.25f;
+		compare(kW, kH, "cached folds follow angle and zoom");
+		params.pivotX = 0.28f;
+		compare(kW, kH, "moving the horizontal pivot refreshes the fold coordinates");
+		params.offsetY = -0.24f;
+		compare(kW, kH, "vertical pan refreshes the fold coordinates");
+		params.folds = 3;
+		compare(kW, kH, "changing the fold count refreshes the fold coordinates");
+		compare(kW / 2, kH, "changing the width refreshes the fold coordinates");
+		compare(kW / 2, kH / 2, "changing the height refreshes the fold coordinates");
+	}
+}
+
 void testRotatorNotchSpinReset() {
 	std::printf("Rotator notch, spin and reset\n");
 	RotatorState s;
@@ -10122,6 +10160,7 @@ int main(int argc, char** argv) {
 	testRotatorZoomXY();
 	testRotatorEdges();
 	testRotatorFolds();
+	testRotatorFoldCache();
 	testRotatorNotchSpinReset();
 	testRotatorSawSeam();
 	testDisplayInputs();
