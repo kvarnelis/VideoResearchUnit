@@ -58,28 +58,27 @@ They are described in full, grouped by what they do, under [The modules](#the-mo
 
 ## New in 2.9.0
 
-- Twelve new modules, VRU–30 to VRU–41, for 41 in all.
-  - Signed video. [Coordinate Processor](#vru30-coordinate-processor),
-    [Color Components](#vru31-color-components), [Video Arithmetic](#vru32-video-arithmetic),
-    [Matrix Mixer](#vru33-matrix-mixer), [Video Filter](#vru35-video-filter),
-    [Band Separator](#vru36-band-separator) and [Video Router](#vru40-video-router) work on pictures as
-    signals that can go below black and above white, so they can be added, subtracted, split and joined
-    without clipping on the way.
-  - Keys and logic. [Chroma Keyer](#vru34-chroma-keyer) replaces chosen colours and supplies a matte.
-    [Video Logic](#vru37-video-logic) turns pictures into bit planes and combines, colours or clocks them.
-  - Sources. [Waveform Sampler](#vru38-waveform-sampler) reads captured audio or CV as a picture or a
-    contour. [Texture Generator](#vru39-texture-generator) makes repeatable grey or colour noise.
-    [Camera](#vru41-camera) puts any camera the Mac offers on the video bus.
-- Camera uses a small helper application, VRU Camera, inside the plugin folder. The first time you
-  choose a camera, macOS asks whether VRU Camera may use it. See [Camera](#vru41-camera).
-- Deflection Yoke has SPIN, which turns the whole raster at a set speed, with a CV input and an
-  ANGLE input.
-- Coordinates can drive Shapes and Ramps, Ramps has signal outputs, and Frame Delay carries signed
-  pictures. When one loop is shown at two sizes, Frame Delay now keeps the largest picture.
-- A review of all 29 earlier modules fixed a number of defects without changing what existing patches
-  draw.
-- Eleven new demo patches, 17 to 27, and new presets.
-- Every patch saved in 2.8.3 loads and draws as before.
+Twelve new modules, 41 in all.
+
+- VRU–30 [Coordinate Processor](#vru30-coordinate-processor): generates and transforms picture coordinates.
+- VRU–31 [Color Components](#vru31-color-components): splits and joins red, green and blue, or brightness and two colour differences.
+- VRU–32 [Video Arithmetic](#vru32-video-arithmetic): combines pictures and adjusts their levels.
+- VRU–33 [Matrix Mixer](#vru33-matrix-mixer): makes three separately controlled mixes.
+- VRU–34 [Chroma Keyer](#vru34-chroma-keyer): replaces selected colours and supplies a matte.
+- VRU–35 [Video Filter](#vru35-video-filter): splits a picture into three layers of detail and draws an outline.
+- VRU–36 [Band Separator](#vru36-band-separator): splits dark, middle and light values into pictures or masks.
+- VRU–37 [Video Logic](#vru37-video-logic): turns pictures into three bit planes and combines, colours or clocks them.
+- VRU–38 [Waveform Sampler](#vru38-waveform-sampler): captures audio or CV and reads it as a picture or contour.
+- VRU–39 [Texture Generator](#vru39-texture-generator): makes repeatable grey or colour noise.
+- VRU–40 [Video Router](#vru40-video-router): routes four sources into two switches or brightness stacks.
+- VRU–41 [Camera](#vru41-camera): live video from any camera on the Mac. The first time you choose a camera,
+  macOS asks whether VRU Camera may use it.
+
+Also:
+
+- Deflection Yoke has SPIN, which turns the picture at a set speed.
+- Eleven new demo patches, 17 to 27.
+- Patches saved in 2.8.3 open and look the same as before.
 
 ## New in 2.8.3
 
