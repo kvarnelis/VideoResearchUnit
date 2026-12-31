@@ -19,9 +19,13 @@ inline float scopeFallbackHz(float timebase) {
 }
 
 // One sample of the fallback phase (0..1 cycles). Used by the module once per audio sample.
-inline double advanceScopeFallbackPhase(double phase, float timebase, float sampleTime) {
-	phase += static_cast<double>(scopeFallbackHz(timebase)) * static_cast<double>(sampleTime);
+inline double wrapScopePhase(double phase) {
 	return phase - std::floor(phase);
+}
+
+constexpr double kScopeFallbackYRatio = 1.51;
+inline double advanceScopeFallbackPhase(double phase, float timebase, float sampleTime, double ratio = 1.0) {
+	return wrapScopePhase(phase + ratio * static_cast<double>(scopeFallbackHz(timebase)) * sampleTime);
 }
 
 // Trigger hysteresis, in channel units (+/-1 is full scale). A Schmitt trigger centred on the
@@ -63,7 +67,7 @@ inline int scopeFindTrigger(const float* x, int length, int windowSamples, float
 // - XY and Polar: the Lissajous pair (X sine, Y sine at 1.51x with a 90 degree offset).
 // - Oscilloscope: one stable sine. Only X is drawn, so Y repeats it.
 // - Dual: X sine and Y triangle at the same rate, so both traces are stable and distinct.
-inline void scopeFallbackSignal(int mode, double phase, float& x, float& y) {
+inline void scopeFallbackSignal(int mode, double phase, double yPhase, float& x, float& y) {
 	constexpr double kTwoPi = 6.28318530717958647692;
 	constexpr int kOscilloscope = 1;
 	constexpr int kDual = 2;
@@ -77,6 +81,6 @@ inline void scopeFallbackSignal(int mode, double phase, float& x, float& y) {
 		y = static_cast<float>(1.0 - 4.0 * std::abs(phase - 0.5));
 	}
 	else {
-		y = static_cast<float>(std::sin(angle * 1.51 + kTwoPi * 0.25));
+		y = static_cast<float>(std::sin(kTwoPi * (yPhase + 0.25)));
 	}
 }

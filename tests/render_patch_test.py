@@ -143,6 +143,28 @@ for name, count in (("2 - Video Oscillator Moire.vcv", 3), ("5 - Octoscillator G
     if tag == "2":
         check("Fundamental/LFO" in pa.stdout and "stand-in" in pa.stdout, name + ": report lists the LFO stand-in")
 
+# The clock demo's last row receives TOP on the stand-in LFO's RESET jack.
+clock = os.path.join(ROOT, "patches", "VRU-2.4.0-clock-test.vcv")
+with open(clock) as f:
+    free_clock = json.load(f)
+free_clock["cables"] = [
+    cable for cable in free_clock["cables"]
+    if (cable["inputModuleId"], cable["inputId"]) != (9, 2)
+]
+free_clock_path = os.path.join(OUT, "free-clock.vcv")
+with open(free_clock_path, "w") as f:
+    json.dump(free_clock, f)
+locked = run(clock, OUT + "/clock-locked", frames=2, seconds=2)
+free = run(free_clock_path, OUT + "/clock-free", frames=2, seconds=2)
+check(locked.returncode == free.returncode == 0, "clock demo renders with and without RESET")
+for display in (4, 8, 12):
+    locked_frames = sorted(glob.glob(os.path.join(OUT, "clock-locked", f"display-{display}-*.png")))
+    free_frames = sorted(glob.glob(os.path.join(OUT, "clock-free", f"display-{display}-*.png")))
+    check(len(locked_frames) == len(free_frames) == 2, f"clock demo renders both frames on Display {display}")
+    for locked_frame, free_frame in zip(locked_frames, free_frames):
+        with open(locked_frame, "rb") as a, open(free_frame, "rb") as b:
+            check((a.read() != b.read()) == (display == 12), f"RESET changes only the bottom row (Display {display})")
+
 # The loop through a Frame Delay (patch 7): the trail must keep changing, and neither die to black nor fill the picture.
 loop = "7 - Loop Through A Delay.vcv"
 la = run(os.path.join(ROOT, "patches", loop), OUT + "/l7a", frames=4, seconds=3)
@@ -348,6 +370,53 @@ for selected, connected in [(0, True), (1, True), (2, True), (0, False)]:
         check(lit_fraction(pictures[0]) > 0.01 and
               open(pictures[0], "rb").read() == open(pictures[1], "rb").read(),
               f"THRU repeats the selected picture on input {selected}")
+
+# Two separate pictures on poly BUS IN, with the first lane intentionally empty.
+layered_path = os.path.join(OUT, "layered-colorizer.vcv")
+with open(os.path.join(ROOT, "presets", "Colorizer", "01 Four-Source Color Layers.vcvm")) as f:
+    colorizer = json.load(f)
+colorizer["id"] = 4
+nodes = [{"id": 1, "plugin": "VideoResearchUnit", "model": "Ramps"},
+         {"id": 2, "plugin": "VideoResearchUnit", "model": "Ramps", "params": [{"id": 0, "value": 1}]},
+         {"id": 3, "plugin": "Fundamental", "model": "Merge"},
+         colorizer,
+         {"id": 5, "plugin": "VideoResearchUnit", "model": "Display"}]
+outputs = [{"outputModuleId": 3, "outputId": 0, "inputModuleId": 4, "inputId": 0},
+           {"outputModuleId": 4, "outputId": 0, "inputModuleId": 5, "inputId": 0}]
+layered_pictures = set()
+for sources in ((1, 2), (1,), (2,)):
+    cables = outputs + [{"outputModuleId": i, "outputId": 0, "inputModuleId": 3, "inputId": 2 * i - 1}
+                        for i in sources]
+    for i, cable in enumerate(cables, 1):
+        cable["id"] = i
+    with open(layered_path, "w") as f:
+        json.dump({"modules": nodes, "cables": cables}, f)
+    dest = os.path.join(OUT, "layered")
+    result = run(layered_path, dest, frames=1, seconds=0.1)
+    files = pngs(dest)
+    check(result.returncode == 0 and "Merge #3: stand-in" in result.stdout and len(files) == 1,
+          f"offline Colorizer renders Merge sources {sources}")
+    if len(files) == 1:
+        check(lit_fraction(files[0]) > 0.1, f"Merge sources {sources} produce a visible picture without lane 1")
+        with open(files[0], "rb") as f:
+            layered_pictures.add(f.read())
+check(len(layered_pictures) == 3, "both independent Merge pictures contribute to the offline composite")
+
+# Demo 18 uses coordinates, a Ramps tap and a signed feedback loop.
+contours = os.path.join(ROOT, "patches", "18 - Contours in a Signed Loop.vcv")
+contour_ui = os.path.join(OUT, "contours-ui")
+contour_thread = os.path.join(OUT, "contours-thread")
+ui_result = run(contours, contour_ui, seconds=2)
+thread_result = run(contours, contour_thread, seconds=2, thread_mode=True)
+check(ui_result.returncode == thread_result.returncode == 0 and len(pngs(contour_ui)) == 6,
+      "demo 18 draws both Displays over three capture ticks")
+check(same_files(contour_ui, contour_thread), "demo 18's UI and thread modes draw the same pictures")
+for display in (5, 10):
+    files = sorted(glob.glob(os.path.join(contour_ui, f"display-{display}-*.png")))
+    check(len(files) == 3 and all(lit_fraction(frame) > 0.12 for frame in files),
+          f"demo 18 Display {display} shows a lit picture at each capture")
+    check(len({open(frame, "rb").read() for frame in files}) == 3,
+          f"demo 18 Display {display} changes at each capture")
 
 # Bad input.
 bad = subprocess.run([TOOL, "/nonexistent.vcv", "--out", OUT + "/x"], capture_output=True, text=True)

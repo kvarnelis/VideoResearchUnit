@@ -127,6 +127,8 @@ public:
 		bool fresh = true;
 		bool pending = false;
 		std::shared_ptr<const Frame> hold;  // owns `pixels`: keep it as long as the pixels are read
+		uint64_t stamp = 0; // render attempt ID, shared by frame() and touch()
+		bool ok = false; // the graph delivered a picture, rather than holding an old one
 	};
 
 	void setTickSource(TickSource source);
@@ -147,6 +149,8 @@ public:
 		bool signal = false;
 		bool cycle = false;
 		std::shared_ptr<const Frame> hold;  // owns `pixels`: keep it as long as the pixels are read
+		uint64_t stamp = 0; // render attempt ID, shared by frame() and touch()
+		bool ok = false; // the graph delivered a picture, rather than holding an old one
 	};
 	// Registers `owner` (any pointer that is the same every call) for busId at width x height for this tick, from the UI
 	// thread's step(). Returns the newest unseen picture of that bus and size. The pixels stay valid and unchanged while the Taken is kept.
@@ -178,6 +182,7 @@ public:
 	bool threadMode() const;
 	// True when consumers are fed by touch() from step(): thread mode, or the hidden-rendering setting.
 	bool feedsFromStep() const;
+	uint64_t pictureStamp() const { return pictureCounter.load(std::memory_order_relaxed); }
 	// Tests only: with false the thread is never started and ticks are driven by runTickForTest().
 	void setThreadAutoStart(bool on);
 	// One tick of the thread loop, run synchronously with the clock from setTimeSource (steady clock when none).
@@ -270,6 +275,7 @@ private:
 		return (static_cast<uint64_t>(static_cast<uint32_t>(width)) << 32) | static_cast<uint32_t>(height);
 	}
 	void advanceTick();
+	void removeRegistration(const void* owner); // mutex held
 	void closeTick();  // renders the registered buses nobody drew in tick `serial`; runs as the tick rolls over
 	double now() const;
 	SizeState& stateFor(int width, int height, bool forApi);
@@ -304,6 +310,7 @@ private:
 		bool cycle = false;
 		bool ok = false;
 		uint64_t tick = 0;  // the service's tick serial when this picture was rendered
+		uint64_t attempt = 0; // render attempt ID, also used by the UI-driven path
 	};
 	using PubKey = std::pair<uint64_t, int>;  // size key, bus id
 	struct Job {
@@ -318,6 +325,7 @@ private:
 	void threadMain();
 	void ensureThread();
 	ThreadReg& registerThreaded(const void* owner, int busId, int width, int height, double t, bool mayDerive = false);
+	void invalidateThreadedRequest(const void* owner);
 	Result frameThreaded(const void* owner, int busId, int width, int height, bool mayDerive);
 	Taken touchThreaded(const void* owner, int busId, int width, int height, bool mayDerive);
 	bool readCopyThreaded(int busId, int width, int height, unsigned char* dst, size_t strideBytes);
@@ -350,6 +358,7 @@ private:
 	std::vector<SinkReg> frameSinks;
 	std::map<PubKey, Pub> pubs;
 	uint64_t pubCounter = 0;
+	std::atomic<uint64_t> pictureCounter {0};
 	double lastLive = 0.0;  // the last time a registration was live (steady seconds or the injected clock)
 
 	mutable std::mutex mutex;

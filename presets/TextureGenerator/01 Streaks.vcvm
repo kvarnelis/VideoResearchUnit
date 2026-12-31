@@ -1,0 +1,48 @@
+{
+  "plugin": "VideoResearchUnit",
+  "model": "TextureGenerator",
+  "version": "2.9.0",
+  "params": [
+    {
+      "id": 0,
+      "value": 0.9
+    },
+    {
+      "id": 1,
+      "value": 0.14
+    },
+    {
+      "id": 2,
+      "value": 0.47
+    },
+    {
+      "id": 3,
+      "value": 0.36
+    },
+    {
+      "id": 4,
+      "value": 0.45
+    },
+    {
+      "id": 5,
+      "value": 0.12
+    },
+    {
+      "id": 6,
+      "value": 0
+    },
+    {
+      "id": 7,
+      "value": 1
+    },
+    {
+      "id": 8,
+      "value": 0.5
+    },
+    {
+      "id": 9,
+      "value": 1
+    }
+  ],
+  "data": {}
+}

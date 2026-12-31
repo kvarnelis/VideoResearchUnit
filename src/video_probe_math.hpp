@@ -29,7 +29,7 @@ enum Channel { kRed = 0, kGreen = 1, kBlue = 2, kLuma = 3, kChannels = 4 };
 
 constexpr float kMaxHalfPx = 120.f;     // half the box side at SIZE 1: a 240 pixel square, the full picture height
 constexpr float kMotionGain = 8.f;      // a mean change of 12.5% of full brightness reads 10 V
-constexpr float kGateHysteresis = .03f; // GATE turns on above LEVEL + this and off below LEVEL - this (of 0..1)
+constexpr float kGateHysteresis = .03f; // maximum margin on each side of LEVEL (of 0..1)
 
 // A voltage that is NaN or beyond a limit is made safe.
 inline float sane(float v, float lo, float hi) {
@@ -42,6 +42,7 @@ struct Frame {
 	float avg = 0.f;      // mean brightness of the whole picture, 0..1
 	float motion = 0.f;   // change from the previous picture, 0..1 (already multiplied by kMotionGain and clamped)
 	bool valid = false;
+	uint64_t request = 0; // the bus selection for which this was delivered
 };
 
 inline int lumaOf(int r, int g, int b) { return (77 * r + 150 * g + 29 * b) >> 8; }   // 0..255, grey stays itself
@@ -120,42 +121,50 @@ inline Point sampleBox(const Frame& f, double x0, double x1, double y0, double y
 	return p;
 }
 
-// Average colour of the square of half-width halfWidthPx(size) centred on the volts position. Near an edge the
-// square is cut at the edge and the average is over what is left.
-inline Point sample(const Frame& f, float xVolts, float yVolts, float size) {
-	const double cx = pixelX(xVolts), cy = pixelY(yVolts), h = halfWidthPx(size);
-	return sampleBox(f, cx - h, cx + h, cy - h, cy + h);
+struct Box {
+	double x0 = 0.0, x1 = 0.0, y0 = 0.0, y1 = 0.0;
+};
+
+inline Box readBox(const vclock::Clock& clock, int64_t frame, bool scanX, bool scanY,
+	float xVolts, float yVolts, float size) {
+	const double h = halfWidthPx(size);
+	const double cx = pixelX(xVolts), cy = pixelY(yVolts);
+	Box box {cx - h, cx + h, cy - h, cy + h};
+	if (scanX || scanY) {
+		const raster_scan::Cell cell = raster_scan::cellAt(clock, frame);
+		const int lines = clock.visibleLines();
+		if (scanY && (!cell.visible || cell.line >= lines)) return {};
+		// Manual axes retain the one-pixel box for bilinear reads. Scanned axes start at the
+		// exact cell edges, which may be less than one source pixel apart.
+		const double scanSize = sane(size, 0.f, 1.f);
+		const double scanHalf = scanSize * scanSize * kMaxHalfPx;
+		if (scanX) {
+			const double mid = cell.u * kW;
+			box.x0 = std::min(cell.u0 * kW, mid - scanHalf);
+			box.x1 = std::max(cell.u1 * kW, mid + scanHalf);
+		}
+		if (scanY) {
+			const double top = static_cast<double>(cell.line) * kH / lines;
+			const double bottom = static_cast<double>(cell.line + 1) * kH / lines;
+			const double mid = .5 * (top + bottom);
+			box.y0 = std::min(top, mid - scanHalf);
+			box.y1 = std::max(bottom, mid + scanHalf);
+		}
+	}
+	return {std::max(0.0, box.x0), std::min(static_cast<double>(kW), box.x1),
+		std::max(0.0, box.y0), std::min(static_cast<double>(kH), box.y1)};
 }
 
-// SCAN: the picture read as a raster on the video clock (src/raster_scan.hpp). An axis with scan set follows the clock:
-// X reads the cell of the audio sample across its line, Y reads the band of its line (and is black in the flyback);
-// an axis without it is the read point as before, from xVolts / yVolts. SIZE only ever widens the box.
+inline Point sample(const Frame& f, const Box& box) {
+	return sampleBox(f, box.x0, box.x1, box.y0, box.y1);
+}
+
+inline Point sample(const Frame& f, float xVolts, float yVolts, float size) {
+	return sample(f, readBox(vclock::Clock(), 0, false, false, xVolts, yVolts, size));
+}
+
 inline Point sampleScan(const Frame& f, const vclock::Clock& clock, int64_t frame, bool scanX, bool scanY, float xVolts, float yVolts, float size) {
-	const double h = halfWidthPx(size);
-	const raster_scan::Cell c = raster_scan::cellAt(clock, frame);
-	const int lines = clock.visibleLines();
-	double x0, x1, y0, y1;
-	if (scanX) {
-		const double mid = c.u * kW;
-		x0 = std::min(c.u0 * kW, mid - h);
-		x1 = std::max(c.u1 * kW, mid + h);
-	}
-	else {
-		const double cx = pixelX(xVolts);
-		x0 = cx - h; x1 = cx + h;
-	}
-	if (scanY) {
-		if (!c.visible || c.line >= lines) return Point();
-		const double top = static_cast<double>(c.line) * kH / lines, bottom = static_cast<double>(c.line + 1) * kH / lines;
-		const double mid = 0.5 * (top + bottom);
-		y0 = std::min(top, mid - h);
-		y1 = std::max(bottom, mid + h);
-	}
-	else {
-		const double cy = pixelY(yVolts);
-		y0 = cy - h; y1 = cy + h;
-	}
-	return sampleBox(f, x0, x1, y0, y1);
+	return sample(f, readBox(clock, frame, scanX, scanY, xVolts, yVolts, size));
 }
 
 // Combined position: knob plus trimmer times jack, clamped to +/-5 V.
@@ -172,12 +181,13 @@ inline float smoothCoeff(float smooth, float sampleTime) {
 	return 1.f - std::exp(-sampleTime / tau);
 }
 
-// GATE: on above level + hysteresis, off below level - hysteresis, otherwise unchanged. level and luma are 0..1.
+// The margin shrinks near black and white so measurements near either rail can still cross the threshold.
 struct Gate {
 	bool on = false;
 	bool process(float luma, float level) {
-		if (on) { if (luma < level - kGateHysteresis) on = false; }
-		else if (luma > level + kGateHysteresis) on = true;
+		const float margin = std::min(kGateHysteresis, .5f * std::min(level, 1.f - level));
+		if (on) { if (luma == 0.f || luma < level - margin) on = false; }
+		else if (luma == 1.f || luma > level + margin) on = true;
 		return on;
 	}
 };
@@ -195,13 +205,14 @@ struct TripleBuffer {
 	void publish() { back = middle.exchange(back | kNew, std::memory_order_acq_rel) & 3; }
 	// Returns the slot the reader should read. Call once per sample or block; cheap when nothing is new.
 	int readIndex() {
-		if (middle.load(std::memory_order_relaxed) & kNew) front = middle.exchange(front, std::memory_order_acq_rel) & 3;
-		return front;
+		bool fresh;
+		return readIndex(fresh);
 	}
 	// The same, and says whether this call took a picture that had not been read before.
 	int readIndex(bool& fresh) {
 		fresh = (middle.load(std::memory_order_relaxed) & kNew) != 0;
-		return readIndex();
+		if (fresh) front = middle.exchange(front, std::memory_order_acq_rel) & 3;
+		return front;
 	}
 };
 
@@ -218,14 +229,14 @@ struct FrameClock {
 };
 
 // What process() does with the hand-off, one audio sample at a time, without Rack types so a test can run it. The
-// outputs are in volts. A new picture is taken at the same sample that FRAME goes high, so LUMA, R, G and B change
-// at or after the pulse and never before it.
+// outputs are in volts. A new picture is taken on the same engine sample that starts its FRAME pulse.
 struct Reader {
 	float luma = 0.f, r = 0.f, g = 0.f, b = 0.f;
+	float avg = 0.f, motion = 0.f;
 	Gate gate;
 	FrameClock clock;
-	struct Out { bool valid = false; float luma = 0.f, r = 0.f, g = 0.f, b = 0.f, avg = 0.f, motion = 0.f, gate = 0.f, frame = 0.f; };
-	void reset() { luma = r = g = b = 0.f; gate.on = false; }
+	struct Out { bool valid = false; bool fresh = false; float luma = 0.f, r = 0.f, g = 0.f, b = 0.f, avg = 0.f, motion = 0.f, gate = 0.f, frame = 0.f; };
+	void reset() { luma = r = g = b = avg = motion = 0.f; gate.on = false; clock.left = 0; }
 	Out process(TripleBuffer& tb, const Frame* frames, float xv, float yv, float size, float smooth, float level, float sampleTime) {
 		return run(tb, frames, smooth, level, sampleTime, [&](const Frame& f) { return sample(f, xv, yv, size); });
 	}
@@ -235,11 +246,11 @@ struct Reader {
 		return run(tb, frames, smooth, level, sampleTime, [&](const Frame& f) { return sampleScan(f, vc, frame, scanX, scanY, xv, yv, size); });
 	}
 	template <class PointOf>
-	Out run(TripleBuffer& tb, const Frame* frames, float smooth, float level, float sampleTime, PointOf pointOf) {
+	Out run(TripleBuffer& tb, const Frame* frames, float smooth, float level, float sampleTime, PointOf pointOf, uint64_t request = 0) {
 		Out o;
 		bool fresh = false;
 		const Frame& f = frames[tb.readIndex(fresh)];
-		if (f.valid) {
+		if (f.valid && f.request == request) {
 			const Point p = pointOf(f);
 			const float a = smoothCoeff(smooth, sampleTime);
 			luma += (p.luma - luma) * a;
@@ -248,12 +259,21 @@ struct Reader {
 			b += (p.b - b) * a;
 			gate.process(p.luma, sane(level, 0.f, 1.f));
 			o.valid = true;
-			o.avg = f.avg * 10.f;
-			o.motion = f.motion * 10.f;
+			o.fresh = fresh;
+			avg = f.avg * 10.f;
+			motion = f.motion * 10.f;
 		}
+		return withOutputs(o, sampleTime);
+	}
+
+	Out hold(float sampleTime) { return withOutputs({}, sampleTime); }
+
+private:
+	Out withOutputs(Out o, float sampleTime) {
 		o.luma = luma * 10.f; o.r = r * 10.f; o.g = g * 10.f; o.b = b * 10.f;
+		o.avg = avg; o.motion = motion;
 		o.gate = gate.on ? 10.f : 0.f;
-		o.frame = clock.process(fresh && f.valid, sampleTime);
+		o.frame = clock.process(o.fresh, sampleTime);
 		return o;
 	}
 };

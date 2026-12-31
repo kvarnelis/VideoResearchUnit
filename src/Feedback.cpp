@@ -19,7 +19,7 @@ struct Feedback : Module {
 	VideoBusOwner videoBus;
 	int ringSlotId = 0;
 	int frameCounter = 0;
-	int clearCounter = 0;
+	std::atomic<int> clearCounter {0};
 	double tickTime = 0.0;
 	float clearLightTime = 0.f;
 	dsp::SchmittTrigger clearTrigger;
@@ -39,21 +39,40 @@ struct Feedback : Module {
 		configParam(X_PARAM, -0.5f, 0.5f, 0.f, "X offset (frame fraction)");
 		configParam(Y_PARAM, -0.5f, 0.5f, 0.f, "Y offset (frame fraction)");
 		configParam(HUE_PARAM, -0.5f, 0.5f, 0.f, "Hue per pass", "°", 0.f, 360.f);
-		configParam(GAIN_PARAM, 0.f, 1.2f, 0.9f, "Gain");
-		configParam(KEY_PARAM, 0.f, 1.f, 0.f, "Key");
-		configButton(CLEAR_PARAM, "Clear feedback");
+		configParam(GAIN_PARAM, 0.f, 1.2f, 0.9f, "Gain")->description =
+			"Scales the previous picture in ADD. In BLEND, the crossfade reaches the previous picture at gain 1.";
+		configParam(KEY_PARAM, 0.f, 1.f, 0.f, "Key")->description =
+			"Attenuates the transformed history below this brightness, with a soft transition. At zero the key is off.";
+		configButton(CLEAR_PARAM, "Clear feedback")->description =
+			"Clears the stored picture. The next render starts from the live input.";
 		configSwitch(EDGE_PARAM, 0.f, 2.f, 0.f, "Edge", {"Clamp", "Wrap", "Black"});
 		configSwitch(MODE_PARAM, 0.f, 1.f, 0.f, "Mode", {"Add", "Blend"});
-		configInput(VIDEO_BUS_INPUT, "Video bus token");
-		const char* names[] = {"Zoom CV", "Rotate CV", "X CV", "Y CV", "Hue CV", "Gain CV", "Key CV", "Clear trigger"};
+		configInput(VIDEO_BUS_INPUT, "Video bus token")->description =
+			"Listens on bus 1 when unpatched. If the source goes away, history waits for the source to return.";
+		const char* names[] = {"Zoom CV", "Rotate CV", "X CV", "Y CV", "Hue CV", "Gain CV", "Key CV", "Clear trigger (rising edge at 2 V)"};
 		for (int i = ZOOM_INPUT; i <= CLEAR_INPUT; ++i) configInput(i, names[i - ZOOM_INPUT]);
-		configOutput(VIDEO_BUS_OUTPUT, "Video bus token");
+		for (int i = ZOOM_INPUT; i <= KEY_INPUT; ++i)
+			getInputInfo(i)->description = "Adds 0.1 internal knob units per volt, clamped to the knob range.";
+		getInputInfo(ZOOM_INPUT)->description = "Adds 0.1 to the zoom exponent per volt. +10 V doubles zoom before clamping.";
+		getInputInfo(ROTATE_INPUT)->description = "Adds 36 degrees per volt, clamped to the knob range.";
+		getInputInfo(HUE_INPUT)->description = "Adds 36 degrees per volt, clamped to the knob range.";
+		configOutput(VIDEO_BUS_OUTPUT, "Video bus token")->description =
+			"History advances on rendered ticks, at most once every 1/60 second of audio time.";
+		configLight(SIGNAL_LIGHT, "Active video input");
+		configLight(CLEAR_LIGHT, "Clear triggered");
 	}
 	~Feedback() { frameRingReleaseSlot(ringSlotId); }
+
+	void requestClear() {
+		int previous = clearCounter.load(std::memory_order_relaxed);
+		while (!clearCounter.compare_exchange_strong(previous, previous >= (1 << 30) ? 1 : previous + 1,
+			std::memory_order_relaxed)) {}
+	}
 
 	void onReset(const ResetEvent& e) override {
 		Module::onReset(e);
 		fadeToBlack.store(true);
+		requestClear();
 	}
 
 	void process(const ProcessArgs& args) override {
@@ -65,11 +84,12 @@ struct Feedback : Module {
 		const bool trigger = clearTrigger.process(inputs[CLEAR_INPUT].getVoltage(), 0.1f, 2.f);
 		const bool button = clearButton.process(params[CLEAR_PARAM].getValue(), 0.1f, 0.5f);
 		if (trigger || button) {
-			clearCounter = clearCounter >= (1 << 30) ? 1 : clearCounter + 1;
+			requestClear();
 			clearLightTime = 0.2f;
 		}
 		clearLightTime = std::max(0.f, clearLightTime - args.sampleTime);
-		const int inBus = inputs[VIDEO_BUS_INPUT].isConnected() ? videoBusIdFromVoltage(inputs[VIDEO_BUS_INPUT].getVoltage()) : 1;
+		const bool hasCable = inputs[VIDEO_BUS_INPUT].isConnected();
+		const int inBus = hasCable ? videoBusIdFromVoltage(inputs[VIDEO_BUS_INPUT].getVoltage()) : 1;
 		const int outBus = videoBus.id();
 		const bool active = videoBusIsActive(inBus) && inBus != outBus;
 		auto cv = [&](int param, int input, float lo, float hi) {
@@ -78,7 +98,7 @@ struct Feedback : Module {
 		FeedbackParams p;
 		p.ringSlotId = ringSlotId;
 		p.frameCounter = frameCounter;
-		p.clearCounter = clearCounter;
+		p.clearCounter = clearCounter.load(std::memory_order_relaxed);
 		p.zoom = std::exp2(cv(ZOOM_PARAM, ZOOM_INPUT, -1.f, 1.f));
 		p.rotate = cv(ROTATE_PARAM, ROTATE_INPUT, -0.5f, 0.5f);
 		p.offsetX = cv(X_PARAM, X_INPUT, -0.5f, 0.5f);
@@ -90,6 +110,7 @@ struct Feedback : Module {
 		p.mode = static_cast<int>(std::round(params[MODE_PARAM].getValue()));
 		p.fadeToBlack = fadeToBlack.load() ? 1 : 0;
 		if (active) videoBusPublishFeedback(outBus, inBus, p);
+		else if (hasCable && inBus > 0 && inBus != outBus) videoBusPublishWaitingFeedback(outBus, inBus);
 		else videoBusClear(outBus);
 		outputs[VIDEO_BUS_OUTPUT].setVoltage(videoBus.voltage());
 		lights[SIGNAL_LIGHT].setBrightnessSmooth(active ? 1.f : 0.f, args.sampleTime);

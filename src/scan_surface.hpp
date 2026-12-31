@@ -43,9 +43,16 @@ struct Profile {
 	std::vector<float> values;
 	std::vector<double> sum;
 
-	// A symmetric running sum along the sweep. Compute detail against a short
-	// local average separately from the larger smoothing radius.
-	void shape(const Params& p) {
+	static int smoothRadius(const Params& p, int n) {
+		return static_cast<int>(std::round(0.06f * n * p.smooth * p.smooth));
+	}
+	static int fineRadius(int n) {
+		return std::max(1, n / 128);
+	}
+
+	// A symmetric running sum along the sweep. TRACE rings have one copy
+	// of the seam in the sum. TRACE spirals carry neighboring turns as padding.
+	void shape(const Params& p, int before = 0, int after = 0) {
 		const int n = static_cast<int>(values.size());
 		if (!n) return;
 		const float black = std::clamp(p.black, -0.5f, 0.95f);
@@ -57,19 +64,28 @@ struct Profile {
 			if (p.bipolar) x = 2.f * x - 1.f;
 		}
 		if (p.smooth <= 0.f && p.detail == 0.f) return;
-		sum.resize(n + 1);
+		const bool circular = p.trace && p.sweep == Rings && n > 2;
+		const int count = circular ? n - 1 : n;
+		const int points = n - before - after;
+		sum.resize(count + 1);
 		sum[0] = 0.0;
-		for (int i = 0; i < n; ++i) sum[i + 1] = sum[i] + values[i];
-		const int radius = static_cast<int>(std::round(0.06f * n * p.smooth * p.smooth));
-		const int fine = std::max(1, n / 128);
-		for (int i = 0; i < n; ++i) {
+		for (int i = 0; i < count; ++i) sum[i + 1] = sum[i] + values[i];
+		const int radius = smoothRadius(p, points);
+		const int fine = fineRadius(points);
+		for (int i = before; i < count - after; ++i) {
 			auto average = [&](int r) {
-				const int a = std::max(0, i - r), b = std::min(n, i + r + 1);
-				return static_cast<float>((sum[b] - sum[a]) / (b - a));
+				const int a = std::max(0, i - r), b = std::min(count, i + r + 1);
+				double total = sum[b] - sum[a];
+				if (!circular) return static_cast<float>(total / (b - a));
+				const int left = std::max(0, r - i);
+				const int right = std::max(0, i + r + 1 - count);
+				total += sum[count] - sum[count - left] + sum[right];
+				return static_cast<float>(total / (2 * r + 1));
 			};
 			const float v = average(radius) + p.detail * (values[i] - average(fine));
 			values[i] = std::clamp(v, p.bipolar ? -1.f : 0.f, 1.f);
 		}
+		if (circular) values.back() = values.front();
 	}
 };
 

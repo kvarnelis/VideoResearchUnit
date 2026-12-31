@@ -1,0 +1,161 @@
+{
+  "version": "2.6.6",
+  "zoom": 1.0,
+  "gridOffset": [
+    0.0,
+    0.0
+  ],
+  "modules": [
+    {
+      "id": 1,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoOsc",
+      "version": "2.8.4",
+      "params": [
+        {
+          "id": 4,
+          "value": 5
+        }
+      ],
+      "pos": [
+        0,
+        0
+      ]
+    },
+    {
+      "id": 2,
+      "plugin": "VideoResearchUnit",
+      "model": "DeflectionYoke",
+      "version": "2.8.4",
+      "params": [
+        {
+          "id": 0,
+          "value": 0.19
+        },
+        {
+          "id": 1,
+          "value": 0.16
+        },
+        {
+          "id": 2,
+          "value": 0.73
+        },
+        {
+          "id": 13,
+          "value": 2
+        },
+        {
+          "id": 14,
+          "value": 240
+        },
+        {
+          "id": 15,
+          "value": 0.24
+        },
+        {
+          "id": 17,
+          "value": 0.33
+        },
+        {
+          "id": 18,
+          "value": 0.26
+        },
+        {
+          "id": 19,
+          "value": 0.34
+        },
+        {
+          "id": 21,
+          "value": 0.82
+        },
+        {
+          "id": 22,
+          "value": 0.79
+        },
+        {
+          "id": 28,
+          "value": 1
+        },
+        {
+          "id": 29,
+          "value": 1
+        },
+        {
+          "id": 31,
+          "value": 1
+        },
+        {
+          "id": 32,
+          "value": 1
+        },
+        {
+          "id": 33,
+          "value": -1
+        },
+        {
+          "id": 35,
+          "value": 0
+        },
+        {
+          "id": 60,
+          "value": 0.42
+        }
+      ],
+      "pos": [
+        29,
+        0
+      ]
+    },
+    {
+      "id": 3,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "params": [],
+      "pos": [
+        66,
+        0
+      ]
+    },
+    {
+      "id": 4,
+      "plugin": "Core",
+      "model": "Notes",
+      "version": "2.6.6",
+      "pos": [
+        0,
+        1
+      ],
+      "params": [],
+      "data": {
+        "text": "TURNING RASTER\n\nThe Yoke bends a grid with the H, V and S coils. SPIN turns the entire bent raster. Watch the lit grid leave a trail as it turns. Display B shows the source.\n\nTurn SPIN through the centre to reverse it. At zero the raster holds its angle. A trigger into RESET returns it to the starting angle. Patch 2.5 V into ANGLE to add a quarter turn."
+      }
+    }
+  ],
+  "cables": [
+    {
+      "id": 1,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 2,
+      "inputId": 0,
+      "color": "#8b4ade"
+    },
+    {
+      "id": 2,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 3,
+      "inputId": 0,
+      "color": "#3695ef"
+    },
+    {
+      "id": 3,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 3,
+      "inputId": 1,
+      "color": "#ffb437"
+    }
+  ]
+}

@@ -17,29 +17,74 @@ Use Syphon for Rack-to-visual-app interop:
 For Rack, OpenGL is the lowest-friction first implementation because Rack's UI
 already uses OpenGL/NanoVG. A later standalone Mac app should use Metal.
 
-## Why no direct camera input first
+## Camera helper
 
-Camera capture inside a Rack plugin is fragile on macOS because the permission
-prompt and usage string belong to the host application bundle. Syphon input lets
-OBS, VDMX, Black Syphon, or another capture app own camera permissions while
-Rack receives frames as a texture stream.
+Camera (VRU–41) uses the bundled `helpers/VRU Camera.app` to open devices. The app
+has its own camera usage description (plus a microphone usage description as
+insurance for combined picture-and-sound devices, though it never requests or opens
+audio) and is launched via `NSWorkspace`. Its catalog instance lists cameras and
+their capabilities. A capture instance publishes one camera at a time through a
+private `RLSyphonOpenGLServer` (`RLSyphonServerOptionIsPrivate`) so the camera feed
+is not listed to other applications on the Mac. The helper sanitizes
+`serverDescription` to property-list-safe fields and passes it through the private
+control file; the plugin connects directly via `SyphonInputBridge::connectServerDescription`.
+Syphon In and Syphon Out are unaffected and continue to use the public server directory.
+
+The control files live in a private temporary directory and are opened with
+`O_NOFOLLOW`, ownership and 256 KiB size checks, and full field-type validation.
+Active modules renew a 30-second lease so modal dialogs and window drags do not drop
+the camera; when the last subscriber on a device leaves (bypass, removal or camera
+change), the client writes an explicit `quit` request for prompt release and clears
+any stale `quit` marker before a new launch. A worker lock prevents duplicate helpers
+for the same lease. A helper shuts down cleanly (stopping capture and retiring its
+Syphon server, with a 1.5-second fallback exit) on lease expiry, a quit request,
+`SIGTERM` or host process exit. Camera's frame processing lives on the Rack UI and
+render threads.
+
+The app links the same framework as the plugin using
+`@executable_path/../../../../Frameworks`. Package tests verify the signature,
+check both `plugin.dylib` and `RLSyphon.framework` against camera API patterns, and
+run the extracted helper with `--test-pattern`.
 
 ## Current slice
 
 1. `OpenGlVideoTexture` uploads CPU RGBA bus frames to `GL_TEXTURE_2D`.
 2. `Syphon Out` renders the selected bus at 1024x768 (default) or 1440x1080, from
    its right-click menu, and publishes that texture. The server name is
-   `VRU – <module id>`, or a `serverLabel` stored in the patch.
-3. `Syphon In` has no automatic choice. Its right-click menu lists the running
-   servers, plus `None`. The chosen name is stored in the patch as
-   `selectedServerName`. Frames are copied to an external-frame store and emitted
-   as a bus token.
-4. Status screens show `NO SYPHON` when the bridge is not linked, `LINKED` when it
-   is ready but idle, and the server name while publishing or receiving.
+   `VRU – <module id>`, or a `serverLabel` stored in the patch. The name and
+   frame size survive Publish Off, bypass, loss of signal, and context recreation.
+   Syphon Out advertises its server again after it can publish a picture.
+3. `Syphon In` receives the server chosen in its right-click menu. Servers
+   with the same display name are distinguished by their live UUID. Patches
+   keep `selectedServerName` and save the UUID when known. When a server
+   restarts with a new UUID, the module reconnects if exactly one running
+   server has the saved name. The menu shows a saved selection that is missing
+   or ambiguous so it can be replaced or cleared with `None`.
+4. Syphon In shows the receiving server and its actual frame size. `FRM`
+   lights when an external frame is held and `OUT` when it is published
+   on the module's bus. Receive Off, bypass, and None stop reception and
+   clear the frame. A lost server clears the frame and the module retries the
+   selection. A connected server can hold a still frame.
+
+Syphon Out withdraws its server on Publish Off, bypass, and confirmed loss of
+the input picture, including when step runs without a draw. SIG follows the
+selected bus independently of the Publish switch while the module is active.
+LINK shows bridge availability. OUT goes dark after 250 ms without a draw
+that had a picture ready for publication. Syphon Out registers its bus from
+step for hidden or threaded rendering. It publishes from the GL draw callback. If Rack culls that callback, clients keep the last
+picture while the server and signal remain available. Repeated draws of the
+same render result leave the existing Syphon frame available for late-joining
+clients.
+
+Syphon In captures in Rack's UI step when **Keep video running when hidden**
+is on. It uses the current OpenGL context or an offscreen one when needed.
+With the setting off it captures when drawn. Each readback follows a new
+Syphon frame. The audio thread publishes the frame-slot id on the video bus.
 
 Frames are top-down RGBA, like the CPU renderer. The bridge publishes with
-`flipped = true`. Syphon draws the frame upright in its surface, and `Syphon In`
-reads it back into top-down rows.
+`flipped = true` and reads the Syphon surface back into top-down rows. The bridge
+preserves all four channels. Syphon In sets alpha to 255 when importing the
+frame to the VRU video bus and keeps the received RGB values.
 
 ## Vendored framework
 
@@ -54,8 +99,7 @@ reads it back into top-down rows.
   colliding, both at class level and at C symbol level.
 - Wire protocol unchanged: string literals are not renamed. The notification and
   server description strings (for example `info.v002.Syphon.ServerAnnounce` and
-  `SyphonServerDescriptionNameKey`) must stay as they are, or OBS, Resolume and
-  other Syphon clients cannot see VRU servers.
+  `SyphonServerDescriptionNameKey`) must stay as they are, so other Syphon clients can see VRU servers.
 - Build: arm64 only, Release, `MACOSX_DEPLOYMENT_TARGET=12.0`. The Metal shader
   file is left out because it needs the Metal Toolchain component. VRU uses
   only Syphon's OpenGL server.
@@ -73,24 +117,13 @@ reads it back into top-down rows.
   symlinks. The loader path does not need them.
 - Tests: `make test` builds `tests/syphon_roundtrip.mm`, which runs the real
   bridges in one process on an offscreen legacy GL context. It publishes a
-  patterned frame and checks that the received bytes match exactly.
-
-## Video input recommendation
-
-Use Syphon input before direct camera input.
-
-For the Rack plugin, a `Syphon In` module should be the first video-input
-module. It can enumerate Syphon servers, receive the selected frame stream, and
-publish that stream into the same video-bus registry used by `Video Oscillator`.
-
-Direct camera capture can wait until either:
-
-- a separate standalone Mac app exists, or
-- there is a clear reason to handle camera permissions and capture devices from
-  inside the Rack host.
-
-This keeps Rack focused on CV patching and avoids making the plugin depend on
-host-level macOS camera permission behavior.
+  patterned frame with non-opaque alpha and checks that the received bytes match
+  exactly, including with non-default pixel pack and unpack settings. It also
+  checks UUID selection with two identically named servers and capture with no
+  current OpenGL context. The offscreen Syphon Out fixture checks late joins,
+  duplicate draws, withdrawal and resume, a size change and context recreation.
+  A headless Syphon In fixture covers receiver state changes, saved selections
+  and slot exhaustion.
 
 ## Native macOS bridge
 

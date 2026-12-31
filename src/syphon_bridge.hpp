@@ -14,11 +14,17 @@ struct SyphonFrameInfo {
 	double timestampSeconds = 0.0;
 };
 
+struct SyphonServerInfo {
+	std::string name;
+	std::string uuid;
+};
+
 class SyphonOutputBridge {
 public:
 	virtual ~SyphonOutputBridge() = default;
 	virtual bool isAvailable() const = 0;
 	virtual void setServerName(const std::string& name) = 0;
+	virtual void stop() = 0;
 	virtual bool publishTexture(const SyphonTextureInfo& texture) = 0;
 	virtual bool publishRgbaFrame(const unsigned char* rgba, int width, int height) = 0;
 	virtual std::string lastError() const = 0;
@@ -28,8 +34,25 @@ class SyphonInputBridge {
 public:
 	virtual ~SyphonInputBridge() = default;
 	virtual bool isAvailable() const = 0;
-	virtual std::vector<std::string> serverNames() const = 0;
+	virtual std::vector<SyphonServerInfo> servers() const = 0;
+	std::vector<std::string> serverNames() const {
+		std::vector<std::string> names;
+		for (const auto& server : servers()) {
+			names.push_back(server.name);
+		}
+		return names;
+	}
+	// Name-only callers require a unique match; a menu choice connects by UUID.
 	virtual bool connect(const std::string& serverName) = 0;
+	virtual bool connectServer(const std::string& uuid) = 0;
+	// Connects directly from a property-list-encoded Syphon server description (for private servers).
+	virtual bool connectServerDescription(const std::vector<unsigned char>& plistData) {
+		(void)plistData;
+		return false;
+	}
+	virtual void disconnect() = 0;
+	virtual bool isConnected() const = 0;
+	virtual bool hasNewFrame() const = 0;
 	virtual bool copyLatestTexture(SyphonTextureInfo& texture) = 0;
 	virtual bool copyLatestRgbaFrame(std::vector<unsigned char>& rgba, SyphonFrameInfo& info) = 0;
 	virtual std::string lastError() const = 0;
@@ -37,6 +60,8 @@ public:
 
 class NullSyphonOutputBridge final : public SyphonOutputBridge {
 public:
+	void stop() override {}
+
 	bool isAvailable() const override {
 		return false;
 	}
@@ -63,13 +88,18 @@ public:
 		return false;
 	}
 
-	std::vector<std::string> serverNames() const override {
+	std::vector<SyphonServerInfo> servers() const override {
 		return {};
 	}
 
 	bool connect(const std::string&) override {
 		return false;
 	}
+
+	bool connectServer(const std::string&) override { return false; }
+	void disconnect() override {}
+	bool isConnected() const override { return false; }
+	bool hasNewFrame() const override { return false; }
 
 	bool copyLatestTexture(SyphonTextureInfo&) override {
 		return false;
@@ -85,4 +115,4 @@ public:
 };
 
 std::unique_ptr<SyphonOutputBridge> createSyphonOutputBridge();
-std::unique_ptr<SyphonInputBridge> createSyphonInputBridge();
+std::unique_ptr<SyphonInputBridge> createSyphonInputBridge(bool allowOffscreen = false);

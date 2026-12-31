@@ -344,7 +344,8 @@ size_t RenderService::floatPlaneBytes() const {
 
 void RenderService::renderEntry(SizeState& state, Entry& entry, int busId, int width, int height) {
 	entry.pass = state.passCount;
-	entry.stamp = ++renderCounter;
+	++renderCounter;
+	entry.stamp = ++pictureCounter;
 	// The picture goes into a buffer nobody holds, never into entry.good, which consumers may be reading. On success
 	// the slot's pointer moves to the new buffer; a failed render leaves the last good picture to hold.
 	const uint64_t key = sizeKey(width, height);
@@ -378,13 +379,15 @@ RenderService::Result RenderService::frame(const void* owner, int busId, int wid
 		return frameThreaded(owner, busId, width, height, mayDerive);
 	}
 	std::lock_guard<std::mutex> lock(mutex);
-	advanceTick();
 
 	Result result;
 	result.pixels = &none;
 	if (width <= 0 || height <= 0 || busId <= 0 || busId > kVideoBusCount) {
+		removeRegistration(owner);
+		advanceTick();
 		return result;
 	}
+	advanceTick();
 
 	SizeState& state = stateFor(width, height, false);
 	state.lastUsed = serial;
@@ -401,6 +404,8 @@ RenderService::Result RenderService::frame(const void* owner, int busId, int wid
 	}
 	result.signal = entry.signal;
 	result.cycle = entry.cycle;
+	result.stamp = entry.stamp;
+	result.ok = entry.ok;
 	if (entry.signal) {
 		result.hold = entry.good;
 		result.pixels = result.hold.get();
@@ -418,10 +423,12 @@ RenderService::Taken RenderService::touch(const void* owner, int busId, int widt
 	if (!hiddenOn) {
 		return taken;
 	}
-	advanceTick();
 	if (!owner || width <= 0 || height <= 0 || busId <= 0 || busId > kVideoBusCount) {
+		removeRegistration(owner);
+		advanceTick();
 		return taken;
 	}
+	advanceTick();
 	Registration* reg = nullptr;
 	for (Registration& r : registrations) {
 		if (r.owner == owner) {
@@ -451,6 +458,8 @@ RenderService::Taken RenderService::touch(const void* owner, int busId, int widt
 		taken.fresh = true;
 		taken.signal = entry.signal;
 		taken.cycle = entry.cycle;
+		taken.stamp = entry.stamp;
+		taken.ok = entry.ok;
 		if (entry.signal) {
 			taken.hold = entry.good;
 			taken.pixels = taken.hold.get();
@@ -469,7 +478,14 @@ void RenderService::forget(const void* owner) {
 		return;  // thread mode: the UI-driven registrations were cleared when the mode went on, and must not wait for a render
 	}
 	std::lock_guard<std::mutex> lock(mutex);
-	registrations.erase(std::remove_if(registrations.begin(), registrations.end(), [owner](const Registration& r) { return r.owner == owner; }), registrations.end());
+	removeRegistration(owner);
+}
+
+void RenderService::removeRegistration(const void* owner) {
+	if (owner) {
+		registrations.erase(std::remove_if(registrations.begin(), registrations.end(),
+			[owner](const Registration& r) { return r.owner == owner; }), registrations.end());
+	}
 }
 
 void RenderService::setFrameSink(const void* owner, FrameSink sink) {
@@ -875,10 +891,21 @@ bool validRequest(int busId, int width, int height) {
 }
 }
 
+void RenderService::invalidateThreadedRequest(const void* owner) {
+	if (!owner) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(pubMutex);
+	// Drop demand immediately. Keep the sink attached so it resumes on a valid request.
+	threadRegs.erase(std::remove_if(threadRegs.begin(), threadRegs.end(),
+		[owner](const ThreadReg& r) { return r.owner == owner; }), threadRegs.end());
+}
+
 RenderService::Result RenderService::frameThreaded(const void* owner, int busId, int width, int height, bool mayDerive) {
 	Result result;
 	result.pixels = &none;
 	if (!validRequest(busId, width, height)) {
+		invalidateThreadedRequest(owner);
 		return result;
 	}
 	const double t = now();
@@ -896,6 +923,8 @@ RenderService::Result RenderService::frameThreaded(const void* owner, int busId,
 			reg.shown = pub.stamp;
 			result.signal = pub.signal;
 			result.cycle = pub.cycle;
+			result.stamp = pub.attempt;
+			result.ok = pub.ok;
 			result.hold = pub.frame;
 		}
 	}
@@ -912,7 +941,11 @@ RenderService::Result RenderService::frameThreaded(const void* owner, int busId,
 RenderService::Taken RenderService::touchThreaded(const void* owner, int busId, int width, int height, bool mayDerive) {
 	Taken taken;
 	taken.pixels = &none;
-	if (!owner || !validRequest(busId, width, height)) {
+	if (!validRequest(busId, width, height)) {
+		invalidateThreadedRequest(owner);
+		return taken;
+	}
+	if (!owner) {
 		return taken;
 	}
 	const double t = now();
@@ -926,6 +959,8 @@ RenderService::Taken RenderService::touchThreaded(const void* owner, int busId, 
 			taken.fresh = true;
 			taken.signal = pub.signal;
 			taken.cycle = pub.cycle;
+			taken.stamp = pub.attempt;
+			taken.ok = pub.ok;
 			taken.hold = pub.frame;
 		}
 	}
@@ -1103,15 +1138,24 @@ void RenderService::runTick(double t) {
 			++it;
 		}
 	}
-	// Group the jobs by size, in the order the sizes first appear.
-	std::vector<uint64_t> order;
+	// Group jobs by size, largest pixel count first (stable for equal areas). This
+	// avoids provisional Frame Delay stores and gives Displays priority for Feedback.
+	struct SizeOrder {
+		uint64_t key;
+		int64_t pixels;
+	};
+	std::vector<SizeOrder> order;
 	for (const Job& j : jobs) {
 		const uint64_t key = sizeKey(j.width, j.height);
-		if (std::find(order.begin(), order.end(), key) == order.end()) {
-			order.push_back(key);
+		if (std::none_of(order.begin(), order.end(), [key](const SizeOrder& s) { return s.key == key; })) {
+			order.push_back({key, static_cast<int64_t>(j.width) * j.height});
 		}
 	}
-	for (const uint64_t key : order) {
+	std::stable_sort(order.begin(), order.end(), [](const SizeOrder& a, const SizeOrder& b) {
+		return a.pixels > b.pixels;
+	});
+	for (const SizeOrder& sizeOrder : order) {
+		const uint64_t key = sizeOrder.key;
 		SizeState* state = nullptr;
 		bool begun = false;
 		for (const Job& j : jobs) {
@@ -1144,6 +1188,7 @@ void RenderService::runTick(double t) {
 				pub.cycle = entry.cycle;
 				pub.ok = entry.ok;
 				pub.stamp = ++pubCounter;
+				pub.attempt = entry.stamp;
 				pub.tick = serial;
 				if (!frameSinks.empty() && entry.signal && entry.good) {
 					published = entry.good;
@@ -1202,6 +1247,7 @@ void RenderService::runTick(double t) {
 			pub.cycle = entry.cycle;
 			pub.ok = entry.ok;
 			pub.stamp = ++pubCounter;
+			pub.attempt = source ? source->stamp : ++pictureCounter;
 			pub.tick = serial;
 		}
 		pubCv.notify_all();

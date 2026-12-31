@@ -5,10 +5,11 @@
 #include "video_bus.hpp"
 #include "render_service.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <string>
-#include <vector>
 
 // Published frames are always 4:3, independent of the Display module.
 struct SyphonFrameSize {
@@ -44,7 +45,7 @@ struct SyphonOut : Module {
 	};
 
 	std::atomic<int> selectedBus {1};
-	std::atomic<bool> hasSignal {false};
+	std::atomic<bool> bypassed {false};
 	std::atomic<bool> bridgeReady {false};
 	std::atomic<bool> framePublished {false};
 	std::atomic<int> frameSizeIndex {0};
@@ -59,14 +60,25 @@ struct SyphonOut : Module {
 
 	void process(const ProcessArgs& args) override {
 		const int busId = inputs[VIDEO_BUS_INPUT].isConnected() ? videoBusIdFromVoltage(inputs[VIDEO_BUS_INPUT].getVoltage()) : 1;
-		const bool enabled = params[ENABLE_PARAM].getValue() > 0.5f;
-		const bool active = enabled && videoBusIsActive(busId);
-
 		selectedBus.store(busId, std::memory_order_relaxed);
-		hasSignal.store(active, std::memory_order_relaxed);
-		lights[SIGNAL_LIGHT].setBrightnessSmooth(active ? 1.f : 0.f, args.sampleTime);
+		bypassed.store(false, std::memory_order_release);
+		updateLights(args, videoBusIsActive(busId));
+	}
+
+	void onBypass(const BypassEvent&) override {
+		bypassed.store(true, std::memory_order_release);
+	}
+
+	void processBypass(const ProcessArgs& args) override {
+		bypassed.store(true, std::memory_order_release);
+		updateLights(args, false);
+	}
+
+	void updateLights(const ProcessArgs& args, bool signal) {
+		lights[SIGNAL_LIGHT].setBrightnessSmooth(signal ? 1.f : 0.f, args.sampleTime);
 		lights[BRIDGE_LIGHT].setBrightnessSmooth(bridgeReady.load(std::memory_order_relaxed) ? 1.f : 0.f, args.sampleTime);
-		lights[PUBLISH_LIGHT].setBrightnessSmooth(framePublished.load(std::memory_order_relaxed) ? 1.f : 0.f, args.sampleTime);
+		const bool publishing = signal && isPublishEnabled() && framePublished.load(std::memory_order_relaxed);
+		lights[PUBLISH_LIGHT].setBrightnessSmooth(publishing ? 1.f : 0.f, args.sampleTime);
 	}
 
 	json_t* dataToJson() override {
@@ -83,7 +95,8 @@ struct SyphonOut : Module {
 		}
 		json_t* frameSizeJ = json_object_get(rootJ, "frameSizeIndex");
 		if (frameSizeJ && json_is_integer(frameSizeJ)) {
-			frameSizeIndex.store(clamp(static_cast<int>(json_integer_value(frameSizeJ)), 0, kSyphonOutSizeCount - 1));
+			const auto index = std::clamp<json_int_t>(json_integer_value(frameSizeJ), 0, kSyphonOutSizeCount - 1);
+			frameSizeIndex.store(static_cast<int>(index));
 		}
 	}
 
@@ -92,7 +105,7 @@ struct SyphonOut : Module {
 	}
 
 	bool isPublishEnabled() {
-		return params[ENABLE_PARAM].getValue() > 0.5f;
+		return !bypassed.load(std::memory_order_acquire) && params[ENABLE_PARAM].getValue() > 0.5f;
 	}
 
 	const SyphonFrameSize& frameSize() const {
@@ -114,68 +127,111 @@ struct SyphonOutRenderWidget : widget::OpenGlWidget {
 	SyphonOut* module = nullptr;
 	std::unique_ptr<SyphonOutputBridge> bridge;
 	OpenGlVideoTexture texture;
+	std::weak_ptr<const RenderService::Frame> sentFrame;
+	std::chrono::steady_clock::time_point lastDraw;
+	bool serverRunning = false;
 
-	SyphonOutRenderWidget() {
-		bridge = createSyphonOutputBridge();
-	}
+	SyphonOutRenderWidget() : bridge(createSyphonOutputBridge()) {}
 	~SyphonOutRenderWidget() override {
 		renderService().forget(this);
 	}
 
-	// Runs every UI frame, drawn or not. While publishing is on, it registers the bus with the render service so the
-	// picture (and every trail behind it) keeps advancing when this widget is not drawn. The GL upload and the
-	// Syphon publish still happen only in drawFramebuffer(), so nothing reaches Syphon while the widget is hidden.
+	void stopPublishing() {
+		if (serverRunning) {
+			bridge->stop();
+			serverRunning = false;
+		}
+		sentFrame.reset();
+		if (module) {
+			module->framePublished.store(false, std::memory_order_relaxed);
+		}
+	}
+
+	int requestedBus() {
+		if (!module) {
+			return 0;
+		}
+		const bool bridgeAvailable = bridge && bridge->isAvailable();
+		module->bridgeReady.store(bridgeAvailable, std::memory_order_relaxed);
+		if (!bridgeAvailable || !module->isPublishEnabled()) {
+			return 0;
+		}
+		const int busId = module->snapshotBusId();
+		return videoBusIsActive(busId) ? busId : 0;
+	}
+
+	// Step handles withdrawal even when Rack culls the GL widget. Keep the
+	// graph advancing while hidden if the render service supports that mode.
 	void step() override {
 		widget::OpenGlWidget::step();
-		if (module && module->isPublishEnabled()) {
-			const SyphonFrameSize& size = module->frameSize();
-			renderService().touch(this, module->snapshotBusId(), size.width, size.height);
-		}
-		else {
+		const int busId = requestedBus();
+		if (!busId) {
 			renderService().forget(this);
+			stopPublishing();
+			return;
+		}
+		const SyphonFrameSize& size = module->frameSize();
+		const RenderService::Taken picture = renderService().touch(this, busId, size.width, size.height);
+		if (picture.fresh && !picture.signal) {
+			stopPublishing();
+		}
+		// Rack may stop drawing this widget when it scrolls out of view.
+		if (std::chrono::steady_clock::now() - lastDraw > std::chrono::milliseconds(250)) {
+			module->framePublished.store(false, std::memory_order_relaxed);
 		}
 	}
 
 	void drawFramebuffer() override {
-		if (!module || !bridge) {
-			return;
-		}
-
-		const bool bridgeAvailable = bridge->isAvailable();
-		module->bridgeReady.store(bridgeAvailable, std::memory_order_relaxed);
-		if (!module->isPublishEnabled()) {
-			module->framePublished.store(false, std::memory_order_relaxed);
+		const int busId = requestedBus();
+		if (!busId) {
+			renderService().forget(this);
+			stopPublishing();
 			return;
 		}
 
 		const SyphonFrameSize& size = module->frameSize();
-		const RenderService::Result picture = renderService().frame(this, module->snapshotBusId(), size.width, size.height);
+		const RenderService::Result picture = renderService().frame(this, busId, size.width, size.height);
 		if (picture.pending) {
-			return;  // render thread: the first picture is not finished yet; keep what was published
+			return;
 		}
-		const std::vector<unsigned char>& rgba = *picture.pixels;
-		if (!picture.signal || rgba.empty()) {
-			module->framePublished.store(false, std::memory_order_relaxed);
+		if (!picture.signal || picture.pixels->empty()) {
+			stopPublishing();
 			return;
 		}
 
-		const bool uploaded = texture.uploadRgba(rgba.data(), size.width, size.height, true);
-		bool published = false;
-		if (uploaded && bridgeAvailable) {
-			bridge->setServerName(module->serverName());
-			published = bridge->publishTexture(texture.info());
+		bridge->setServerName(module->serverName());
+		// A service result can be seen by multiple draws. Mark it sent only
+		// after success so a failed upload or publish can retry the same picture.
+		if (sentFrame.lock() != picture.hold) {
+			if (!texture.uploadRgba(picture.pixels->data(), size.width, size.height, true)
+				|| !bridge->publishTexture(texture.info())) {
+				stopPublishing();
+				return;
+			}
+			serverRunning = true;
+			sentFrame = picture.hold;
 		}
-		module->framePublished.store(published, std::memory_order_relaxed);
+
+		lastDraw = std::chrono::steady_clock::now();
+		module->framePublished.store(true, std::memory_order_relaxed);
+	}
+
+	void onContextDestroy(const ContextDestroyEvent& e) override {
+		stopPublishing();
+		texture.destroy();
+		widget::OpenGlWidget::onContextDestroy(e);
 	}
 
 	void onRemove(const RemoveEvent& e) override {
+		stopPublishing();
 		texture.destroy();
 		widget::OpenGlWidget::onRemove(e);
 	}
+
 };
 
-// Shows NO SYPHON when the bridge is not linked, LINKED when the bridge is ready but there is no bus
-// signal to publish, and while publishing the server name over two lines: VRU, then the label
+// Shows NO SYPHON when the bridge is unavailable, LINKED while idle, and
+// while publishing the server name over two lines: VRU, then the label
 // or module id (clients list the server as "VRU – <label or id>"). The whole name is wider than the
 // screen, so it is split instead of shrunk. Sizes are in mm (panel_style.hpp):
 // the headline is READOUT_MM, the id line is LABEL_MM and is shortened with "..." when a 16-digit id

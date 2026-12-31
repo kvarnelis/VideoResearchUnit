@@ -1,0 +1,359 @@
+{
+  "version": "2.6.6",
+  "zoom": 1.0,
+  "gridOffset": [
+    0,
+    0
+  ],
+  "modules": [
+    {
+      "id": 1,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoOsc",
+      "version": "2.8.4",
+      "pos": [
+        0,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 3.4
+        },
+        {
+          "id": 1,
+          "value": 0.13
+        },
+        {
+          "id": 2,
+          "value": 0.08
+        },
+        {
+          "id": 3,
+          "value": 0.52
+        },
+        {
+          "id": 5,
+          "value": 0.75
+        },
+        {
+          "id": 6,
+          "value": 1.28
+        },
+        {
+          "id": 7,
+          "value": 1.23
+        },
+        {
+          "id": 8,
+          "value": 2.3
+        },
+        {
+          "id": 16,
+          "value": 0.79
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "plugin": "VideoResearchUnit",
+      "model": "BandSeparator",
+      "version": "2.8.4",
+      "pos": [
+        30,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0.24
+        },
+        {
+          "id": 1,
+          "value": 0.58
+        },
+        {
+          "id": 2,
+          "value": 0.06
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "plugin": "VideoResearchUnit",
+      "model": "FrameDelay",
+      "version": "2.8.4",
+      "pos": [
+        45,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "plugin": "VideoResearchUnit",
+      "model": "FrameDelay",
+      "version": "2.8.4",
+      "pos": [
+        53,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 5
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "plugin": "VideoResearchUnit",
+      "model": "FrameDelay",
+      "version": "2.8.4",
+      "pos": [
+        61,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 10
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "plugin": "VideoResearchUnit",
+      "model": "MatrixMixer",
+      "version": "2.8.4",
+      "pos": [
+        69,
+        0
+      ],
+      "params": [
+        {
+          "id": 1,
+          "value": 1
+        },
+        {
+          "id": 2,
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        88,
+        0
+      ],
+      "params": []
+    },
+    {
+      "id": 8,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        88,
+        1
+      ],
+      "params": []
+    },
+    {
+      "id": 9,
+      "plugin": "VideoResearchUnit",
+      "model": "BandSeparator",
+      "version": "2.8.4",
+      "pos": [
+        30,
+        1
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0.24
+        },
+        {
+          "id": 1,
+          "value": 0.58
+        },
+        {
+          "id": 2,
+          "value": 0.06
+        },
+        {
+          "id": 3,
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "plugin": "Fundamental",
+      "model": "LFO",
+      "version": "2.6.6",
+      "pos": [
+        0,
+        1
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0
+        },
+        {
+          "id": 2,
+          "value": -0.17
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        88,
+        2
+      ],
+      "params": []
+    },
+    {
+      "id": 12,
+      "plugin": "Core",
+      "model": "Notes",
+      "version": "2.6.6",
+      "pos": [
+        120,
+        0
+      ],
+      "params": [],
+      "data": {
+        "text": "THREE TIMES\n\nThe top Display sums DARK from one frame ago, MIDDLE from five, and LIGHT from ten. Moving features leave gaps and can overlap above white. The middle Display shows the oscillator live. With all three delays set alike, the top Display shows the whole picture at that delay.\n\nThe bottom Display shows the live MIDDLE mask on A. Select B for DARK or C for LIGHT."
+      }
+    }
+  ],
+  "cables": [
+    {
+      "id": 1,
+      "outputModuleId": 6,
+      "outputId": 0,
+      "inputModuleId": 7,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 2,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 8,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 3,
+      "outputModuleId": 10,
+      "outputId": 0,
+      "inputModuleId": 1,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 4,
+      "outputModuleId": 9,
+      "outputId": 0,
+      "inputModuleId": 11,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 5,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 2,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 6,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 9,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 7,
+      "outputModuleId": 2,
+      "outputId": 1,
+      "inputModuleId": 3,
+      "inputId": 0,
+      "color": "#33a86c"
+    },
+    {
+      "id": 8,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 6,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 9,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 4,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 10,
+      "outputModuleId": 4,
+      "outputId": 0,
+      "inputModuleId": 6,
+      "inputId": 1,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 11,
+      "outputModuleId": 2,
+      "outputId": 2,
+      "inputModuleId": 5,
+      "inputId": 0,
+      "color": "#e64a35"
+    },
+    {
+      "id": 12,
+      "outputModuleId": 5,
+      "outputId": 0,
+      "inputModuleId": 6,
+      "inputId": 2,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 13,
+      "outputModuleId": 9,
+      "outputId": 1,
+      "inputModuleId": 11,
+      "inputId": 1,
+      "color": "#33a86c"
+    },
+    {
+      "id": 14,
+      "outputModuleId": 9,
+      "outputId": 2,
+      "inputModuleId": 11,
+      "inputId": 2,
+      "color": "#e64a35"
+    }
+  ]
+}

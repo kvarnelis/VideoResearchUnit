@@ -10,14 +10,15 @@
 //
 //   SIDES   knob 3..12 sides, CV 0.9 sides per volt (10 V sweeps the whole range)
 //   ROUND, POINT, MELT   knob 0..1, CV 0.1 per volt
-//   SIZE    knob 0..1 gives an inscribed radius of 2.5 k^2 half picture heights, CV 0.1 per volt
-//   X, Y    knob -0.5..0.5 of the picture width and height, CV 0.1 per volt (10 V is a whole picture)
-//   ASPECT  knob -1..1 gives a width-over-height ratio of 4^k, CV 0.2 per volt (10 V sweeps the range)
+//   SIZE    knob 0..1 gives an inscribed radius of 2.5 k^2 half cell heights, CV 0.1 per volt
+//   X, Y    knob -0.5..0.5 of the picture width and height, positive right/up, CV 0.1 per volt
+//   ASPECT  knob -1..1 gives relative horizontal-to-vertical stretch of 4^k, CV 0.2 per volt
 //   TURN    knob -0.5..0.5 turns, CV 0.1 turn per volt, wrapped, so a 0 to 10 V ramp spins the shape
 //           round with no seam
 //   SPREAD  knob 0..1 gives a grey ramp half-width of 0.004 x 500^k half picture heights, CV 0.1 per volt
-//   RING    knob 0..1 gives a ring radius of 1.2 k half picture heights (no CV)
+//   RING    knob 0..1 gives a ring radius of 1.2 k half cell heights (no CV)
 //   REPEAT, COPIES   whole numbers 1..8 (no CV)
+//   With REPEAT off, cell height equals picture height.
 namespace shapes_math {
 
 constexpr float kSizeMax = 2.5f;

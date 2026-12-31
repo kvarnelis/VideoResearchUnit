@@ -16,6 +16,7 @@
 #include "video_engine.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -75,220 +76,114 @@ inline float norm(float v) {
 	return std::clamp(v, 0.f, 1.f);
 }
 
-// Paints the picture for one field. window: signalRingReadField() of the module's ring, whose channels hold volts / 10:
-// red, green, blue; or, with an axis placed, x, y and a grey brightness. rgba is width x height x 4.
-inline void render(std::vector<unsigned char>& rgba, int width, int height, const SignalWindow& window, const RasterParams& p) {
-	rgba.assign(static_cast<size_t>(width) * height * 4, 0);
-	for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
-	if (!window.valid() || !window.fieldWindow || window.channels < 3 || width < 1 || height < 1) return;
-	const int lines = std::max(p.lines, 1);
-	const vclock::Clock clock(static_cast<double>(window.sampleRate), lines);
-	const int64_t field = window.field;
-	const int64_t base = static_cast<int64_t>(std::floor(clock.fieldStartFrame(field) + vclock::kSnap));
-	const int len = window.length;
-	const float* ch[3] = {window.data.data(), window.data.data() + len, window.data.data() + 2 * static_cast<size_t>(len)};
-	const bool placed = p.xPlaced != 0 || p.yPlaced != 0;
-
-	auto put = [&](int x, int y, float r, float g, float b) {
-		if (x < 0 || y < 0 || x >= width || y >= height) return;
-		unsigned char* px = &rgba[(static_cast<size_t>(y) * width + x) * 4];
-		px[0] = static_cast<unsigned char>(std::lround(std::clamp(r, 0.f, 1.f) * 255.f));
-		px[1] = static_cast<unsigned char>(std::lround(std::clamp(g, 0.f, 1.f) * 255.f));
-		px[2] = static_cast<unsigned char>(std::lround(std::clamp(b, 0.f, 1.f) * 255.f));
-	};
-
-	if (!placed) {
-		// Plain raster. Walk the samples of the field line by line.
-		struct S { double u; float r, g, b; };
-		std::vector<S> run;
-		int runLine = -1;
-		auto flush = [&]() {
-			if (run.empty() || runLine < 0 || runLine >= lines) { run.clear(); return; }
-			const int ya = firstPixel(static_cast<double>(runLine) / lines, height);
-			const int yb = firstPixel(static_cast<double>(runLine + 1) / lines, height);
-			const int n = static_cast<int>(run.size());
-			// Cell edges: halfway between neighbours, the picture's edges at the ends.
-			std::vector<double> edge(static_cast<size_t>(n) + 1);
-			edge[0] = 0.0;
-			edge[static_cast<size_t>(n)] = 1.0;
-			for (int k = 1; k < n; ++k) edge[static_cast<size_t>(k)] = 0.5 * (run[static_cast<size_t>(k) - 1].u + run[static_cast<size_t>(k)].u);
-			for (int k = 0; k < n; ++k) {
-				const int xa = firstPixel(edge[static_cast<size_t>(k)], width);
-				const int xb = firstPixel(edge[static_cast<size_t>(k) + 1], width);
-				for (int x = xa; x < xb; ++x) {
-					float r = run[static_cast<size_t>(k)].r, g = run[static_cast<size_t>(k)].g, b = run[static_cast<size_t>(k)].b;
-					if (p.join) {
-						// Straight join between the two sample centres either side of this pixel centre.
-						const double uc = (x + 0.5) / width;
-						const int a = uc < run[static_cast<size_t>(k)].u ? k - 1 : k;
-						const int c = a + 1;
-						if (a >= 0 && c < n) {
-							const S& s0 = run[static_cast<size_t>(a)];
-							const S& s1 = run[static_cast<size_t>(c)];
-							const float f = s1.u > s0.u ? static_cast<float>((uc - s0.u) / (s1.u - s0.u)) : 0.f;
-							r = s0.r + (s1.r - s0.r) * f;
-							g = s0.g + (s1.g - s0.g) * f;
-							b = s0.b + (s1.b - s0.b) * f;
-						}
-					}
-					for (int y = ya; y < yb; ++y) put(x, y, r, g, b);
-				}
-			}
-			run.clear();
-		};
-		for (int i = 0; i < len; ++i) {
-			const vclock::VideoTime t = clock.fromFrame(static_cast<double>(base + i));
-			if (t.field != field || !t.visible) { flush(); runLine = -1; continue; }
-			if (t.line != runLine) { flush(); runLine = t.line; }
-			run.push_back({t.linePhase, norm(ch[0][i]), norm(ch[1][i]), norm(ch[2][i])});
-		}
-		flush();
-		return;
-	}
-
-	// Placed mode: x and y volts and a grey value. An axis with no cable follows the raster.
-	const int dotW = std::max(1, static_cast<int>(std::lround(width / 160.0)));
-	const int dotH = std::max(1, static_cast<int>(std::lround(height / 120.0)));
-	// xa == xb (or ya == yb) means "a dot centred on cx (cy)"; otherwise the cell's own pixels.
-	auto stamp = [&](double cx, double cy, int xa, int xb, int ya, int yb, float v) {
-		if (xa == xb) { xa = static_cast<int>(std::floor(cx - dotW * 0.5 + 0.5)); xb = xa + dotW; }
-		if (ya == yb) { ya = static_cast<int>(std::floor(cy - dotH * 0.5 + 0.5)); yb = ya + dotH; }
-		for (int y = ya; y < yb; ++y)
-			for (int x = xa; x < xb; ++x) put(x, y, v, v, v);
-	};
-	bool havePrev = false;
-	double pcx = 0, pcy = 0;
-	int pline = -1;
-	for (int i = 0; i < len; ++i) {
-		const int64_t frame = base + i;
-		const vclock::VideoTime t = clock.fromFrame(static_cast<double>(frame));
-		if (t.field != field) { havePrev = false; continue; }
-		if (!p.yPlaced && !t.visible) { havePrev = false; continue; }
-		const Cell c = cellAt(clock, frame);
-		const float grey = norm(ch[2][i]);
-		int xa = 0, xb = 0, ya = 0, yb = 0;
-		double cx = 0, cy = 0;
-		if (p.xPlaced) cx = (std::clamp(ch[0][i] * 10.f, -5.f, 5.f) + 5.0) / 10.0 * width;
-		else { xa = firstPixel(c.u0, width); xb = firstPixel(c.u1, width); cx = c.u * width; }
-		if (p.yPlaced) cy = (5.0 - std::clamp(ch[1][i] * 10.f, -5.f, 5.f)) / 10.0 * height;
-		else { ya = firstPixel(static_cast<double>(c.line) / lines, height); yb = firstPixel(static_cast<double>(c.line + 1) / lines, height); cy = (c.line + 0.5) / lines * height; }
-		const bool bothPlaced = p.xPlaced && p.yPlaced;
-		if (p.join && havePrev && (bothPlaced || c.line == pline)) {
-			const double dx = cx - pcx, dy = cy - pcy;
-			const int steps = static_cast<int>(std::ceil(std::max(std::fabs(dx), std::fabs(dy))));
-			for (int k = 1; k < steps; ++k) {
-				const double f = static_cast<double>(k) / steps;
-				stamp(pcx + dx * f, pcy + dy * f, xa, xb, ya, yb, grey);
-			}
-		}
-		stamp(cx, cy, xa, xb, ya, yb, grey);
-		havePrev = true;
-		pcx = cx; pcy = cy; pline = c.line;
-	}
-}
-
-// ---- slow scan: a picture takes K fields, painted a slice at a time ----
-
-// The held picture of one Raster bus (renderer side). Each call to paintSince() paints the samples that arrived since the
-// last call into `pic` and leaves the rest as it was, so a slow picture is refreshed top to bottom while the held one stays
-// on screen. With X and Y both placed the picture is cleared when a new slow picture begins, since a placed sample can land
-// anywhere.
+// The renderer keeps one picture and the immediately preceding sample per Raster bus.
 struct Held {
 	std::vector<unsigned char> pic;
 	int width = 0, height = 0;
-	int64_t lastFrame = INT64_MIN;   // the newest frame painted
-	int64_t picture = -1;
+	uint64_t captureId = 0;
+	int64_t lastFrame = INT64_MIN;
+	Cell previous;
+	std::array<float, 3> previousRgb {};
+	double previousX = 0.0, previousY = 0.0;
 };
 
+inline void clearPicture(Held& h) {
+	h.pic.assign(static_cast<size_t>(h.width) * h.height * 4, 0);
+	for (size_t i = 3; i < h.pic.size(); i += 4) h.pic[i] = 255;
+}
+
+inline void prepare(Held& h, int width, int height, uint64_t captureId) {
+	if (h.width == width && h.height == height && h.captureId == captureId) return;
+	h.width = width;
+	h.height = height;
+	h.captureId = captureId;
+	h.lastFrame = INT64_MIN;
+	clearPicture(h);
+}
+
 inline void paintSince(Held& h, int width, int height, const SignalWindow& window, const RasterParams& p) {
-	if (h.width != width || h.height != height || h.pic.size() != static_cast<size_t>(width) * height * 4) {
-		h.width = width; h.height = height;
-		h.pic.assign(static_cast<size_t>(width) * height * 4, 0);
-		for (size_t i = 3; i < h.pic.size(); i += 4) h.pic[i] = 255;
-		h.picture = -1;
-	}
-	if (!window.valid() || window.channels < 3) return;
+	prepare(h, width, height, p.captureId);
+	if (!window.valid() || window.channels < 3 || width < 1 || height < 1) return;
 	const int lines = std::max(p.lines, 1);
-	const vclock::Clock clock(static_cast<double>(window.sampleRate), lines, std::max(p.slow, 1));
-	const int len = window.length;
-	const float* ch[3] = {window.data.data(), window.data.data() + len, window.data.data() + 2 * static_cast<size_t>(len)};
-	const bool placed = p.xPlaced != 0 || p.yPlaced != 0;
-	std::vector<unsigned char>& pic = h.pic;
-	auto put = [&](int x, int y, float r, float g, float b) {
-		if (x < 0 || y < 0 || x >= width || y >= height) return;
-		unsigned char* px = &pic[(static_cast<size_t>(y) * width + x) * 4];
-		px[0] = static_cast<unsigned char>(std::lround(std::clamp(r, 0.f, 1.f) * 255.f));
-		px[1] = static_cast<unsigned char>(std::lround(std::clamp(g, 0.f, 1.f) * 255.f));
-		px[2] = static_cast<unsigned char>(std::lround(std::clamp(b, 0.f, 1.f) * 255.f));
-	};
-	std::vector<Cell> cells(static_cast<size_t>(len));
-	for (int i = 0; i < len; ++i) cells[static_cast<size_t>(i)] = cellAt(clock, window.firstFrame + i);
+	const vclock::Clock clock(window.sampleRate, lines, std::max(p.slow, 1));
+	const bool placed = p.xPlaced || p.yPlaced;
 	const int dotW = std::max(1, static_cast<int>(std::lround(width / 160.0)));
 	const int dotH = std::max(1, static_cast<int>(std::lround(height / 120.0)));
-	auto stamp = [&](double cx, double cy, int xa, int xb, int ya, int yb, float v) {
-		if (xa == xb) { xa = static_cast<int>(std::floor(cx - dotW * 0.5 + 0.5)); xb = xa + dotW; }
-		if (ya == yb) { ya = static_cast<int>(std::floor(cy - dotH * 0.5 + 0.5)); yb = ya + dotH; }
-		for (int y = ya; y < yb; ++y)
-			for (int x = xa; x < xb; ++x) put(x, y, v, v, v);
+
+	auto put = [&](int x, int y, const std::array<float, 3>& rgb) {
+		if (x < 0 || y < 0 || x >= width || y >= height) return;
+		unsigned char* pixel = &h.pic[(static_cast<size_t>(y) * width + x) * 4];
+		for (int ch = 0; ch < 3; ++ch) pixel[ch] = static_cast<unsigned char>(std::lround(rgb[ch] * 255.f));
 	};
-	bool havePrev = false;
-	double pcx = 0, pcy = 0;
-	int pline = -1;
-	for (int i = 0; i < len; ++i) {
-		const Cell& c = cells[static_cast<size_t>(i)];
-		if (p.xPlaced && p.yPlaced && c.field != h.picture) {
-			std::fill(pic.begin(), pic.end(), 0);
-			for (size_t k = 3; k < pic.size(); k += 4) pic[k] = 255;
-			havePrev = false;
+	auto stamp = [&](double cx, double cy, int xa, int xb, int ya, int yb, float grey) {
+		if (xa == xb) {
+			xa = std::clamp(static_cast<int>(std::floor(cx - dotW * 0.5 + 0.5)), 1 - dotW, width - 1);
+			xb = xa + dotW;
 		}
-		h.picture = c.field;
-		if (!placed) {
-			if (!c.visible || c.line >= lines) continue;
-			const int ya = firstPixel(static_cast<double>(c.line) / lines, height);
-			const int yb = firstPixel(static_cast<double>(c.line + 1) / lines, height);
-			const int xa = firstPixel(c.u0, width), xb = firstPixel(c.u1, width);
-			for (int x = xa; x < xb; ++x) {
-				float r = norm(ch[0][i]), g = norm(ch[1][i]), b = norm(ch[2][i]);
-				if (p.join) {
-					const double uc = (x + 0.5) / width;
-					const int a = uc < c.u ? i - 1 : i;
-					const int d = a + 1;
-					if (a >= 0 && d < len) {
-						const Cell& ca = cells[static_cast<size_t>(a)];
-						const Cell& cd = cells[static_cast<size_t>(d)];
-						if (ca.line == cd.line && ca.field == cd.field && cd.u > ca.u) {
-							const float f = static_cast<float>((uc - ca.u) / (cd.u - ca.u));
-							r = norm(ch[0][a]) + (norm(ch[0][d]) - norm(ch[0][a])) * f;
-							g = norm(ch[1][a]) + (norm(ch[1][d]) - norm(ch[1][a])) * f;
-							b = norm(ch[2][a]) + (norm(ch[2][d]) - norm(ch[2][a])) * f;
-						}
-					}
+		if (ya == yb) {
+			ya = std::clamp(static_cast<int>(std::floor(cy - dotH * 0.5 + 0.5)), 1 - dotH, height - 1);
+			yb = ya + dotH;
+		}
+		for (int y = ya; y < yb; ++y)
+			for (int x = xa; x < xb; ++x) put(x, y, {grey, grey, grey});
+	};
+
+	for (int i = 0; i < window.length; ++i) {
+		const int64_t frame = window.firstFrame + i;
+		const Cell c = cellAt(clock, frame);
+		if (window.fieldWindow && window.field != c.field) continue;
+		const bool adjacent = h.lastFrame != INT64_MIN && frame == h.lastFrame + 1;
+		const bool sameField = adjacent && c.field == h.previous.field;
+		const bool sameLine = sameField && c.line == h.previous.line && c.visible == h.previous.visible;
+		if (!adjacent || (placed && !sameField)) clearPicture(h);
+		h.lastFrame = frame;
+
+		std::array<float, 3> rgb {};
+		for (int ch = 0; ch < 3; ++ch) rgb[ch] = norm(window.data[static_cast<size_t>(ch) * window.length + i]);
+		const int ya = firstPixel(static_cast<double>(c.line) / lines, height);
+		const int yb = firstPixel(static_cast<double>(c.line + 1) / lines, height);
+		if (!placed && c.visible) {
+			const bool join = p.join && sameLine && c.u > h.previous.u;
+			// Initially extend each sample to the cell's right edge. When its next
+			// neighbour arrives, repaint that half along with the next cell's left
+			// half. The result is independent of where a render pass split the line.
+			const double left = join ? h.previous.u : c.u0;
+			for (int x = firstPixel(left, width); x < firstPixel(c.u1, width); ++x) {
+				std::array<float, 3> colour = rgb;
+				const double u = (x + 0.5) / width;
+				if (join && u < c.u) {
+					const float f = static_cast<float>((u - h.previous.u) / (c.u - h.previous.u));
+					for (int ch = 0; ch < 3; ++ch) colour[ch] = h.previousRgb[ch] + (rgb[ch] - h.previousRgb[ch]) * f;
 				}
-				for (int y = ya; y < yb; ++y) put(x, y, r, g, b);
-			}
-			continue;
-		}
-		if (!p.yPlaced && !c.visible) { havePrev = false; continue; }
-		const float grey = norm(ch[2][i]);
-		int xa = 0, xb = 0, ya = 0, yb = 0;
-		double cx = 0, cy = 0;
-		if (p.xPlaced) cx = (std::clamp(ch[0][i] * 10.f, -5.f, 5.f) + 5.0) / 10.0 * width;
-		else { xa = firstPixel(c.u0, width); xb = firstPixel(c.u1, width); cx = c.u * width; }
-		if (p.yPlaced) cy = (5.0 - std::clamp(ch[1][i] * 10.f, -5.f, 5.f)) / 10.0 * height;
-		else { ya = firstPixel(static_cast<double>(c.line) / lines, height); yb = firstPixel(static_cast<double>(c.line + 1) / lines, height); cy = (c.line + 0.5) / lines * height; }
-		if (p.join && havePrev && ((p.xPlaced && p.yPlaced) || c.line == pline)) {
-			const double dx = cx - pcx, dy = cy - pcy;
-			const int steps = static_cast<int>(std::ceil(std::max(std::fabs(dx), std::fabs(dy))));
-			for (int k = 1; k < steps; ++k) {
-				const double f = static_cast<double>(k) / steps;
-				stamp(pcx + dx * f, pcy + dy * f, xa, xb, ya, yb, grey);
+				for (int y = ya; y < yb; ++y) put(x, y, colour);
 			}
 		}
-		stamp(cx, cy, xa, xb, ya, yb, grey);
-		havePrev = true;
-		pcx = cx; pcy = cy; pline = c.line;
+		else if (placed && (p.yPlaced || c.visible)) {
+			const auto position = [&](int ch) {
+				const float value = window.data[static_cast<size_t>(ch) * window.length + i];
+				return value == value ? std::clamp(value, -.5f, .5f) : 0.f;
+			};
+			const double cx = (p.xPlaced ? position(0) + 0.5 : c.u) * width;
+			const double cy = (p.yPlaced ? 0.5 - position(1) : (c.line + 0.5) / lines) * height;
+			const int xa = p.xPlaced || p.join ? 0 : firstPixel(c.u0, width);
+			const int xb = p.xPlaced || p.join ? 0 : firstPixel(c.u1, width);
+			const int top = p.yPlaced ? 0 : ya;
+			const int bottom = p.yPlaced ? 0 : yb;
+			if (p.join && sameField && ((p.xPlaced && p.yPlaced) || sameLine)) {
+				const double dx = cx - h.previousX, dy = cy - h.previousY;
+				const int steps = static_cast<int>(std::ceil(std::max(std::fabs(dx), std::fabs(dy))));
+				for (int k = 1; k < steps; ++k) {
+					const double f = static_cast<double>(k) / steps;
+					stamp(h.previousX + dx * f, h.previousY + dy * f, xa, xb, top, bottom, rgb[2]);
+				}
+			}
+			stamp(cx, cy, xa, xb, top, bottom, rgb[2]);
+			h.previousX = cx;
+			h.previousY = cy;
+		}
+		h.previous = c;
+		h.previousRgb = rgb;
 	}
-	h.lastFrame = window.firstFrame + len - 1;
 }
 
 }  // namespace raster_scan

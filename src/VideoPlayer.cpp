@@ -84,7 +84,7 @@ struct VideoPlayer : Module {
 		configInput(LOOP_INPUT, "Loop gate (high = repeat)");
 		configInput(SPEED_INPUT, "Speed (1 V per doubling)");
 		configOutput(VIDEO_BUS_OUTPUT, "Video bus token");
-		configOutput(END_OUTPUT, "End of clip trigger");
+		configOutput(END_OUTPUT, "End of picture trigger (10 V, 10 ms, also at each loop wrap)");
 		configOutput(LEFT_AUDIO_OUTPUT, "Left audio");
 		configOutput(RIGHT_AUDIO_OUTPUT, "Right audio");
 		configLight(PLAY_LIGHT, "Playing");
@@ -108,13 +108,13 @@ struct VideoPlayer : Module {
 		// always updated, so neither misses an edge.
 		const bool playPressed = playButton.process(params[PLAY_PARAM].getValue() > 0.5f);
 		const bool playTriggered = playInput.process(inputs[PLAY_INPUT].getVoltage(), 0.1f, 2.f);
-		if (playPressed || playTriggered) {
-			engine->requestPlayToggle();
-		}
 		const bool stopPressed = stopButton.process(params[STOP_PARAM].getValue() > 0.5f);
 		const bool stopTriggered = stopInput.process(inputs[STOP_INPUT].getVoltage(), 0.1f, 2.f);
 		if (stopPressed || stopTriggered) {
 			engine->requestStop();
+		}
+		else if (playPressed || playTriggered) {
+			engine->requestPlayToggle();
 		}
 
 		// Loop is on when the button is lit or the gate is high.
@@ -159,6 +159,25 @@ struct VideoPlayer : Module {
 
 		lights[PLAY_LIGHT].setBrightnessSmooth(engine->isPlaying() ? 1.f : 0.f, args.sampleTime);
 		lights[LOOP_LIGHT].setBrightnessSmooth(loop ? 1.f : 0.f, args.sampleTime);
+	}
+
+	void processBypass(const ProcessArgs& args) override {
+		// Follow trigger levels without dispatching edges while bypassed.
+		playButton.process(params[PLAY_PARAM].getValue() > 0.5f);
+		stopButton.process(params[STOP_PARAM].getValue() > 0.5f);
+		playInput.process(inputs[PLAY_INPUT].getVoltage(), 0.1f, 2.f);
+		stopInput.process(inputs[STOP_INPUT].getVoltage(), 0.1f, 2.f);
+		// Keep consuming the soundtrack and END count as the worker plays in the background.
+		engine->setAudioSampleRate(args.sampleRate);
+		float left = 0.f;
+		float right = 0.f;
+		engine->audioFrame(left, right);
+		endSeen = engine->endCount();
+		endPulse.reset();
+		videoBusClear(videoBus.id());
+		for (auto& output : outputs) {
+			output.setVoltage(0.f);
+		}
 	}
 
 	void onReset(const ResetEvent& e) override {
@@ -214,19 +233,26 @@ void chooseVideoFile(VideoPlayer* player) {
 	}
 }
 
-// Shortens text with "..." until it fits maxWidth at the current font size. Cuts on UTF-8
-// character boundaries.
+// Advances over one UTF-8 code point.
+size_t videoPlayerNextChar(const std::string& text, size_t pos) {
+	++pos;
+	while (pos < text.size() && (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80) {
+		++pos;
+	}
+	return pos;
+}
+
+// Shortens text with "..." until it fits maxWidth at the current font size.
 std::string videoPlayerFit(NVGcontext* vg, const std::string& text, float maxWidth) {
 	if (nvgTextBounds(vg, 0.f, 0.f, text.c_str(), nullptr, nullptr) <= maxWidth) {
 		return text;
 	}
-	std::string kept = text;
-	while (!kept.empty()) {
-		kept.pop_back();
-		while (!kept.empty() && (static_cast<unsigned char>(kept.back()) & 0xC0) == 0x80) {
-			kept.pop_back();
-		}
-		const std::string candidate = kept + "...";
+	size_t end = text.size();
+	while (end > 0) {
+		do {
+			--end;
+		} while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80);
+		const std::string candidate = text.substr(0, end) + "...";
 		if (nvgTextBounds(vg, 0.f, 0.f, candidate.c_str(), nullptr, nullptr) <= maxWidth) {
 			return candidate;
 		}
@@ -234,41 +260,42 @@ std::string videoPlayerFit(NVGcontext* vg, const std::string& text, float maxWid
 	return "...";
 }
 
-// Breaks text into lines of at most maxChars characters, on spaces where possible. A single word
-// longer than a line is cut.
+// Breaks text into lines of at most maxChars UTF-8 code points, preferring spaces.
 std::vector<std::string> videoPlayerWrap(const std::string& text, size_t maxChars) {
 	std::vector<std::string> lines;
+	if (maxChars == 0) {
+		return lines;
+	}
 	std::string line;
-	size_t pos = 0;
-	while (pos < text.size()) {
-		size_t end = text.find(' ', pos);
-		if (end == std::string::npos) {
-			end = text.size();
-		}
-		std::string word = text.substr(pos, end - pos);
-		pos = end + 1;
-		while (word.size() > maxChars) {
-			if (!line.empty()) {
-				lines.push_back(line);
-				line.clear();
+	size_t lineChars = 0;
+	for (size_t start = text.find_first_not_of(' '); start != std::string::npos;) {
+		const size_t space = text.find(' ', start);
+		const size_t end = space == std::string::npos ? text.size() : space;
+		size_t chunk = start;
+		while (chunk < end) {
+			size_t next = chunk;
+			size_t count = 0;
+			while (next < end && count < maxChars) {
+				next = videoPlayerNextChar(text, next);
+				++count;
 			}
-			lines.push_back(word.substr(0, maxChars));
-			word = word.substr(maxChars);
+			if (!line.empty() && lineChars + 1 + count > maxChars) {
+				lines.push_back(std::move(line));
+				line.clear();
+				lineChars = 0;
+			}
+			if (!line.empty()) {
+				line += ' ';
+				++lineChars;
+			}
+			line.append(text, chunk, next - chunk);
+			lineChars += count;
+			chunk = next;
 		}
-		if (word.empty()) {
-			continue;
-		}
-		if (!line.empty() && line.size() + 1 + word.size() > maxChars) {
-			lines.push_back(line);
-			line.clear();
-		}
-		if (!line.empty()) {
-			line += ' ';
-		}
-		line += word;
+		start = text.find_first_not_of(' ', end);
 	}
 	if (!line.empty()) {
-		lines.push_back(line);
+		lines.push_back(std::move(line));
 	}
 	return lines;
 }

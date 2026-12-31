@@ -1,7 +1,7 @@
 {
   "plugin": "VideoResearchUnit",
   "model": "Octoscillator",
-  "version": "2.8.3",
+  "version": "2.9.0",
   "params": [
     {
       "id": 0,
@@ -9,7 +9,7 @@
     },
     {
       "id": 1,
-      "value": 0.0
+      "value": 0.875
     },
     {
       "id": 2,
@@ -25,35 +25,35 @@
     },
     {
       "id": 5,
-      "value": -2.0
+      "value": -1.75
     },
     {
       "id": 6,
-      "value": -1.0
+      "value": -1.25
     },
     {
       "id": 7,
-      "value": 0.0
+      "value": -0.75
     },
     {
       "id": 8,
-      "value": 1.0
+      "value": -0.25
     },
     {
       "id": 9,
-      "value": 2.0
+      "value": 0.25
     },
     {
       "id": 10,
-      "value": 2.0
+      "value": 0.75
     },
     {
       "id": 11,
-      "value": 2.0
+      "value": 1.25
     },
     {
       "id": 12,
-      "value": 2.0
+      "value": 1.75
     },
     {
       "id": 13,

@@ -37,7 +37,7 @@ int main() {
 	e.update(1);
 	const auto together = e.values;
 	for (int i = 1; i < 8; ++i) for (int c = 0; c < 3; ++c)
-		check(near(together[i][c], together[0][c]), "full relationship gives shared coordinates");
+		check(together[i][c] == together[0][c], "full relationship gives shared coordinates");
 	e.update(.5f);
 	for (int i = 0; i < 8; ++i) for (int c = 0; c < 3; ++c)
 		check(near(e.values[i][c], (independent[i][c] + together[i][c]) / 2), "intermediate relationship is halfway");

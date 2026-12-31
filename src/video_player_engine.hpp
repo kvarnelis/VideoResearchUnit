@@ -103,11 +103,11 @@ public:
 
 	// Play when stopped or paused, pause when playing, play again from the start after the end.
 	void requestPlayToggle() {
-		playRequests_.fetch_add(1, std::memory_order_relaxed);
+		transportRequests_.fetch_xor(kPlayToggle, std::memory_order_relaxed);
 	}
 	// Back to the first frame, held there.
 	void requestStop() {
-		stopRequests_.fetch_add(1, std::memory_order_relaxed);
+		transportRequests_.store(kStop, std::memory_order_relaxed);
 	}
 	// On: wrap at the end. Off: stop at the end and hold the last frame.
 	void setLoop(bool on) {
@@ -178,6 +178,7 @@ private:
 
 	void beginLoad(bool youtube, const std::string& text);
 	void loadSource(bool youtube, const std::string& text);
+	bool primePath(const std::string& path, std::string& error);
 	bool openPath(const std::string& path, std::string& error);
 	// One run of yt-dlp. `started` is when the first run for this link began, so the seconds on the
 	// panel keep counting across runs. `mayPass` comes back true when another run could succeed.
@@ -239,8 +240,10 @@ private:
 
 	// ---- Lock-free, shared with the audio thread ----
 	std::atomic<bool> quit_{false};
-	std::atomic<uint32_t> playRequests_{0};
-	std::atomic<uint32_t> stopRequests_{0};
+	// Stop supersedes earlier events. Only the parity of subsequent toggles matters.
+	static constexpr uint32_t kStop = 1u;
+	static constexpr uint32_t kPlayToggle = 2u;
+	std::atomic<uint32_t> transportRequests_{0};
 	std::atomic<bool> loop_{false};
 	std::atomic<float> speed_{1.f};
 	std::atomic<bool> hasFrame_{false};
@@ -258,6 +261,8 @@ private:
 
 	std::unique_ptr<FrameSource> source_;
 	std::string currentPath_;
+	std::string currentCachePath_;
+	std::string failedCachePath_;
 	std::string sourceName_;
 	std::string message_;
 	bool messageIsError_ = false;
@@ -271,8 +276,6 @@ private:
 	int height_ = 0;
 	Clock::time_point lastSnapshot_;
 
-	uint32_t playSeen_ = 0;
-	uint32_t stopSeen_ = 0;
 
 	// Playback clock: media time = anchorMedia_ + (now - anchorWall_) * anchorSpeed_ while playing.
 	Clock::time_point anchorWall_;
@@ -297,6 +300,7 @@ private:
 	double clipFirstPts_ = 0.0;
 	double prevLocalPts_ = 0.0;
 	int passFrames_ = 0;
+	double lastSampleDuration_ = 0.0;
 	double frameDur_ = 1.0 / 30.0;
 	double presentedLocal_ = 0.0;
 
@@ -309,6 +313,8 @@ private:
 	double audioOffset_ = 0.0;     // timeline time minus clip-local time of the sound
 	double audioHeadLocal_ = 0.0;  // clip-local time of the next sample to decode
 	Clock::time_point audioLastRealign_;
+	Clock::time_point audioDriftSince_;
+	int audioDriftDirection_ = 0;
 	std::vector<float> audioRaw_;
 	std::vector<float> audioStereo_;
 	// Timeline offset (pass start) of the frame on screen.

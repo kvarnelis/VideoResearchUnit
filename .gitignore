@@ -6,6 +6,7 @@ build/
 dep/
 dist/
 plugin.dylib
+/helpers/VRU Camera.app/
 
 # Local package/install artifacts
 *.vcvplugin

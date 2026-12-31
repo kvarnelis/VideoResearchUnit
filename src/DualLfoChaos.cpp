@@ -2,15 +2,28 @@
 #include "panel_style.hpp"
 #include "hz_param.hpp"
 #include "lorenz.hpp"
-#include "video_bus.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 
 namespace {
 constexpr float kLfoMinHz = 0.01f;
 constexpr float kLfoMaxHz = 20.f;
+constexpr float kModulatedMaxHz = 40.f;
+constexpr double kClockSeconds = 0.001;
+
+double readBounded(json_t* root, const char* key, double low, double high, double fallback) {
+	json_t* entry = json_object_get(root, key);
+	if (!json_is_number(entry))
+		return fallback;
+	const double value = json_number_value(entry);
+	return std::isfinite(value) && value >= low && value <= high ? value : fallback;
+}
+
+bool validChaos(const LorenzState& s) {
+	return std::isfinite(s.x) && std::isfinite(s.y) && std::isfinite(s.z)
+		&& std::abs(s.x) < 50. && std::abs(s.y) < 60. && s.z > 0. && s.z < 80.;
+}
 // Lorenz time units per second at CHAOS = 0 and CHAOS = 1. CHAOS sets how fast the attractor moves.
 constexpr double kSpeedMin = 0.5;
 constexpr double kSpeedMax = 32.0;
@@ -25,65 +38,97 @@ struct DualLfoChaos : Module {
 	enum OutputId { A_OUTPUT, B_OUTPUT, X_OUTPUT, Y_OUTPUT, SH_OUTPUT, CLOCK_OUTPUT, OUTPUTS_LEN };
 	enum LightId { CLOCK_LIGHT, LIGHTS_LEN };
 
-	float phaseA = 0.f;
-	float phaseB = 0.25f;
+	double phaseA = 0.;
+	double phaseB = 0.25;
 	float sh = 0.f;
 	float outX = 0.f;  // smoothed chaos outputs, -1..1
 	float outY = 0.f;
 	LorenzState chaos;
 	dsp::SchmittTrigger reset;
-	dsp::PulseGenerator clockPulse;
+	double clockRemaining = 0.;
 
 	DualLfoChaos() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
 		auto* rateA = configParam<ExpHzParamQuantity>(RATE_A_PARAM, 0.f, 1.f, normalizedFromExpHz(0.25f, kLfoMinHz, kLfoMaxHz), "LFO A rate");
 		rateA->minHz = kLfoMinHz;
 		rateA->maxHz = kLfoMaxHz;
-		configParam(DEPTH_A_PARAM, 0.f, 1.f, 1.f, "LFO A depth");
+		rateA->description = "0.01–20 Hz before rate CV. A also sets the CLK and S&H rate.";
+		configParam(DEPTH_A_PARAM, 0.f, 1.f, 1.f, "LFO A depth")->description = "Changes output A amplitude. B receives the full A waveform for phase modulation.";
 		auto* rateB = configParam<ExpHzParamQuantity>(RATE_B_PARAM, 0.f, 1.f, normalizedFromExpHz(0.17f, kLfoMinHz, kLfoMaxHz), "LFO B rate");
 		rateB->minHz = kLfoMinHz;
 		rateB->maxHz = kLfoMaxHz;
+		rateB->description = "0.01–20 Hz before rate CV. A phase-modulates B.";
 		configParam(DEPTH_B_PARAM, 0.f, 1.f, 1.f, "LFO B depth");
-		configParam(CHAOS_PARAM, 0.f, 1.f, 0.45f, "Chaos speed");
-		configParam(SLEW_PARAM, 0.f, 1.f, 0.25f, "Chaos slew");
-		configSwitch(BIPOLAR_PARAM, 0.f, 1.f, 1.f, "Output range", {"0-10V", "+/-5V"});
-		configInput(RATE_A_INPUT, "Rate A 1V/oct");
-		configInput(RATE_B_INPUT, "Rate B 1V/oct");
-		configInput(RESET_INPUT, "Reset");
-		configInput(CHAOS_INPUT, "Chaos speed CV");
+		configParam(CHAOS_PARAM, 0.f, 1.f, 0.45f, "Chaos speed")->description = "Pace of the deterministic Lorenz trajectory.";
+		configParam(SLEW_PARAM, 0.f, 1.f, 0.25f, "Chaos slew")->description = "Smooths X and Y before X is sampled by S&H. Up to a 0.2 s time constant.";
+		configSwitch(BIPOLAR_PARAM, 0.f, 1.f, 1.f, "Output range", {"0-10V", "+/-5V"})->description = "Range for A, B, X, Y and S&H. Depth scales A and B around 0 V or 5 V.";
+		configInput(RATE_A_INPUT, "Rate A (1 V/oct)")->description = "CV is limited to ±10 V. Effective rate is capped at 40 Hz.";
+		configInput(RATE_B_INPUT, "Rate B (1 V/oct)")->description = "CV is limited to ±10 V. Effective rate is capped at 40 Hz.";
+		configInput(RESET_INPUT, "Reset LFO phases")->description = "Rising through 2 V sets A to phase 0 and B to a quarter-cycle. Rearms at 0.1 V.";
+		configInput(CHAOS_INPUT, "Chaos speed CV")->description = "10 V adds one full turn to the CHAOS knob position.";
 		configOutput(A_OUTPUT, "LFO A CV");
 		configOutput(B_OUTPUT, "LFO B CV");
 		configOutput(X_OUTPUT, "Chaos X CV");
 		configOutput(Y_OUTPUT, "Chaos Y CV");
-		configOutput(SH_OUTPUT, "Sample and hold CV");
-		configOutput(CLOCK_OUTPUT, "Clock gate");
+		configOutput(SH_OUTPUT, "Sample and hold CV")->description = "Holds the smoothed X value sampled at each A cycle wrap.";
+		configOutput(CLOCK_OUTPUT, "A cycle clock")->description = "A 10 V, 1 ms pulse at each A cycle wrap. Low is 0 V.";
+	}
+
+	void clearState() {
+		phaseA = 0.;
+		phaseB = 0.25;
+		chaos = {};
+		sh = outX = outY = 0.f;
+		clockRemaining = 0.;
+		reset.reset();
+		lights[CLOCK_LIGHT].setBrightness(0.f);
+	}
+
+	void onReset(const ResetEvent& e) override {
+		Module::onReset(e);
+		clearState();
+	}
+
+	void onPortChange(const PortChangeEvent& e) override {
+		if (e.type == Port::INPUT && e.portId == RESET_INPUT && !e.connecting)
+			reset.process(0.f, 0.1f, 2.f);
+	}
+
+	float rate(ParamId param, InputId input) {
+		const float cv = inputs[input].getVoltage();
+		const float octaves = std::isfinite(cv) ? clamp(cv, -10.f, 10.f) : 0.f;
+		return std::min(expHzFromNormalized(params[param].getValue(), kLfoMinHz, kLfoMaxHz)
+			* std::pow(2.f, octaves), kModulatedMaxHz);
 	}
 
 	void process(const ProcessArgs& args) override {
-		if (inputs[RESET_INPUT].isConnected() && reset.process(inputs[RESET_INPUT].getVoltage(), 0.1f, 2.f)) {
-			phaseA = 0.f;
-			phaseB = 0.25f;
+		const float resetVoltage = inputs[RESET_INPUT].isConnected() ? inputs[RESET_INPUT].getVoltage() : 0.f;
+		if (reset.process(resetVoltage, 0.1f, 2.f)) {
+			phaseA = 0.;
+			phaseB = 0.25;
 		}
 
-		// Rates: exponential knob, 1 V/oct CV.
-		const float rateMax = 40.f;
-		const float rateA = clamp(expHzFromNormalized(params[RATE_A_PARAM].getValue(), kLfoMinHz, kLfoMaxHz) * std::pow(2.f, clamp(inputs[RATE_A_INPUT].getVoltage(), -10.f, 10.f)), 0.f, rateMax);
-		const float rateB = clamp(expHzFromNormalized(params[RATE_B_PARAM].getValue(), kLfoMinHz, kLfoMaxHz) * std::pow(2.f, clamp(inputs[RATE_B_INPUT].getVoltage(), -10.f, 10.f)), 0.f, rateMax);
-		const float chaosAmount = clamp(params[CHAOS_PARAM].getValue() + inputs[CHAOS_INPUT].getVoltage() * 0.1f, 0.f, 1.f);
+		const float chaosCv = inputs[CHAOS_INPUT].getVoltage();
+		const float chaosAmount = clamp(params[CHAOS_PARAM].getValue() + (std::isfinite(chaosCv) ? chaosCv * 0.1f : 0.f), 0.f, 1.f);
 		const float slew = clamp(params[SLEW_PARAM].getValue(), 0.f, 1.f);
 
-		const float oldA = phaseA;
-		phaseA += rateA * args.sampleTime;
-		phaseB += rateB * args.sampleTime;
+		// Use the double-precision reciprocal of Rack's sample rate for the oscillator and clock.
+		const double sampleTime = 1. / args.sampleRate;
+		phaseA += static_cast<double>(rate(RATE_A_PARAM, RATE_A_INPUT)) * sampleTime;
+		phaseB += static_cast<double>(rate(RATE_B_PARAM, RATE_B_INPUT)) * sampleTime;
+		const bool clock = phaseA >= 1.;
 		phaseA -= std::floor(phaseA);
 		phaseB -= std::floor(phaseB);
-		const float a = std::sin(2.f * M_PI * phaseA);
-		const float b = std::sin(2.f * M_PI * phaseB + 1.7f * std::sin(2.f * M_PI * phaseA));
+		const double sineA = std::sin(2. * M_PI * phaseA);
+		const float a = static_cast<float>(sineA);
+		const float b = static_cast<float>(std::sin(2. * M_PI * phaseB + 1.7f * sineA));
 
 		// Lorenz attractor, one RK4 step per audio sample. CHAOS sets the speed on a log scale.
 		const double speed = kSpeedMin * std::pow(kSpeedMax / kSpeedMin, static_cast<double>(chaosAmount));
 		const double h = std::min(speed * static_cast<double>(args.sampleTime), lorenz::kMaxStep);
 		lorenz::step(chaos, h);
+		if (!validChaos(chaos))
+			chaos = {};
 		const float targetX = static_cast<float>(std::clamp(chaos.x / kScaleX, -1.0, 1.0));
 		const float targetY = static_cast<float>(std::clamp(chaos.y / kScaleY, -1.0, 1.0));
 		// Slew is a one-pole smoother on the outputs: 0 is unsmoothed, 1 is about 0.2 s.
@@ -91,12 +136,14 @@ struct DualLfoChaos : Module {
 		outX += (targetX - outX) * coef;
 		outY += (targetY - outY) * coef;
 
-		const bool clock = phaseA < oldA;
 		if (clock) {
 			sh = outX;
-			clockPulse.trigger(1e-3f);
+			clockRemaining = kClockSeconds;
 		}
-		const bool clockHigh = clockPulse.process(args.sampleTime);
+		const bool clockHigh = clockRemaining > 0.;
+		// Ignore subtraction residue at sample rates where 1 ms is an integer number of samples.
+		if (clockHigh)
+			clockRemaining = clockRemaining <= sampleTime * (1. + 1e-9) ? 0. : clockRemaining - sampleTime;
 
 		const bool bipolar = params[BIPOLAR_PARAM].getValue() > 0.5f;
 		auto out = [&](float v, float depth) {
@@ -120,28 +167,33 @@ struct DualLfoChaos : Module {
 		json_object_set_new(r, "y", json_real(chaos.y));
 		json_object_set_new(r, "z", json_real(chaos.z));
 		json_object_set_new(r, "sh", json_real(sh));
+		json_object_set_new(r, "outX", json_real(outX));
+		json_object_set_new(r, "outY", json_real(outY));
+		json_object_set_new(r, "clockRemaining", json_real(clockRemaining));
 		return r;
 	}
 
 	void dataFromJson(json_t* r) override {
-		if (json_t* j = json_object_get(r, "phaseA")) phaseA = static_cast<float>(json_number_value(j));
-		if (json_t* j = json_object_get(r, "phaseB")) phaseB = static_cast<float>(json_number_value(j));
-		if (json_t* j = json_object_get(r, "sh")) sh = static_cast<float>(json_number_value(j));
-		// Chaos state: a saved state is only restored when it is a usable Lorenz state. Older patches
-		// stored a 2-D state in [0, 1], which is not on the attractor, so they start fresh.
-		if (json_t* jx = json_object_get(r, "x")) {
-			if (json_t* jy = json_object_get(r, "y")) {
-				if (json_t* jz = json_object_get(r, "z")) {
-					const double x = json_number_value(jx);
-					const double y = json_number_value(jy);
-					const double z = json_number_value(jz);
-					if (std::abs(x) > 1.0 && std::abs(x) < 40.0 && std::abs(y) < 40.0 && z > 0.0 && z < 60.0) {
-						chaos = {x, y, z};
-					}
-				}
-			}
+		clearState();
+		phaseA = readBounded(r, "phaseA", 0., 1., phaseA);
+		phaseB = readBounded(r, "phaseB", 0., 1., phaseB);
+		phaseA -= std::floor(phaseA);
+		phaseB -= std::floor(phaseB);
+		sh = static_cast<float>(readBounded(r, "sh", -1., 1., sh));
+		// The older 2-D chaos state lacks z. Start those patches at the deterministic seed.
+		const LorenzState saved{
+			readBounded(r, "x", -50., 50., NAN),
+			readBounded(r, "y", -60., 60., NAN),
+			readBounded(r, "z", 0., 80., NAN)
+		};
+		if (validChaos(saved)) {
+			chaos = saved;
+			outX = static_cast<float>(readBounded(r, "outX", -1., 1., 0.));
+			outY = static_cast<float>(readBounded(r, "outY", -1., 1., 0.));
 		}
+		clockRemaining = readBounded(r, "clockRemaining", 0., kClockSeconds, 0.);
 	}
+
 };
 
 struct DualLfoChaosWidget : ModuleWidget {

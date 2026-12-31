@@ -81,6 +81,18 @@ void init(Plugin* p) {
 	p->addModel(modelFrameDelay);
 	p->addModel(modelScanSync);
 	p->addModel(modelRaster);
+	p->addModel(modelCoordinateProcessor);
+	p->addModel(modelColorComponents);
+	p->addModel(modelVideoArithmetic);
+	p->addModel(modelMatrixMixer);
+	p->addModel(modelChromaKeyer);
+	p->addModel(modelVideoFilter);
+	p->addModel(modelBandSeparator);
+	p->addModel(modelVideoLogic);
+	p->addModel(modelWaveformSampler);
+	p->addModel(modelTextureGenerator);
+	p->addModel(modelVideoRouter);
+	p->addModel(modelCamera);
 }
 
 // Plugin-wide settings, stored by Rack in settings.json under settings["pluginSettings"]["VideoResearchUnit"].

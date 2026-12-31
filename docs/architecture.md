@@ -2,8 +2,8 @@
 
 ## Names
 
-The plugin is Video Research Unit (VRU), version 2.8.3, with 29 modules (VRU–01 to VRU–29). Version 2.8.3 accelerates rendering across the thread pool, frame stores, Bus Mixer, Ramps, Scope Trace, Focus, Rotator, Feedback and CRT beam layer, and adds fullscreen Display recording controls, layout-aware shortcuts and stutter-free fullscreen recording. Its pictures match 2.8.2 to within rounding. Version 2.8.2 resizes pictures in parallel, keeps Rotator's fold coordinates between frames, gives Wave Shaper a table for float output and draws Keyer in parallel, with no change to any picture. Version 2.8.0 introduces three-dimensional scan geometry and six sweep modes on the Scan Processor. Version 2.7.0 adds synchronized drive, picture steering and beam controls to the Deflection Yoke. Version 2.6.0 changes the bus payload and renderer ownership, parallelizes Focus and Video Oscillator, and adds per-node profiling. Version 2.5.0 adds CV jacks and attenuverters to Vector Osc, CV jacks for every Rotator control, the render speed-ups of "Render speed" in AGENTS.md, Shapes on the graphics card, and fixes to Frame Delay and to the Display's full screen at sleep. Version 2.4.0 adds Scan Sync (VRU–28), Raster (VRU–29), Video Probe's SCAN and the video clock. Version 2.3.0 added these. Video Probe (VRU–26) turns a picture into CV, the first module to do that. The Scan Processor has a LIFT IN bus input. The Octoscillator has five presets. Frame Delay (VRU–27) holds a picture for a number of frames, and a picture can loop back through it. A picture that feeds several modules is drawn once per pass instead of once per module. Display, Syphon Out and Video Probe take their pictures from one shared render service, with two Display menu settings: "Keep video running when hidden" (on by default) and "Render video on its own thread" (off by default). Feedback has a "Fade trails fully to black" setting. The Display menu setting "Full precision between modules" (off by default) passes pictures between modules as floating point and rounds to 8 bits once, where a picture leaves the graph. Three modules take a picture as a modulation input: FM IN on the Video Oscillator, and MOD IN on Ramps, Keyer and Color Lab. The public bus API has version 2, with a float read, a tick, and the native size of a source. The offline tool vru-render-patch draws what a Display in a patch would show, without Rack. It was called RasterLab before
-the private 2.8.0 build. Every module has a catalogue number, VRU–01 to VRU–29, and Rack's module browser shows
+The plugin is Video Research Unit (VRU). Version 2.9.0 has 41 modules, including Camera (VRU–41). Its signed picture processors include Coordinate Processor (VRU–30), Color Components (VRU–31), Video Arithmetic (VRU–32), Matrix Mixer (VRU–33), Chroma Keyer (VRU–34), Video Filter (VRU–35), Band Separator (VRU–36), Video Logic (VRU–37), Waveform Sampler (VRU–38), Texture Generator (VRU–39) and Video Router (VRU–40). Version 2.8.3 accelerates rendering across the thread pool, frame stores, Bus Mixer, Ramps, Scope Trace, Focus, Rotator, Feedback and CRT beam layer, and adds fullscreen Display recording controls, layout-aware shortcuts and stutter-free fullscreen recording. Its pictures match 2.8.2 to within rounding. Version 2.8.2 resizes pictures in parallel, keeps Rotator's fold coordinates between frames, gives Wave Shaper a table for float output and draws Keyer in parallel, with no change to any picture. Version 2.8.0 introduces three-dimensional scan geometry and six sweep modes on the Scan Processor. Version 2.7.0 adds synchronized drive, picture steering and beam controls to the Deflection Yoke. Version 2.6.0 changes the bus payload and renderer ownership, parallelizes Focus and Video Oscillator, and adds per-node profiling. Version 2.5.0 adds CV jacks and attenuverters to Vector Osc, CV jacks for every Rotator control, the render speed-ups of "Render speed" in AGENTS.md, Shapes on the graphics card, and fixes to Frame Delay and to the Display's full screen at sleep. Version 2.4.0 adds Scan Sync (VRU–28), Raster (VRU–29), Video Probe's SCAN and the video clock. Version 2.3.0 added these. Video Probe (VRU–26) turns a picture into CV, the first module to do that. The Scan Processor has a LIFT IN bus input. The Octoscillator has five presets. Frame Delay (VRU–27) holds a picture for a number of frames, and a picture can loop back through it. A picture that feeds several modules is drawn once per pass instead of once per module. Display, Syphon Out and Video Probe take their pictures from one shared render service, with two Display menu settings: "Keep video running when hidden" (on by default) and "Render video on its own thread" (off by default). Feedback has a "Fade trails fully to black" setting. The Display menu setting "Full precision between modules" (off by default) passes pictures between modules as floating point and rounds to 8 bits once, where a picture leaves the graph. Three modules take a picture as a modulation input: FM IN on the Video Oscillator, and MOD IN on Ramps, Keyer and Color Lab. The public bus API has version 2, with a float read, a tick, and the native size of a source. The offline tool vru-render-patch draws what a Display in a patch would show, without Rack. It was called RasterLab before
+the private 2.8.0 build. Each module has a catalogue number. Rack's module browser shows
 `VRU–01 Deflection Yoke`. The table is in `AGENTS.md`. The plugin slug is `VideoResearchUnit`. Version 2.1.0 renamed two module slugs, Wobbulator to DeflectionYoke and RuttEtra to ScanProcessor; `scripts/migrate-slug.py` migrates patches saved with 2.0.0.
 
 This document names modules by their Rack names. The code names are `DeflectionYoke` for VRU–01 Deflection
@@ -47,9 +47,10 @@ The intended production model is:
 3. The render thread owns video textures and framebuffers.
 4. The Rack UI preview samples a downscaled texture or shared preview frame.
 
-The prototype currently renders a display frame in the UI draw path. `Syphon In`
-and `Syphon Out` also do their frame copy/upload work from tiny Rack
-`OpenGlWidget` children so the audio thread remains limited to bus-token state.
+Syphon In and Syphon Out use small Rack `OpenGlWidget` children so the audio
+thread stays limited to bus-token state. Syphon In captures from the UI step
+when **Keep video running when hidden** is enabled and from the draw path
+otherwise. Syphon Out uploads its picture from the draw path.
 
 ## Syphon plan
 
@@ -63,8 +64,8 @@ The macOS implementation should use Syphon for inter-app texture sharing.
 - Bridge: `src/syphon_bridge_mac.mm` talks to a vendored, prefixed copy of
   Syphon-Framework (`Frameworks/RLSyphon.framework`). The plugin links it through
   `@rpath` with an `@loader_path/Frameworks` rpath. See `docs/syphon.md`.
-- Camera capture should not be a v1 dependency inside Rack because macOS camera
-  permission strings live in the host app bundle, not in a Rack plugin.
+- Camera receives its frames through the same bridge. `VRU Camera.app` owns device
+  discovery, permission and capture. See [Camera](#camera-vru41).
 
 ## Video bus plan
 
@@ -85,11 +86,17 @@ generic Rack modules should not be expected to process those token voltages.
 
 ## 1V CV bridge
 
-`1V CV Out` is a voltage-scaling utility, not a video-bus processor. It emits
-ordinary Rack CV in one-volt video-synth ranges so users can route signals through
-VCV Rack's Audio module to DC-coupled hardware outputs such as Expert Sleepers
-interfaces. It must not be described as full video-rate RGB output; audio/CV
-interfaces do not provide the MHz bandwidth expected by patchable video.
+`1V CV Out` emits eight mono Rack CV signals for routing through Rack's Audio module to
+DC-coupled hardware outputs. Each lane uses input channel zero, or 0 V on an open jack,
+and applies sign inversion and level before adding its ±1 V offset. The shared range
+limits both the target and the slew state. The one-pole slew uses double-precision state
+and an exponential coefficient based on the sample time.
+
+SAFE Mute takes precedence over CAL. Both bypass lane processing and write their voltage
+directly to every lane's slew state. CAL supplies fixed Rack voltage references for
+checking downstream gain and offset by measurement at the hardware jack. The physical
+voltage depends on the interface and its settings. The bridge carries audio-rate CV.
+Full video-rate RGB requires the MHz bandwidth of a video signal path.
 
 ## Display panel
 
@@ -99,8 +106,8 @@ interfaces do not provide the MHz bandwidth expected by patchable video.
   - 16 and 20 HP: `A B C SEL THRU L R` on the strip row, `p = (bezel half-width - 4.6) / 3`, which puts the THRU plate's outer edge (the R jack's, on the right) near the bezel: 11.35 mm at 16 HP, 14.73 mm at 20 HP. SHOT and REC move to the row above (y 108.6). (At 20 HP they used to share the strip row; nine items there would be 9.2 mm apart, closer than a jack is wide.)
   - 12 HP: only `A B C SEL THRU` fit the strip (`p = (bezel half-width - 4.6) / 2 = 11.94 mm`). SHOT and REC are on the row above and L and R on a third row above that (y 99.0, x 7 mm either side of the centre, the letter on the outer side of each jack), where the small picture leaves room.
 - Panel width is chosen from the context menu and saved as `panelHp` in patch JSON: 12, 16, 20, 24 or 30 HP. The default is 30 HP, the narrowest whole HP at which the full-height 4:3 screen fits with at least 3 mm side margins (152.4 mm). On narrower panels the screen is width-limited and centred vertically, so there is equal space above and below. Saved widths that are no longer offered (for example 32 or 48) load at the nearest choice.
-- The render size is 4:3. Rows = on-screen height in device pixels (zoom times the larger of pixelRatio and windowRatio), clamped to 480..1080; width = rows x 4/3, capped at 2048. At 2x on the default panel that is 837 x 628 (screen 106.3 mm tall at 75 px/in).
-- Ports: A, B and C take video bus tokens. L and R take audio for REC only. THRU repeats the selected input voltage, so a Display can sit mid-chain. When the selected input is unpatched, THRU outputs 0 V. The checks are `testDisplayInputs()` and `testThruVoltage()` in `tests/bus_test.cpp`.
+- The render size is 4:3. Rows = on-screen height in device pixels (zoom times the larger of pixelRatio and windowRatio), clamped between 480 and the Display's selected picture size (540, 720 or 1080 lines); width = rows x 4/3, capped at 2048. At 2x on the default panel that is 837 x 628 (screen 106.3 mm tall at 75 px/in).
+- Ports: A, B and C take video bus tokens. L and R take audio for REC only. The screen reads channel 1, and THRU forwards all channels of the selected input, including in bypass. An open input sends 0 V on THRU, including when open A previews bus 1. The Display module test exercises selection and polyphonic THRU.
 - Existing param, port and light IDs are unchanged. A is input 0, the former `VIDEO_BUS_INPUT`, now `BUS_A_INPUT`. `BUS_B_INPUT` and `BUS_C_INPUT`, `SEL_PARAM`, and the consecutive green/red pairs `SEL_A_LIGHT` / `SEL_A_LIGHT_RED`, `SEL_B_LIGHT` / `SEL_B_LIGHT_RED`, `SEL_C_LIGHT` / `SEL_C_LIGHT_RED` are appended before their respective `*_LEN`. `SIGNAL_LIGHT` keeps its retired ID, with no widget or updates. `AUDIO_L_INPUT` and `AUDIO_R_INPUT` were appended after `BUS_C_INPUT` (ids 3 and 4), so cables in saved patches keep their ids. Their tooltips read "Audio left" and "Audio right, record only".
 - SEL cycles A, B, C, A on the audio thread, so THRU follows in the same step. The selected input light is green when its bus is active and red when there is no video; unselected lights are off. Unpatched A still reads bus 1; unpatched B or C reads no bus and shows NO VIDEO. Since 2.1.0 a read that the writer kept interrupting (the Video Player republishes its picture every audio sample) does not count as an empty bus: the Display holds its last picture for that frame, and only a real clear shows NO VIDEO at once. Patch JSON saves `selectedInput` as 0, 1 or 2; missing or invalid values load as A. The Input submenu beside Panel width also selects A, B or C. The pure rules live in `src/display_select.hpp`.
 - The widget box is sized in Rack grid units: `Vec(hp * RACK_GRID_WIDTH, RACK_GRID_HEIGHT)`. Never size a ModuleWidget from millimetres. Rack's `RackWidget::addModule` throws unless the height is exactly 380 px, and the uncaught throw aborts Rack. `mm2px(128.5 mm)` is 379.43 px, and that crashed Rack on every Display added from the module browser (2026-11-07). Loading a patch skips the check, so saved patches hid the bug.
@@ -111,7 +118,7 @@ interfaces do not provide the MHz bandwidth expected by patchable video.
 - **No dialog on any button press, ever.** Names are automatic: `vru-YYYY-MM-DD_HH-MM-SS.png` / `.mov` (local time), with `-2`, `-3`, ... added when the name exists. Files are created exclusively, so nothing is overwritten.
 - Folder: `~/Pictures/Video Research Unit` by default (`~/Pictures/RasterLab` before 2.8.0; files saved there stay where they are), created on the first save. It is deliberately not Desktop, Documents or Downloads, where macOS asks for permission. It is also used when the chosen folder no longer exists. The right-click menu is the only place a folder picker opens ("Choose folder...", `osdialog_file(OSDIALOG_OPEN_DIR, ...)` from the menu action on the UI thread); it also has "Show folder" and "Use default folder". The chosen folder is saved per module (`captureFolder` in `dataToJson`) and as the default for new Displays (`settingsToJson` / `settingsFromJson` in `src/plugin.cpp`), so it lasts across patches and restarts.
 - Failures show no dialog: a `WARN` line in the Rack log, and the SHOT light flashes red (REC: its light flickers red and the badge reads "REC FAILED" for 4 s) instead of the normal blink.
-- Indicator: the REC light breathes while recording, and a small "REC" badge sits at the top left of the screen. Since 2.1.0 the REC light's tooltip reads "Recording 0:42" (h:mm:ss from an hour) while a recording runs, "Not recording" when idle and "Recording failed: <why>" after a failed one; the SHOT light's reads "Screenshot ready", "Screenshot saved" or "Screenshot failed: <why>". The badge is drawn with NanoVG after the picture has been read back, so it is never in a screenshot or a movie.
+- Indicator: the REC light breathes while recording, and a small "REC" badge sits at the top left of the screen. Since 2.1.0 the REC light's tooltip reads "Recording 0:42" (h:mm:ss from an hour) while a recording runs, "Not recording" when idle and "Recording failed: <why>" after a failed one; the SHOT light's reads "Screenshot ready", "Saving screenshot", "Screenshot saved" or "Screenshot failed: <why>". The white blink and saved status begin once a worker reports a successful PNG write. The badge is drawn with NanoVG after the picture has been read back, so it is never in a screenshot or a movie.
 - Button positions (mm from the panel's left edge). Each light is centred on its button. The SHOT label is right-aligned 4.45 mm left of the SHOT button and the REC label is left-aligned 4.45 mm right of the REC button, both in `LABEL_MM` text. Below 24 HP there is no room beside the jacks, so the pair sits in its own row above the strip (y 108.6); from 24 HP it sits on the strip row (y 119.8), one each side of the A / B / C / SEL / THRU / L / R group, four pitches from the panel centre with each label's outer edge on the bezel. Jack and button x, with the audio jacks:
 
   | HP | SHOT x | REC x | SHOT/REC y | A x | SEL x | THRU x | L x | R x | L/R y |
@@ -127,20 +134,20 @@ interfaces do not provide the MHz bandwidth expected by patchable video.
 ### Audio for REC
 
 - Two jacks, L (`AUDIO_L_INPUT`) and R (`AUDIO_R_INPUT`), feed REC and nothing else. They do not change the picture, THRU or Syphon.
-- A recording gets a stereo audio track if a cable is in L or R **at the moment the first frame is taken**. Both patched: L and R. Only L: L on both channels. Only R: R on both. Neither: no audio track, the movie is the same as before (`routeAudio()` in `src/audio_ring.hpp`). A cable pulled during a recording gives silence on its channel(s) (the mapping is applied per sample, so L alone then becomes L on both only if it is the one still patched). A cable added after the recording started is ignored for that movie.
+- A recording gets a stereo audio track if a cable is in L or R **at the moment the first frame is taken**. Both patched: L and R. Only L: L on both channels. Only R: R on both. Neither: no audio track, the movie is the same as before (`routeAudio()` in `src/audio_ring.hpp`). A take with audio applies the same routing to the currently patched jacks at each sample, including cables added during the take. Opening both inputs sends silence to both channels. A video-only take stays video-only.
 - Level: Rack's +-5 V is +-1.0 full scale (`voltsToSample`, volts x 0.2). Beyond that the sample is clipped hard at +-1.0 (no soft clip). A NaN becomes silence. A polyphonic cable is summed.
 - Format: AAC, 192 kbit/s stereo, in the QuickTime `.mov`, the format the container and every player handle cleanly. The sample rate is the engine rate when the recording starts (8 to 96 kHz as it is). AAC stops at 96 kHz, so a faster engine is written at 48 kHz (44.1 kHz for 44.1 kHz multiples) and AVFoundation converts the rate. If this Mac refused AAC, the track would be 16-bit PCM instead (`audioSettingsFor` in `src/display_recorder_mac.mm`); it has not been needed.
 - Real time: `process()` never locks, allocates or does I/O. Each call stores which jacks are patched and the engine rate in atomics and, only while a recording with sound runs, pushes one stereo frame into `display_recorder::AudioRing` (`src/audio_ring.hpp`), a single-producer single-consumer ring of 2^17 frames (2.7 s at 48 kHz, 1 MB), allocated on the UI thread for each take. On stop the UI disconnects the producer before asking the worker to finish. Each worker drains its own ring, including when the next take has already started. A full ring counts dropped frames.
 - Sync: the first picture and first recorded sample start at time zero. Samples queued while the encoder opens count toward the audio clock. Picture number n is written when that count reaches n / 30 s and carries that time as its stamp, so sound and picture are always on the same timeline and cannot drift apart over a long recording. Audio is written contiguously (each chunk starts where the last ended). The movie is never shorter than its audio. The remaining error is the audio thread's lead over the screen, up to one audio buffer.
   - Overflow (the worker stalled for more than 2.7 s): the lost frames are replaced by silence of the same length, placed after what was queued, and counted in `SessionStats::audioDropped`.
-  - Engine paused (or the Display bypassed): no samples arrive, so the clock stands still and the movie pauses with it; pictures are not written. When the engine runs again the movie goes on from the same point.
-  - Engine sample rate changed during the recording (Rack's audio settings): the recording **stops** at that point. The file is closed and complete, the Display logs a warning, and REC lights off. Pressing REC again starts a new movie at the new rate.
+  - Engine paused: no samples arrive, so the elapsed timer and the movie pause at the same point. The Display still reads the current input and records its audio in bypass.
+  - Engine sample rate changed during the recording (Rack's audio settings): the producer stops accepting samples for the take at the first sample with a different rate, even if the original rate returns before the worker checks. The worker drains the original-rate audio and closes the file, the Display logs a warning, and REC lights off. Pressing REC again starts a new movie at the new rate.
   - A recording without audio keeps the old wall-clock timeline.
-- Syphon carries pictures only; it has no audio channel and Syphon Out is unchanged. To get sound with a Syphon picture, send Rack's audio out through the audio interface or a loopback device and capture that in the receiving app.
+- Syphon carries pictures only. To get sound with a Syphon picture, send Rack's audio out through the audio interface or a loopback device and capture that in the receiving app.
 - The recorder handoff test covers pending encoder startup and overlapping takes under ThreadSanitizer.
 - Tests (`tests/display_capture_smoke.mm`): the voltage scaling and clipping, routing, the ring (order, wraparound, overflow count); then real movies: a 440 Hz sine on L and a 1000 Hz sine at half the level on R for 2 s at 48 kHz, read back with AVAssetReader as one two-channel AAC track whose duration is within one picture of the audio and whose channels differ as fed; the same at 44.1 kHz and at 192 kHz; a pause in the middle; a sample rate change in the middle; and a recording with nothing patched, which has no audio track.
 
-- Threading: for capture, `process()` only counts SHOT and REC presses. The UI thread acts on them and reads the picture back in `draw()`, right after the renderer returns its CPU RGBA buffer; the only work there is one memory copy. PNG encoding and the file write run on `display_capture::ShotWriter`'s thread (at most 3 queued; a press beyond that gets the red cue). A recording is a `display_recorder::Session` with its own worker thread, fed through a small mailbox (newest frame wins), so the UI thread never waits for the encoder or the disk. A bypassed Display ignores the buttons because Rack does not call its `process()`. A Display that is not being drawn (off screen) cannot capture; the press fails with the red cue after 1 s.
+- Threading: `process()` counts panel SHOT and REC presses and the UI thread takes pictures from the render service. With hidden or threaded rendering enabled, this happens in the widget's `step()`, including off screen. With both settings off, it happens in `draw()`. An invalid selected bus fails immediately. PNG writes run on the `display_capture::ShotWriter` worker, with up to three jobs queued. A recording is a `display_recorder::Session` with its own worker and a mailbox that keeps the newest picture. Threaded rendering also feeds an active recorder directly from the render thread. An invalid request drops the owner's old render registration so the old bus stops feeding that recorder.
 - PNG: `stb_image_write.h` (v0.92) from the Rack SDK's `dep/include`, included only in `src/display_png.cpp`, inside an anonymous namespace, with its extern declarations switched off. Only `stbi_write_png_to_mem()` is used, under a mutex; the file is written by our own code.
 - Video: `src/display_recorder_mac.mm` uses AVFoundation (`AVAssetWriter` plus a pixel buffer adaptor): H.264 (High profile, BT.709) in a QuickTime `.mov`. Other platforms build `src/display_recorder_stub.cpp`, where REC reports "unavailable". Frames go on a 30 fps timeline. With sound, time zero is the first captured sample and picture. Video-only takes start when the encoder opens. Each tick writes the newest frame or repeats the previous one when the picture is static. If the encoder falls behind, the missed ticks are skipped and the earlier frame stays on screen longer; nothing blocks. The size is fixed by the first frame (rounded down to even). A later frame of another size is scaled to it (cropped when exactly one pixel larger).
 - The file is closed on the second REC press, when the module is deleted, when the patch closes and when Rack quits (`~Display()` waits up to 15 s). Recording state is never saved in a patch, so loading one never starts a recording. A Rack crash during a recording leaves an unplayable file. The recorded movie is not affected by the Syphon and screen paths.
@@ -221,11 +228,11 @@ This section describes the bus as it is after the stage 1 correctness pass. Code
 
 ### Per-instance bus ids
 
-- Each module instance with a video output owns one bus id in `1..64`
+- Each module instance with a video output owns a primary bus id in `1..64`
   (`kVideoBusCount`). `VideoBusOwner` claims it in the constructor and releases
   it in the destructor (which also clears the bus).
-- The lowest free id is taken first. Bus 1 is therefore normally the first
-  video module created in a patch.
+- The lowest free id is taken first for a primary bus. Bus 1 is therefore normally the first
+  video module created in a patch. A patched extra output can claim a tap from the high end of the same pool.
 - The output cable carries the id as its voltage (id 3 = 3 V). Consumers convert
   voltage back with `videoBusIdFromVoltage()`. Anything that is not an integer
   id from 1 to 64 (0 V, NaN, above 64) means "no bus".
@@ -244,7 +251,7 @@ This section describes the bus as it is after the stage 1 correctness pass. Code
 
 - An unpatched processor input reads bus 1 (legacy default). This is kept on
   purpose. Whichever module holds bus 1 is the default source.
-- An unpatched Bus Mixer B or MAT BUS input means "absent", not bus 1.
+- Open Bus Mixer B and MAT BUS inputs are absent. Open inputs on the signal processors use the defaults described in "Signal layer".
 
 ### Snapshot publishing
 
@@ -253,7 +260,7 @@ This section describes the bus as it is after the stage 1 correctness pass. Code
   within a default `VideoBusNode`. The length comes from the tag and is bounded even during a
   concurrent write. A reader checks the sequence before interpreting any field. A changed or
   odd sequence retries. The service holds the last good picture after repeated contention.
-- The audio writer takes no locks and allocates no memory. Keep each control block trivially
+- Publishing a node takes no locks and allocates no memory. Bus reservation retries from the audio callback use the existing nonblocking try-lock. Keep each control block trivially
   copyable and `VideoBusNode` standard-layout. Register new node types in `src/video_bus.cpp`.
 
 ### Renderer recursion
@@ -357,9 +364,11 @@ This section describes the bus as it is after the stage 1 correctness pass. Code
   newest picture of the registered bus that the consumer has not taken (a stamp
   per render says which), once: Video Probe analyses it and publishes its frame
   to the audio thread from there, and Display passes it to SHOT and REC, so
-  both work with the module scrolled out of view. Syphon Out only registers; its
-  GL upload and Syphon publish stay in `drawFramebuffer()`, so nothing is
-  published while it is hidden. Cost: when no `frame()` call was made in the
+  both work with the module scrolled out of view. Syphon Out uploads and
+  publishes in `drawFramebuffer()`. If Rack skips that draw, Syphon clients
+  keep the last picture while the server remains active. Publish Off, bypass
+  and confirmed signal loss withdraw the server from the UI step even without
+  a draw. When no `frame()` call was made in the
   tick that closes, hidden renders run at most 30 times a second
   (`kHiddenMaxHz`, measured with the steady clock, or a test's time source;
   a small slack keeps a 60 Hz UI at every other tick). When any consumer was
@@ -470,22 +479,26 @@ This section describes the bus as it is after the stage 1 correctness pass. Code
 
 ### Freeze Frame
 
-- Each Freeze Frame owns a slot in the freeze store, allocated in the
-  constructor and released in the destructor.
-- Captures are latched on `captureCounter`. A frame is stored only when the
-  counter is non-zero and differs from the last counter the slot handled. The
-  module bumps the counter on a trigger edge and on each strobe period.
-- CLEAR (while held) empties the slot and records the current counter as
-  handled, so the cleared capture is not taken again. A new trigger captures
-  again.
-- Output: `hold * blend` crossfades live (0) into the frozen frame (1). With no
-  capture yet, or hold 0, the live frame passes through.
-- `captureCounter` is not saved in patch JSON. A loaded patch starts with no
-  capture.
-- Limitation: the store is shared by all renderers (Display and Syphon Out). The
-  frame is stored at the size of the renderer that captured first. Another
-  renderer at a different size resamples it. Moving captures to the
-  full-resolution producer is future work.
+- Each Freeze Frame claims a store slot atomically and retries if the store is
+  full. Its destructor releases the slot. A generation identifies both the
+  allocation and the current capture state.
+- A TRIG edge or elapsed strobe period requests a capture while the source is
+  active. The first renderer to commit the request stores that render's input
+  at its dimensions. Every reader shares the same stored picture. A reader
+  at another size resamples it, including when a Video Probe render at
+  320 × 240 provided the stored picture.
+- CLEAR advances the generation on the audio thread and blocks requests while
+  held. The renderer checks the generation when reading and before committing
+  a capture, so old requests cannot restore a cleared picture or overwrite a
+  reused slot. Within a generation, capture counters increase and an old
+  render cannot replace a newer capture. Copying and releasing picture storage
+  happen off the audio thread.
+- Output crossfades live and frozen by `hold * blend`. An empty store passes the
+  live input through. A missing source leaves the output bus empty. An explicit
+  self patch reaches the renderer's cycle check, and a patched but inactive
+  source preserves a routing hint for starting a delayed return.
+- Capture state and strobe phase are transient. Initialize and loading reset
+  them. Patch data saves the output bus preference.
 
 ### Frame ring
 
@@ -498,17 +511,23 @@ at age 0 (newest), 1 (previous), and so on. `frameRingCount()` reports the count
 `frameRingIsStored()` checks the newest counter. `frameRingClear()` handles each
 clear counter once, emptying history until the next push.
 
-The frame-counter guard makes the first writer for a tick win. Each entry keeps
-its own width and height; another renderer resamples that stored picture rather
-than choosing a new size for the same tick. Later ticks may be stored at another
-size. Entries reuse their pixel vectors, and each slot has its own mutex so
-unrelated modules do not wait on one shared lock.
+The frame-counter guard rejects older writes. Feedback keeps its first writer
+for each tick because readers can show that tick's stored picture immediately.
+Each entry keeps its own width and height. Readers resample it as needed, and
+each slot has its own mutex.
+
+Frame Delay keeps the successful writer with the largest pixel area on a given
+tick, with equal areas going to the first writer. Thread mode draws the largest
+sizes first, so smaller previews can usually skip writing. UI-driven rendering
+can write a smaller picture provisionally, then replace it in the same entry
+when a larger picture finishes. A loop reads an earlier audio tick in either
+mode. Readers retain shared ownership of any borrowed planes for the pass.
 
 Each stored frame costs width x height x 4 bytes: about 6.2 MB at 1440 x 1080,
 about 373 MB for 60 frames at that size, and about 2.8 MB at 960 x 720.
 Push/read/clear run on renderer (UI) threads under the slot mutex. Allocation,
-release and capacity changes run on the construction/UI thread. None of this
-API runs in `process()`.
+release and capacity changes run off the audio thread. Frame Delay retries a
+missing slot from `process()` using a bounded try-lock scan without allocation.
 
 ### Rotator
 
@@ -540,44 +559,51 @@ Feedback owns a frame ring with capacity 1. Each pass inverse-maps the previous
 output through zoom (0.5..2, default 1), rotation (-0.5..0.5 turns), X/Y offsets
 (-0.5..0.5 frame fractions), and Clamp, Wrap or Black edges (default Clamp).
 The reusable header `src/inverse_map.hpp` computes the source position. Positive
-rotation is counter-clockwise on screen. Hue rotates RGB per pass (-0.5..0.5
+rotation is counter-clockwise on screen. Feedback uses exact sine and cosine at quarter and half
+turns so a pixel on the boundary remains inside a BLACK edge. Hue rotates RGB per pass (-0.5..0.5
 turns, default 0); the renderer builds its hue matrix once per frame.
 
 ADD clamps input + gain x feedback. BLEND crossfades input and feedback with
 gain capped at 1. Gain ranges 0..1.2, default 0.9; ADD is the default mode.
-KEY (0..1, default 0) smoothly removes feedback below its luma threshold, with
-a 0.1 transition below that threshold. At 0 it keeps everything. With no
+KEY (0..1, default 0) scales the history after the hue shift by a smoothstep from
+max(0, key - 0.1) to key. At or below 0.001 the key is off. With no
 previous frame, either mode starts from the input. CLEAR, a rising trigger or
 button press, increments a counter; each event clears once and lights red for
-0.2 seconds. All seven knobs have CV inputs adding voltage x 0.1 to the knob
-value (ZOOM uses an exponent -1..1 and displays its factor).
+0.2 seconds. Initialize increments the same counter and reenables the fade option. Each CV jack
+adds voltage x 0.1 to its knob value. ZOOM uses an exponent from -1 to 1 and displays its factor.
 
 `process()` publishes controls and a 60 Hz counter based on elapsed sample time;
 it allocates no frames and takes no ring locks. Only rendered ticks produce a
 step; skipped ticks are not replayed. Two renderers at the same tick see the
 same stored step, with the second resampling if its size differs. Frame copy
 and feedback computation run in the renderer. The slot and counters are not
-saved in patch JSON; a loaded patch starts with empty history.
+saved in patch JSON; a loaded patch starts with empty history. SIG follows the active input bus. A source
+dropout clears the output bus while retaining the history. When the source returns the next rendered
+tick can use the retained picture. An unpatched input reads bus 1, and an input that resolves to this
+module's own bus is silent.
 
-The history is the 8-bit output, so a trail with gain g below 1 and no input meets round(g x n) = n at about
+With byte history, a trail with gain g below 1 and no input meets round(g x n) = n at about
 n = 0.5 / (1 - g) and stops falling there: grey 10 at 0.95, 25 at 0.98, 50 at 0.99. The module option
 "Fade trails fully to black" (`FeedbackParams::fadeToBlack`, JSON key `fadeTrailsToBlack`) fixes this. With it
 on, `renderFeedbackFrame` also keeps a float32 RGBA plane (0..255 units, `FrameRingFrame::rgbaF`, written by
-`frameRingPushFloat`) in the module's ring slot. It reads the previous frame from that plane, computes the same
+`frameRingPushFloatSwap`) in the module's ring slot. It reads the previous frame from that plane, computes the same
 expression as before without rounding the resampled or interpolated history, stores the clamped unrounded result,
 and makes its 8-bit output by the same final rule (clamp to 0..1, x 255, + 0.5, truncate). A stored level under
 1/1024 of a grey level is stored as 0, so a trail ends at exact zero and cannot become a denormal. At gains
 0.95, 0.98 and 0.99 the 8-bit picture is black after 123, 310 and 622 ticks and the float history is zero after
 245, 619 and 1243 ticks. A different-size renderer resamples the float plane (`resampleIntoF`) when it takes the
-step; one that only reads the stored step resamples the 8-bit plane, which is the output. Frame Delay and Freeze
-Frame never touch the float plane. It costs width x height x 16 bytes per module while on (4.7 MiB at 640 x 480,
-23.7 MiB at 1440 x 1080), is freed at the next store after the option is switched off, on CLEAR and when the
-module is removed. A frame stored without a float plane (the option was just switched on) is read as its 8-bit
+step; one that only reads the stored step resamples the 8-bit plane in an 8-bit pass. With "Full precision
+between modules" on, Feedback always computes and stores a float-only picture. The local option adds
+a float plane of width x height x 16 bytes (4.7 MiB at 640 x 480, 23.7 MiB at 1440 x 1080) alongside
+the byte plane when full precision is off. Clearing the ring, deleting the module, or replacing its
+history with a byte-only picture drops the module's references. Renderers may still hold a shared
+picture, and a small common pool retains released storage for reuse. Ring handles include the slot's
+generation so work from an old render snapshot cannot read or write a new module's pictures.
+A frame stored without a float plane (the option was just switched on) is read as its 8-bit
 picture. For the first four ticks after a bright frame the on and off pictures differ by at most one level.
 
 The option is on for a new module and after Initialize. `Feedback::fromJson` turns it off before loading, and
-`dataFromJson` turns it on only when the key is true, so every patch saved before the option loads with it off and
-draws byte for byte as before. A preset or patch whose data lacks the key also turns it off; a preset cannot be
+`dataFromJson` turns it on only when the key is true, so patches saved before the option keep byte history when the global precision setting is off. A preset or patch whose data lacks the key also turns it off; a preset cannot be
 told from a patch at that point. `vru-render-patch` reads a saved Feedback with no data object as off as well.
 
 ### Frame Delay (VRU–27)
@@ -594,20 +620,18 @@ CV 1; output BUS 0; light SIG 0. 7 HP (the smallest the header fits, as the Syph
 - **The source still has to be drawn every tick.** The first time a pass reaches a delay it queues a job (bus,
   source, params; once per pass per delay, `delayQueued`). After a root has rendered, `drawDelaySources()` works
   through the queue: for each job it clears the ring if the clear count changed, skips the job if the ring already
-  holds this tick's picture, otherwise takes the source from the pass's memo if the pass has drawn it (a root is kept
-  as a tap for this; `renderBus` keeps its root only when a delay was met) or draws it with `renderNode` at depth 0,
-  and pushes the result. A drawn source may reach other delays, which join the queue, so the loop runs until it is
+  holds this tick's picture at the same or a larger area, otherwise takes the source from the pass's memo if the pass has drawn it (a root is kept
+  as a tap for this; `renderBus` keeps its root only when a delay was met) or draws it at depth 0 and pushes the result. Signed sources use `renderSignal` at that root depth.
+  Ordinary sources use `renderNode`. A drawn source may reach other delays, which join the queue, so the loop runs until it is
   empty. A bus is queued once, so it ends within `kVideoBusCount` jobs. The source subtree counts its own depth from
   0; the delay is not a level. Done once per root, it works the same for `renderBus`, `renderBusInPass` and the
   service's passes, whichever Display, Syphon Out, Video Probe or API read started them. A source that fails to
   draw (a zero-delay loop inside it, or too deep) stores nothing and does not change the root's own status; the
   delay then keeps showing older pictures, or black.
-- **FRAMES made longer.** The ring keeps only the pictures the current FRAMES needs (`frames + 1`). When FRAMES goes
-  up while the delay runs, as CV on FRAMES does, no stored picture is that old yet. The leaf then shows the oldest
-  picture it has, which is the one that was on screen, until that picture is old enough (`frameRingReadDelayed`): a
-  freeze of as many ticks as the delay grew by. Before this it went black for those ticks, which showed as blanking
-  in a patch that steps FRAMES with a random voltage. Black is still what it shows before its first picture: at the
-  start and after a reset. FRAMES made shorter takes effect at once, and drops the pictures no longer needed.
+- **Changing FRAMES.** The ring keeps `frames + 1` pictures. Increasing FRAMES holds the last picture shown
+  until a newer picture reaches the requested age. With skipped render ticks, an older picture can be available
+  immediately, but displaying it would jump backward. Shortening FRAMES lets the picture advance as soon as the
+  requested age allows and drops excess history.
 - **The clock.** The delay is counted by the same counter Feedback uses: `process()` adds `args.sampleTime` and
   steps `frameCounter` every 1/60 s of audio time. Not the service tick (a UI frame): that one is 60 Hz only when
   Rack draws at 60 Hz, runs at 30 Hz for hidden pictures, does not exist for the API (every read is its own tick)
@@ -615,37 +639,63 @@ CV 1; output BUS 0; light SIG 0. 7 HP (the smallest the header fits, as the Syph
   `vru-render-patch`, so all of them see one delayed picture and one store per tick. Its cost is that the delay is
   in time, not in screen frames: when the screen draws slower than 60 a second, counts are skipped, and when it
   draws faster, two draws share a count.
-- **One store per tick.** `frameRingPush` is first-writer-wins for a count, and the job is skipped when
-  `frameRingIsStored` for that count, so two consumers, two sizes, two renderers and an API read together store
-  once. The ring's capacity is set to FRAMES + 1 by the renderer.
-- **Reading.** `frameRingReadAtLeastAge(slot, count, FRAMES)` gives the newest stored picture whose count is at least
-  FRAMES ticks older than this tick's count (modulo the 2^30 wrap), so skipped counts fall back to an older picture
-  and a repeated count gives the same picture. Nothing that old: black (alpha 255), not NO VIDEO, so a loop can start
-  from nothing. Raising FRAMES while running shows black for the extra ticks; lowering it is immediate.
-- **Size.** A stored picture keeps the size of the renderer that stored it first in that tick (first writer wins,
-  as Feedback). A consumer at another size resamples it bilinearly (`resampleInto`), so a smaller Display sees the
-  larger one's picture scaled down. If two sizes alternate in storing, the pictures alternate in sharpness; this is
-  a known limit.
-- **No source.** When the input bus is not active (or is the module's own bus), the module clears its bus, as
-  Feedback: downstream shows NO VIDEO, and the ring keeps its pictures, which come back when the source does.
-  An unpatched input reads bus 1, as for every processor.
-- **Reset.** `onReset` changes `clearCounter`; the renderer clears the ring once per count. A new patch has new
-  modules and empty rings. The ring is not saved in the patch.
-- **Memory.** Up to 31 pictures of the stored size per delay (6.2 MB each at 1440 x 1080).
+- **One entry per tick.** The writer checks the reset count, tick and area again when committing.
+  A larger same-tick write replaces the head without evicting another tick. The displaced frame stops
+  counting against the float budget, except while it is the held picture.
+- **Reading.** The delay reads the newest stored picture at least FRAMES ticks old, using the 2^30 counter wrap.
+  It holds the last picture served when the age lookup would otherwise go backward. The output starts black
+  (alpha 255) before the first eligible picture, so a feedback loop can start from nothing.
+- **Size.** The largest pixel area written in a tick supplies that tick's history, including for signed
+  signals. A reader at another size resamples bilinearly. In either render mode a small preview cannot
+  displace a larger Display's history for the same tick. Two limits remain: in UI-driven mode each size
+  starts its own pass and reads the audio counter live, so if the counter advances between a preview and
+  the Display the smaller picture can stay as that tick's history, and a larger reader that draws only on
+  some ticks makes the stored size alternate; and a loop that also contains a Feedback module still depends
+  on draw order, because Feedback keeps its first writer (it shows its current tick).
+- **No source.** When the input bus is inactive or is the module's own bus, the delay publishes no picture and
+  keeps its history. An unpatched input reads bus 1. If the bus or frame store is exhausted, SIG stays off while
+  the module periodically retries the missing resource.
+- **Cold returns.** With a live B, Bus Mixer can start an explicitly patched return to A through a chain of
+  processors that publish their main input as a routing hint. The chain must reach the mixer and include at least
+  one Frame Delay. Inactive hints remain empty to renderers. The search visits at most one header per bus.
+- **Bypass.** Bypass clears the delay's bus and forwards the input token. If this removes the last delay from a
+  loop, a live loop is a cycle.
+- **Reset.** `onReset` changes `clearCounter`. The renderer clears the ring and held picture once when it sees
+  the new count. A stale render job cannot write to the new history. A new patch has empty rings.
+- **Signed history.** A signed source uses one mono or three RGB float planes in the ring. Values below black
+  and above white survive through the delay. The store flushes magnitudes below 1e-20 to zero. An ordinary
+  reader clips a signed frame at the output. A cold signed delay gives mono zero, which broadcasts to RGB
+  when mixed with colour. Each history entry records its own format, so changing the source leaves the earlier
+  frames available for the requested delay. Signed planes are resampled bilinearly when the size changes.
+- **Memory.** The delay keeps up to 31 pictures plus the last picture served if it has fallen out of the ring.
+  Signed history costs four bytes per value and counts toward the 256 MiB retained float budget. At
+  1440 x 1080, 31 mono frames cost about 184 MiB and fit. Three planes at that size exceed the limit and
+  are stored as clipped 8-bit pictures. The FRAMES tooltip and context menu report the latest winning store
+  that had to clip ("The history is too large, so levels below black and above white are cut off. Fewer FRAMES
+  or a smaller picture avoids this."). Ordinary pictures keep their existing byte and full-precision storage rules.
 - Tests: `tests/frame_delay_test.cpp` (`make test`): the pinned cycle and depth rules, a loop that evolves with each
   tick's delay output equal to the last tick's source (checked against the same loop built from an external frame, with no delay),
   FRAMES 1 to 30, skipped and wrapped counts, one store per tick with two consumers, two sizes and an API read,
   two delays in series, a source reached only through the delay, depth 15 and 17, and reset. Presets: Short Echo (3),
-  Slow Trail (12), Half Second (30).
+  Slow Trail (12), Half Second (30), Signed Trail (10).
 
 ### Bus Mixer
 
-- A = input bus, B = bus B, optional MAT BUS.
-- B absent (unpatched, or its bus is empty): the output is A alone.
-- Mix, Add, Multiply, Screen, Difference, Max: B blends into A by MIX, or by
-  the MAT BUS luma when MATTE is above zero.
-- Matte (6): the MAT BUS luma keys A (dark) into B (bright). INV MAT inverts
-  the key. With no MAT BUS, Matte falls back to the MIX knob.
+- A must resolve to a picture. An unpatched A defaults to bus 1. When the mixer
+  itself owns bus 1, the open jack is empty. An explicit self-patch on A reaches
+  the renderer's cycle check, as on B when A has a picture. An absent B passes A
+  through. B and MATTE BUS default to bus 0 (absent).
+- A live B can start a cold return from Bus Mixer to A through one or more Frame Delays, including a chain of
+  processors that supply routing hints. A normal clear, publication or release replaces a dormant hint.
+- Mix, Add, Multiply, Screen, Difference and Max interpolate from A to the selected
+  blend. Without a matte, the interpolation factor is MIX. With a matte picture,
+  MATTE interpolates the factor from MIX at zero to matte luma at one.
+- Matte (6) interpolates from A to B using MATTE BUS luma directly, independently of
+  MIX and MATTE. Without a matte picture it uses MIX. INV M reverses matte luma
+  before it is used in any mode.
+- Neutral blend channels and direct endpoints use the input channel values before
+  normalization. This keeps Screen with black and other identities exact through
+  repeated stages. The remaining byte blends still truncate.
 - Speed: with byte pictures and no matte in use, an output byte depends only on
   its two input bytes, so a picture of 65536 pixels or more is looked up in a
   table of all 65536 pairs. The table is made by the pixel loop itself, run over
@@ -653,6 +703,47 @@ CV 1; output BUS 0; light SIG 0. 7 HP (the smallest the header fits, as the Syph
   bytes; it is kept while MODE and the mix are unchanged. Wave Shaper does the
   same in RGB mode with a table of 256 values. `tests/pointwise_table_test.cpp`
   checks every pair, mode and a set of mixes and settings against the loop.
+
+### Wave Shaper
+
+Wave Shaper applies drive about mid-grey, bias, a periodic triangle fold, a single mirror
+about mid-grey, contrast with clipping, and quantization in that order. RGB shapes each
+channel independently. Luma shapes weighted brightness and outputs grey at full mix.
+MIX blends the result with the original RGB. The dry and neutral RGB paths copy channels
+before normalization so byte truncation cannot accumulate errors through neutral stages.
+Wave Shaper outputs opaque alpha in both modes.
+
+For a connected but dormant input, Wave Shaper publishes an empty-node routing hint so
+Bus Mixer can start a return through Frame Delay. A connected self-loop reaches the graph's
+cycle detector, while an unpatched input with the module itself on bus 1 stays empty.
+Bypass clears the owned bus and forwards the dry token, defaulting to bus 1 without a cable.
+If the bus pool is full, the module outputs 0 V with SIG off and retries allocation
+without waiting every 256 engine samples.
+
+### Keyer
+
+VRU–12 Keyer derives a matte from source luma (Rec. 709 RGB weights). SOFT sets the
+width of a linear transition centred at THRESH. At the threshold the matte is 0.5
+before GAIN and INV, even at minimum softness. GAIN scales the matte, which is then
+clamped to 0–1 before INV reverses it.
+
+- MATTE displays the matte as greyscale. COLOR multiplies the selected HUE by the
+  matte. FILL multiplies the source RGB by the matte. MIX blends that RGB result
+  with the original picture. The processed matte stays in bus alpha at every MIX
+  setting for consumers such as Syphon Out and the public bus API. Display presents
+  the resolved RGB as opaque in the panel and in fullscreen, matching SHOT and REC.
+- THR, SOFT, GAIN and MIX CV each add 0.1 per volt to their knob's value before
+  clamping. THRESH and MIX span 0–1, SOFT spans 0.001–1, and GAIN spans 0–2.
+  The MOD IN picture shifts the clamped threshold separately at each pixel. At
+  AMT +1, black shifts it down by 1 and white up by 1. Mid-grey leaves it where
+  it is, negative amounts reverse the direction, and the result stays within 0–1.
+  A disconnected or inactive MOD IN, zero AMT, or the Keyer's own output on MOD IN
+  leaves THRESH where it is.
+- BUS IN defaults to bus 1. Bypass clears the owned bus and forwards the input
+  token, including the bus 1 default. A cabled self-loop is reported as a cycle.
+  A connected dormant input can start a Bus Mixer return through Frame Delay.
+  With every bus occupied, the output is 0 V and SIG is off while the module
+  periodically retries allocation.
 
 ### Video Mixer
 
@@ -662,13 +753,15 @@ lever between them, a key layer over the result, and a fade to black last. Code:
 drive it), `VideoMixerParams` in `src/video_engine.hpp`, and `renderVideoMixerNode` and
 `renderVideoMixerFrame` in `src/video_graph_renderer.cpp`. The node type is
 `VideoBusNodeType::VideoMixer` (17), published by `videoBusPublishVideoMixer(busId, params)`; its
-`sourceBusId` is 0 because all seven sources are in the params. Slug `VideoMixer`, 30 params, 18 inputs,
-5 outputs and 31 lights. With no picture patched the module publishes nothing (`videoBusClear`).
+`sourceBusId` carries an optional single-source hint for delayed returns. The renderer reads picture
+roles from the params. Slug `VideoMixer`, 30 params, 18 inputs,
+5 outputs and 31 lights. With no available picture the bus stays empty, with a waiting hint if it has a single-source delayed-return path.
 
-- Pictures read. The node reads up to seven buses (A to D, PATTERN, KEY, MATTE) and draws at most five at
-  once, in five roles that borrow the live, next, pattern, key and matte frames. A role is
+- Pictures read. The node reads up to seven buses (A to D, PATTERN, KEY, MATTE) and draws up to five at
+  once during a transition (live, next, pattern, key and matte), or six in ALL. A role is
   rendered only when the frame uses it: live while the fader is below 1, next while it is above 0,
-  pattern only part-way through a WIPE, key and matte only while the key layer is on. One bus in two roles
+  pattern only part-way through a WIPE, and key and matte only while the key layer is on. With FLAT fill and
+  a usable matte, KEY is unused. One bus in two roles
   (the next picture as its own pattern, one picture as both key and matte) is rendered once and shared. A
   cycle in any role makes the mixer's bus a cycle. An input that is unpatched, has nothing behind its
   token, or carries this mixer's own bus reads as black: it is absent, never bus 1. An empty MATTE means
@@ -678,18 +771,19 @@ drive it), `VideoMixerParams` in `src/video_engine.hpp`, and `renderVideoMixerNo
   is how far the next picture has come up, counted from the end it last left, and `flipped` says which
   end is home. At the far end (within 0.005) the two pictures swap and home moves to that end, so a
   triangle LFO on FADER goes back and forth. CUT makes next live at once. AUTO runs the mix from where it
-  stands to 1 over TIME, `0.02 * 1000^knob` seconds (0.02 s to 20 s; the default knob 0.57 is about a
+  stands to 1 at one full sweep per TIME, `0.02 * 1000^knob` seconds (0.02 s to 20 s; the default knob 0.57 is about a
   second). When a transition ends, next is the picture after the new one if ADVANCE is on and one is
   patched; otherwise it is the picture that was live, so two pictures trade places. A CUT or an AUTO
   take while the lever is away from home (more than 0.02) disarms it: the new picture stays whole until
   the lever is home again, so it never jumps to a part-way mix. NEXT steps next to the following patched
   input and skips the live one. The NEXT CV picks outright (0 to 10 V in four 2.5 V bands, A to D), and
   overrides stepping and the idle tidy. At rest, next is moved off an unpatched or live input whenever
-  another is patched, never in mid-take. CUT, AUTO and NEXT are Schmitt triggers (0.1 V, 2 V) or their
+  another is available, never in mid-take. A saved NEXT gets up to 50 ms at recall to let its source
+  publish. CUT, AUTO and NEXT are Schmitt triggers (0.1 V, 2 V) or their
   buttons, each processed every sample. KEY ON is its button or a gate of 1 V or more. The LIVE outputs
-  send a gate (10 V) while their input is live, so sound can follow the picture; the lights are red for
-  live and green for next. The patch saves `onAir` (the live input), `next`, `flipped` and `armed`, not a
-  take in progress.
+  send a gate (10 V) while their input is live and available; the lights on available inputs are red for
+  live and green for next. The patch saves `onAir` (the live input), `next`, `flipped` and `armed`. Recall
+  clears any in-progress take and resets settings missing from the saved data.
 - CV laws. FADER, SAT, THRESH and BLACK add 0.1 per volt to the knob and clamp to 0..1. SHIFT adds 0.1
   turn per volt to every HUE (10 V is once round, as on the Rotator's ANGLE); the renderer wraps the hue.
   SOFT, KEY SOFT, TIME and KEY HUE have no CV jack.
@@ -724,8 +818,8 @@ drive it), `VideoMixerParams` in `src/video_engine.hpp`, and `renderVideoMixerNo
   - ALL (mode 3, set by the ALL latch, param 29, which overrides MODE; `VideoMixerParams::mode`, with `level[4]` and `average`). Every input with a bus and a LEVEL above 0 is
     read, and its tint is the same one the other modes use. Its colour times its LEVEL is summed over the four inputs,
     divided by the number of patched inputs when `average` is set, and clamped to 0..1. The key and black follow as
-    before. FADER, the next picture and PATTERN are not read. The renderer reads the four inputs into slots 0 to 3 and
-    KEY and MATTE into 4 and 5 (`renderVideoMixerNode`, `renderVideoMixerFrame`). `allAverages` is the module's
+    before. The picture ignores FADER and PATTERN. FADER, CUT, AUTO, NEXT CV, NEXT and ADVANCE still steer the selections used on exit from ALL. The renderer reads the four inputs into slots 0 to 3 and
+    MATTE and KEY into 4 and 5 (`renderVideoMixerNode`, `renderVideoMixerFrame`). `allAverages` is the module's
     saved menu setting, absent from older patches (off). The MODE lever is unchanged. The ALL latch sits under
     the MODE lever at (63.5, 44.5) mm, its label above it, clear of the DISSOLVE word and the FADER label. LEVEL
     and ALL are appended after SPAN and the LEVEL knobs sit under each COLOR button; the panel rows below moved
@@ -753,9 +847,8 @@ drive it), `VideoMixerParams` in `src/video_engine.hpp`, and `renderVideoMixerNo
   panel (the module-browser picture), not computed from the font's advance widths as the older panels were.
 - Gradient test: `testVideoMixerGradient` in `tests/bus_test.cpp` (Off and Hue unchanged in every mode, SPAN 0 black,
   hue and white, and greys 0 to 169 equal to a Colorizer node with the same stops).
-- Not built, from the entry's "Later, if wanted": a SUM mode with a level for each input, a BORDER along
-  the wipe's edge in the key's flat color, and a hue CV for each input.
-  keys.
+- Future controls discussed in the original plan include a BORDER along the wipe's edge and a hue CV
+  for each input.
 - Lineage. The television studio's vision mixer: a program bus and a preset bus that exchange their
   sources, the transition lever or T-bar, dissolves and pattern wipes, a key bus with a fill and a source
   that cuts it, a downstream keyer after the mix, fade to black as the last stage, and lights that show
@@ -764,13 +857,44 @@ drive it), `VideoMixerParams` in `src/video_engine.hpp`, and `renderVideoMixerNo
 
 ### Colorizer
 
-- Maps Rec. 709 luma through four hue and level stops at 0, 1/3, 2/3 and 1.
-- A 256-entry table is built per frame. Hue takes the shortest path around the
-  colour wheel; levels interpolate linearly and saturation is global.
-- OFFSET shifts luma before lookup; only what the shift pushes past 1 wraps back to the bottom, so pure
-  white (grey 255, luma exactly 1) at OFFSET 0 takes the top stop and not the bottom one. BANDS selects
-  smooth or 2..8 band centres, and white sits in the top band. The source alpha passes through, and pixel
-  work splits into row ranges.
+Gradient mode maps Rec. 709 luma through hue and value stops at 0, 1/3, 2/3 and 1. It builds a
+256-entry table per frame, interpolating hue along the shortest arc with a shared saturation for all
+four stops. OFFSET shifts luma before lookup and wraps only values above 1, keeping exact 1 at the
+top. BANDS quantizes to the centers of 2–8 equal intervals, with exact 1 in the last band. Hue and
+offset CV add 0.1 per volt and wrap. Saturation CV adds 0.1 per volt and clamps. Band CV adds 0.7
+switch steps per volt before rounding and clamping. The source alpha passes through.
+
+Full-precision Smooth mode interpolates between adjacent entries. When those entries straddle the
+OFFSET wrap, it evaluates that pixel directly on the appropriate side of the seam. The shared Video
+Mixer table and the byte and banded Colorizer paths keep their own lookups.
+
+Four-source mode is saved with the module parameters and uses the first four channels of BUS IN
+as independent tokens. An open input reads bus 1 when owned by another module. A patched zero
+token represents an absent source, so a later lane can work without lane 1. The regular renderer
+resolves each source, shares repeated pictures and reports graph cycles. With one connected token,
+the node advertises the same delayed-return startup hint as Gradient mode. Bypass clears the owned
+output bus and repeats the first input token, or bus 1 if open.
+
+The four-source control set follows the functional description of Dave Jones’s original four-channel
+unit. [Jones Colorizer – History of the Design](https://www.videohistoryproject.org/jones-colorizer-history-design)
+The digital response uses these rules.
+
+- Convert each source pixel to Rec. 709 luma in 0–1. Discard luma below the source's Clip threshold.
+- Set the tint with independent R, G and B controls in 0–1. Saturation interpolates between that
+  triplet and its equal-luma grey.
+- Scale the tint by `max(0, video level × source luma + pedestal)`, then clamp RGB. Video level
+  runs from 0 to 2× and pedestal from −1 to +1.
+- Select the whole RGB triplet with greatest resulting Rec. 709 luma. The lowest numbered source
+  wins ties. Apply master contrast around 0.5, then add master brightness and clamp. Output alpha is
+  opaque.
+- The panel has each source's Video Level and Clip, plus master Contrast and Brightness. Its
+  right-click sliders expose all channel controls. Each channel CV jack has lanes for level, R, G,
+  B, saturation, pedestal and clip in that order, at 0.1 per volt. Contrast and brightness CV use
+  the SAT and OFFSET jacks. The BANDS CV jack is idle in Four-source mode.
+- Level CV uses the most recent complete field on the fixed 240-line video clock with linear
+  interpolation across visible scan time. The knob sets the level until a field is available.
+  Only level uses scan-time capture, with other CV sampled at render time from the last published
+  parameters. A rack with no free signal-ring slot still renders with the level knob.
 
 ### Ramps
 
@@ -778,8 +902,21 @@ drive it), `VideoMixerParams` in `src/video_engine.hpp`, and `renderVideoMixerNo
   Each has frequency (0.25..16 cycles), wrapping phase and a wave blend from
   ramp through triangle and sine to soft square.
 - MIX selects A, the average of A and B, centred A minus B, or A times B.
-- Parameters are sampled per frame. The bus and 128 x 84 panel preview both
-  call `renderRamps()`; it produces opaque grayscale pixels without render state.
+- X IN and Y IN (input ids 7 and 8) take luma as signed picture coordinates. Each open axis follows the
+  raster. Horizontal and vertical use the corresponding axis. Radial and angular use both, with square
+  pixel distances from the picture centre. With either input in use, the CPU evaluates the waveform
+  at those coordinates. MOD IN still shifts A's phase using the modulation picture at the output pixel.
+- BUS (output 0) still uses the original picture loop with both coordinate inputs open. The horizontal and
+  vertical axes use `column / width` and `row / height` there. The coordinate path and taps sample the
+  centres, half a pixel later.
+- A OUT and B OUT (outputs 1 and 2) give the two 0–1 mono waveforms. Each follows its AXIS, FREQ, PHASE
+  and WAVE, their CVs, and X IN and Y IN. A OUT also follows MOD IN and AMT. SUM (3) and DIFF (4) give
+  A + B (0–2) and A − B (−1–1), with the same underlying controls. All four taps use float planes and
+  ignore MIX. The renderer evaluates the wanted taps together from the same settings as BUS.
+- Parameters are sampled per frame. The live panel preview requests a 128 × 96 picture from the
+  render service, so it resolves MOD IN through the same graph as the output bus. The 4:3 picture
+  is centered in the existing panel opening. The preview holds its last good frame through
+  interruptions and draws the default ramp in the browser or before the first live frame.
 - Speed: the ANGLE coordinate of a pixel depends only on the picture size, so
   the graph renderer keeps it in a table per size (`RampsGeometry`,
   `src/video_engine.hpp`) instead of taking an arctangent per pixel per picture,
@@ -814,26 +951,34 @@ until a frame without FM or feedback makes the scanlines identical again.
   bands and slip. On ROWS the locked phase already runs down the field, so the only error is the field's
   starting phase, kept `1 - LOCK^2` once per field. The square is a first guess for the feel and wants
   tuning by eye in Rack.
-- Scan-time inputs. The Video Oscillator owns a signal ring (`signalRingAllocate()` in the constructor) and
+- Scan-time inputs. The Video Oscillator claims a signal ring in the constructor and retries about once a second if
+  all slots are occupied. It
   pushes one sample per audio sample (`VideoOscSignalChannel` in `video_engine.hpp`): channel 0 IN A (volts
   / 5), 1 IN B (volts / 5), 2 the BEND CV in cycles (0.4 per volt), 3 IN C (volts / 5; it was a spare that was always 0, so an old patch still reads 0 there). `process()` does no
   allocation and takes no lock. IN A and IN B move A's or B's phase by their value in cycles of that
   oscillator (5 V is one cycle); the BEND CV is added to the BEND knob. The renderer reads the field-length
-  window with `signalRingReadFrame(slot, window, crt::fieldSeconds(240))` and takes each pixel's value at
-  its scan time `(line + u) / line rate`. Only when IN A, IN B or BEND CV has a cable does the module set
-  `scanInputs` (IN C counts too); otherwise the ring is never read and the picture is bit for bit what it was. The LOCK CVs
-  are read once a frame with the other controls. The BEND knob is published alone; the CV no longer rides in
-  `bend`.
-- `PairClock` (no Rack dependency) is advanced once per audio sample in `process()` in every pattern,
-  in doubles. At each field boundary it latches both phases (taken back to the exact boundary) and
-  flips `fieldOdd`; the latched phases and parity travel in the published `VideoParams`.
-- WAVE 0..1: sine, triangle at 1/3, ramp at 2/3, square at 1. No edge is narrower than one pixel's
-  phase footprint, and the level fades to mid grey as the footprint passes 0.3 to 0.5 of a cycle.
+  window with `signalRingReadField(slot, window, kPairLines, false)` and takes each pixel's value at
+  its scan time `(line + u) / line rate`. With any IN A/B/C or BEND CV cable connected and a complete field available,
+  the renderer selects A, B and C's latched phases and interlace parity from that same field. Otherwise it draws
+  with the current latch and omits scan CV. It takes LOCK CV with the other published controls. The BEND knob
+  travels in `bend` and the CV stays in the ring.
+- `PairClock` runs in double precision once per audio sample in every pattern. It latches all three phases at
+  each exact field boundary and retains the last two field latches for the renderer. This covers the samples
+  after a boundary when the ring is still completing the previous field's interpolation window.
+- WAVE ranges from sine through triangle at 1/3 and ramp at 2/3 to square at 1. Edges soften to the pixel's
+  phase footprint, and the wave fades to its midpoint as the footprint rises from 0.3 to 0.5 cycles.
+  ROWS uses a vertical footprint of cycles per field divided by the lesser of 240 scanlines and the output height.
 - BEND adds `bend x b` cycles to A's phase (b is B's level); BEND CV is 0.4 cycles per volt.
   MIX (A, A+B, A-B, AxB) and SPREAD (hue moves by SPREAD x B's share) give the colour.
 - Parameters and inputs were added at the end of the lists (inputs LOCK A CV, LOCK B CV, IN A, IN B, then FM IN
-  and the FM AMT parameter), so older patches load unchanged. FM IN is described in "Picture as modulation". Patterns 0 to 5
-  render the same pixels as before. Tests: `testPair*` in `tests/bus_test.cpp`.
+  and the FM AMT parameter), so older patches retain their control values. FM IN is described in "Picture as modulation".
+  Tests are in `tests/bus_test.cpp` and `tests/video_osc_module_test.cpp`.
+
+The plain Oscillator picture uses a double-precision running phase and reduces each term by its own period
+for rendering. It reads and writes the saved `phase` key. FRAME pulses with this phase in every pattern.
+In Oscillator, Bars and Rows, and Snow, FB recirculates the last picture after its brightness, contrast and
+saturation adjustments. Each pass applies those controls to the mixture again. Bundled presets specify every
+knob and keep the module's current output bus.
 
 #### 2.4.0 additions to the Video Oscillator
 
@@ -853,18 +998,21 @@ once, over row A; then BEND and MIX (row A), FB and AMT (row B) and LEVEL (row C
   last picture in. SAT, BRI and CON apply as always.
 - V/OCT adds its volts to the exponent in `pairCycles()` (`0.5 x 2^(knob + 0.4 per volt + volts)`), clamped as before, and
   multiplies the Oscillator pattern's frequency by `2^volts`. It is read only when a cable is in the jack; unpatched, the sum
-  is exactly the old one. The FREQ CV keeps its own 0.4 octave a volt.
+  is exactly the old one. FREQ CV moves Bars and Rows and all three SOUND outputs by 0.4 octave per volt.
+  In the plain Oscillator picture, FREQ A CV adds 0.4 frequency units per volt before V/OCT is applied.
 - Oscillator C draws in `renderPair()` only when `levelC` is above 0, and then its line starts, push (IN C, ring channel 3)
   and wave are computed like B's. `level += levelC x (joined - level)`, where `joined` is C for MIX A, `(2 x level + C) / 3`
   for A + B (a mean of three), `level - C / 2` for A - B and `level x C` for A x B, clamped to 0..1. C's hue is
-  `2 x SPREAD x levelC x C / (A + B + C)` round the wheel. With `levelC` 0 none of this runs and the picture, bytes or floats,
+  `2 x SPREAD x levelC x C / (A + B + C)` round the wheel. This includes B in the hue weighting with MIX on A.
+  With `levelC` 0 none of this runs and the picture, bytes or floats,
   is unchanged. `PairClock` keeps `phaseC` and `latchedC` the way it keeps A and B.
 - Sound (`src/video_osc_audio.hpp`, no Rack types). `process()` takes each oscillator's free-running scan-clock phase, which
   already advances at the oscillator's own frequency (cycles per line x 15 734.26 lines a second; cycles per line is the cycle
   count on BARS and the count / 262.5 on ROWS), and writes `pairWaveValue()` of it at the audio sample, as -5 V to +5 V.
   The wave's two possible jumps, at the end of the cycle and at the middle where a ramp has steepened into a square, are
-  found once per WAVE setting and corrected with a two-sample polynomial step (polyBLEP), so a square at 7 kHz has about 19 dB
-  less alias than the plain wave. Kinks (the triangle's corners) are not corrected. Only connected outputs are computed;
+  found once per WAVE setting and corrected with a two-sample polynomial step (polyBLEP). Just below the ramp setting,
+  a fall shorter than two samples gets the step correction averaged over the fall, with the correction tapering out
+  as the fall reaches two samples or an eighth of the cycle. SOUND runs at the Bars and Rows rates in every PATTERN. Only connected outputs are computed;
   nothing allocates or locks. Above Nyquist the rule is silence, not folding: the level is 1 while the phase step per sample
   is under 0.4 of a cycle, falls by a smoothstep to 0 at 0.5, and is 0 beyond, so the pitch heard is always the pitch drawn.
   On BARS only cycles up to about 1.5 are audible at 48 kHz (a quarter cycle is 3.9 kHz); on ROWS 0.25 cycles is 15 Hz and
@@ -874,11 +1022,20 @@ once, over row A; then BEND and MIX (row A), FB and AMT (row B) and LEVEL (row C
 
 ### Shapes
 
-- VRU–21 Shapes is a generator (node type `Shapes` = 16, params in `ShapesParams`). It has no bus input.
+- VRU–21 Shapes is a generator (node type `Shapes` = 16, params in `ShapesParams`) with X IN and Y IN at input ids 10 and 11.
   `process()` turns the knobs and CV into `ShapesParams` with `shapes_math::shapesParams()` (no Rack
   types, so the tests call the same function) and publishes them with `videoBusPublishShapes()`. The
-  renderer calls `renderShapes()`, which draws on the CPU per pixel on several threads and keeps no state.
+  renderer calls `renderShapes()`. The OpenGL path draws into a private context and reads the result back
+  into a CPU frame. Display's **Draw Shapes on the graphics card** setting applies to all Shapes instances
+  and defaults to on in macOS builds. If OpenGL is unavailable for a draw, Shapes uses the CPU renderer.
+  The CPU renderer uses the shared render pool for pixel spans and table samples. Bypass clears the owned
+  bus and sets the output token to 0 V.
   Control ranges and CV scales are in the header comment of `src/shapes_math.hpp`.
+- A patched X IN or Y IN supplies signed luma as position. An open axis uses its raster pixel centre.
+  In centred Shapes units, `wx = 2 * (X - 0.5) * width / height` and `wy = 2 * (0.5 - Y)`.
+  The coordinate path runs on the CPU and shades the distance field directly, including positions outside
+  the frame. The table and graphics-card path remain available with both jacks open. Edge softness
+  assumes one raster pixel, so strong coordinate scaling makes an edge harder or softer.
 - The output is a distance picture: `v = clamp(0.5 - d / (2 L), 0, 1)` with `d` the signed distance to the
   edge (negative inside) and pixel value `lround(255 v)`. Mid grey is the edge, brighter is inside. `L`
   is SPREAD (`0.004 x 500^k` half picture heights, never under one pixel). MATTE sets `L` to half a pixel,
@@ -894,8 +1051,10 @@ once, over row A; then BEND and MIX (row A), FB and AMT (row B) and LEVEL (row C
   and cell with a soft union `d = -k ln(sum exp(-d_i / k))`, `k = 0.28 x MELT` composition units (one
   composition unit is half a cell when REPEAT is on). It does not depend on the order shapes arrive in, so
   the ring stays even and the lattice has no seams. Shapes too far away to matter are skipped.
-- SPREAD is in picture units, so the halos of a fine grid overlap and the picture rises towards white. SIZE 0
-  draws a point (a cone of distance). The distance inside a stretched shape has creases at the medial axis.
+- SIZE and RING are in cell units when tiled. SPREAD stays in picture units, so the halos of a fine grid
+  overlap and the picture rises towards white. Positive X and Y translate right and up in fractions of
+  picture width and height. ASPECT preserves area as it stretches the shape in its local axes before TURN.
+  SIZE 0 draws a point (a cone of distance). The distance inside a stretched shape has creases at the medial axis.
 - A white plateau inside a Shapes picture goes through a Colorizer like any other grey: at OFFSET 0 pure
   white takes the palette's top stop, so the plateau keeps the top colour and the gradient runs unbroken
   from the outside colour to it.
@@ -921,14 +1080,14 @@ once, over row A; then BEND and MIX (row A), FB and AMT (row B) and LEVEL (row C
 
 ### Slot allocation
 
-- Bus ids, freeze slots, frame ring slots, signal ring slots and external frame ids all come from
+- Bus ids, freeze slots, frame ring slots, signal ring slots, Scope Trace slots and external frame ids all come from
   `VideoSlotAllocator<N>`. A slot is held until released and is never shared
   by two live owners. Claim and release happen on the UI or construction
   thread only. The one call the audio thread may make is `tryClaim()`, which
   never waits: it returns 0 at once if every slot is taken or another thread holds the lock.
-  Scope Trace uses it (through `signalRingTryAllocate()`) to retry about once a second when its
-  constructor found every signal ring slot taken; it logs one warning when that first happens.
-- Limits: 64 bus ids, 64 freeze slots, 64 signal rings, 64 external frames, 64 frame rings.
+  Scope Trace retries about once a second when its constructor finds every Scope Trace slot taken.
+  It reuses a slot's existing capture storage when one is released.
+- Limits: 64 of each type of id or slot.
 
 ### Public C interface
 
@@ -1013,7 +1172,7 @@ Tests: `tests/vru_bus_api_test.cpp` and `tests/vru_bus_dylib_test.cpp` (both run
   Colorizer. Proofs are `shapes_sides.png`, `shapes_fractional_sides.png`, `shapes_round.png`,
   `shapes_point.png`, `shapes_cv.png`, `shapes_placement.png`, `shapes_spread.png`, `shapes_repeat.png`,
   `shapes_copies.png`, `shapes_melt.png`, `shapes_chain.png` and `shapes_presets.png`.
-- Video Mixer tests (`testVideoMixer*`, nine functions). State covers the lever and its flip at the far
+- Video Mixer tests (`testVideoMixer*`). State covers the lever and its flip at the far
   end, CUT, AUTO and the TIME law, NEXT stepping and the NEXT CV bands, ADVANCE and its fallback, pickup
   after a cut, the idle tidy and reset. Ends checks that every pair of inputs passes through untouched at
   fader 0 and 1 in all three modes, out-of-range faders, and absent inputs. Dissolve and add, wipe, colour
@@ -1106,6 +1265,209 @@ Tests: `tests/vru_bus_api_test.cpp` and `tests/vru_bus_dylib_test.cpp` (both run
   each pixel would still take its stamps in the same order, but it changes how the stroke is drawn. It
   has not been made or tried.
 
+## Signal layer
+
+Coordinate Processor, Color Components, Video Arithmetic, Matrix Mixer, Chroma Keyer, Band Separator, Video Filter, Video Logic, Waveform Sampler, Texture Generator, Video Router, the Ramps taps and signed Frame Delay history use planar float signals at the resolution of the render pass. A signal holds one plane for mono or three planes for RGB. A level of 0 means black and 1 means white. Negative values and values above white pass through the signal graph. The store changes NaN to zero and limits values to ±1024 to contain runaway arithmetic. Signal calculations use floats with either setting of “Full precision between modules”.
+
+The renderer has two ways to read a bus.
+
+- `renderNode` returns an ordinary picture. When it reads a signal output, it limits the signal to 0–1, scales to 0–255 and adds opaque alpha. It rounds halves up for a byte picture and preserves fractions for a full-precision picture. Mono fills all three RGB channels. The renderer caches the converted picture for that bus and pass.
+- `renderSignal` reads signed planes directly from a signal output. Outside the graph, `renderSignalInPass` draws a signal root and then processes the Frame Delay source queue, as picture roots do. Luma uses Rec. 709 weights. An ordinary picture supplies 0–255 RGB samples that are divided by 255, and stays in its original format. Native reads of an ordinary picture have three planes, including when its RGB channels match. The renderer caches ordinary-to-signal and signal-to-luma conversions. A node resolves its operands before its pixel loop begins, and can use their views together until the end of the pass.
+
+The primary output keeps its usual saved bus id. Each extra output uses a tap bus whose node names its owner and output index. A cable claims a tap id from 64 down through 2, trying again every 256 samples after a failed claim. Unplugging clears the tap. Its id stays reserved until the module is deleted. Only primary ids appear in patch data. The pool has 64 ids total.
+
+The first successful read in a pass keeps the signal owner's controls and resolved operands, including absent inputs.
+Ramps shares the owner snapshot between its ordinary BUS picture and the signal taps. Its legacy BUS loop
+does not allocate a signal store when the taps are open. The node evaluates all patched outputs and the requested output together. A later request for another output uses those same controls and operand views. A router can retain up to six
+operands; on its first evaluation in a pass it resolves the union of the inputs needed by OUT 1
+(whether or not OUT 1 is cabled) and by OUT 2 if OUT 2 is wanted or requested, and resolves no
+further operands later in the pass. A tap adds no level to the depth limit. A direct connection from any output of a module to its own input uses that input's default. Loops through other modules still count as cycles, including loops through an ordinary module's MOD IN. A released or reallocated owner and a cleared or rerouted tap invalidate their cached reads. The renderer releases each signal output plane and each luma or colour conversion after 120 passes without use.
+
+### Video Logic
+
+Quantise biases luma with THRESH and divides it into eight bands. Bits recombines thresholded
+luma from A, B and C as high, middle and low bits. The other stateless modes return 0 or 7
+from Boolean operations or signed luma comparison. Stateless modes evaluate at the full render
+resolution. Only the inputs used by the selected operation are resolved. An open input is
+always low in a threshold test, including at zero threshold.
+
+Every result can be read as three mono bit planes and as a palette picture on BUS. CYCLE
+moves the palette index only. Grey is mono. RGB, Spectrum and Custom use three channels.
+HUE and SAT adjust those colour palettes. Patch data stores the custom entries as 24 consecutive
+RGB bytes. Loading a preset without a `customPalette` key leaves the custom palette untouched;
+patch load without that key and Rack Initialize restore the default entries. Rack Initialize and
+the RESET input clear the scan state.
+
+Count and Shift use a 320 × 240 cell grid. On output, each pixel takes the nearest cell. When both
+A and B resolve absent, `VideoLogic::process()` accumulates the open-input state once per video
+field—FRAME step count and phase, and for PIXEL and LINE with CARRY on, the start-of-scan register
+and divider phase—applying DIVIDE (including DIVIDE CV) at the moment each field is accumulated and
+publishing the result in the bus node. Renderers hold no history of their own for input-free
+patterns, so every render size opened at any time shows cell-for-cell identical output regardless of
+render cadence or DIVIDE changes. With A or B patched, each render size keeps its own 320 × 240 grid
+keyed to the bus incarnation, sampling A and B at the grid's cell centres with bilinear
+interpolation before thresholding, so wired cells can differ by size. A preview cannot supply
+another renderer's grid. When the loop includes Frame Delay, all sizes share
+its history, with the largest writer supplying each tick.
+
+PIXEL scans left to right and top to bottom. LINE scans down 320 independent columns.
+Without CARRY their paths start from the initial register each time. With CARRY they retain
+the end of the previous completed scan. With a picture on A or B, these two clocks complete one scan
+on the next read after missed fields. FRAME carries the whole grid and uses the elapsed field count
+and divider phase to catch up, applying the newest input samples to all elapsed steps; lowering
+DIVIDE completes at most the in-progress cycle on the next field rather than firing a backlog burst,
+matching PIXEL and LINE. No past input pictures are synthesized. A repeat read in the same field
+uses the current grid. Reset starts a new epoch immediately. A render size drops its wired state
+after 120 idle passes, on destruction, or when the renderer detects a retired bus incarnation. An
+expired grid starts cold, with FRAME counting elapsed fields from the latest reset or operation,
+clock or carry change using current inputs. Bypass passes A, blanks bit taps, pauses the field
+counter and input-free accumulators (so un-bypassing does not jump), and keeps the RESET Schmitt
+trigger state in step without acting on edges while bypassed. A sample-rate change rebases the clock
+without advancing the field counter or accumulators.
+
+### Waveform Sampler
+
+The audio callback records into four bounded snapshot buffers per active sampler and publishes
+only full captures. Until the first complete capture, BUS and CONTOUR are zero. A replacement
+capture or a sample-rate change leaves the earlier complete capture visible until the replacement
+fills. Hold discards a partial capture. A renderer copies the snapshot once per pass before
+resolving X IN and Y IN so BUS and CONTOUR agree, falling back to the newest complete capture of the
+same owner if the exact capture id has already been overwritten in the four-buffer bank, and keeping
+the copy for subsequent renders. A failed read leaves a previously cached capture intact and returns
+Contended only when nothing has been cached for that owner.
+
+BUS carries signed samples with gain and offset. CONTOUR uses the same waveform as Fill,
+Line or Signed distance. Across and Down can share a one-dimensional profile when both
+coordinate inputs are open. X and Y inputs supply signed coordinates or default to pixel
+centres. The held waveform is runtime state. Loading a preset preserves the held capture; patch load
+and Rack Initialize clear it. Patch data saves the primary bus id and Rack saves the controls.
+
+### Coordinate Processor
+
+X runs left to right and Y runs top to bottom. Both use the picture scale. The open inputs generate the pixel-centre positions `(column + 0.5) / width` and `(row + 0.5) / height`. A patched input supplies its luma. The two axes are centred at 0.5. Ramps' ordinary BUS picture uses `column / width` or `row / height` for its linear ramps, half a pixel before those centres. Ramps' coordinate path and signal taps use pixel centres, as does Shapes.
+
+The picture is mirrored, scaled, rotated and then moved. MIRROR X copies the right half onto the left. MIRROR Y copies the bottom half onto the top. SCALE 2 doubles the picture along its axis. A negative scale flips it. Positive ROTATE turns counter-clockwise like Rotator's ANGLE, and 10 V at ROTATE CV adds a full turn. The knob plus CV wraps when CV is applied. Positive OFFSET X moves the picture right and positive OFFSET Y moves it down, matching Rotator.
+
+The coordinates run the picture transform backwards. Subtract offsets `(ox, oy)`, centre the result at 0.5 and multiply its X component by `width / height`. Rotate that pair as `(cos(t) * x - sin(t) * y, sin(t) * x + cos(t) * y)` with `t` in radians. Divide X by the aspect ratio again. Divide each centred axis by its signed scale, with magnitude at least 0.001, and add 0.5. Finally, on each mirrored axis, use `0.5 + abs(v - 0.5)`. Coordinates outside the frame remain available as signed signals.
+
+### Video Arithmetic
+
+MODE selects Add, Subtract, Multiply, Difference, Minimum or Maximum. Absent A supplies zero. Absent B supplies one for Multiply and zero for the other modes. GAIN multiplies the result and can itself be multiplied by the GAIN IN picture. Absent GAIN IN supplies one. OFFSET adds a signed value. RECTIFY passes the value through in Off, keeps the positive half in Half and takes the absolute value in Full. GAMMA raises the magnitude to its exponent and keeps the resulting sign. A gamma of one leaves the value alone. Mono operands broadcast to all three channels when any operand is RGB.
+
+The CV jacks sample the control value for each published frame snapshot. Five volts adds one knob unit on the continuous controls apart from ROTATE. MODE CV moves one setting per volt, and the MODE readout shows the resulting setting. Bypass passes the corresponding patched X and Y inputs through on Coordinate Processor and A on Video Arithmetic. Open bypass inputs send 0 V.
+
+Display, Video Probe, Syphon Out and the public bus API read ordinary pictures from these outputs.
+Frame Delay preserves signed levels unless the history exceeds its float budget. Freeze Frame and Feedback
+remain picture effects and store clipped pictures with their existing byte or float rules. Signal processing
+runs per rendered frame.
+
+Demo 17 combines the coordinate fields from a ramp and a shape with Video Arithmetic. Demo 18 uses a
+radial Ramps signal to steer Shapes and sends the difference of two coordinate-driven waves through a
+signed delay loop. Full rectification after the delay makes values below black visible.
+
+### Color Components
+
+SOURCE selects one Native picture, three RGB levels, or luma with two colour differences. A colour
+picture on a level input contributes Rec. 709 luma. Open level inputs supply zero and open difference
+inputs supply neutral chroma. BUS is RGB in all three modes. The six component taps are mono.
+
+Signed chroma uses `Cb = (B − Y) / 1.8556` and `Cr = (R − Y) / 1.5748`. Joining adds the
+scaled differences back to Y for blue and red and solves for green from the luma weights. Neutral
+grey is exact. The RGB safety rail is applied before describing a railed reconstruction at the taps.
+For an aspect ratio A, Axes uses `k = 0.5 × min(1, A)` and publishes
+`(0.5 + k × Cb / A, 0.5 + k × Cr)`. A positive quarter turn through Coordinate Processor changes the
+decoded pair to `(−Cr, Cb)`. Use Signed for delays because their cold value is zero.
+
+For RGB (0.4, 0.4, 0.4), Y is 0.4 and Signed chroma is (0, 0). Pure blue has Y 0.0722 and
+Cb 0.5. Signed RGB (−0.5, 0.25, 1.5) has Y 0.1808 and differences about (0.711, −0.432).
+Clipping that last example in a Display changes its apparent brightness. The signed join keeps the
+original luma. Demo 19 delays the two colour differences and also rotates them on a separate path.
+
+### Matrix Mixer
+
+Each output row calculates `((a × A + b × B) + c × C) + offset` per channel. A mono input
+broadcasts when any input is RGB. The matrix starts at identity. Gains and offsets run from −2 to 2,
+and 5 V adds one unit. An open input is zero. Every patched input still participates in graph
+resolution when its weight is zero. Three dark, middle and light pictures can be added with
+row weights (1, 1, 1). Bypass routes A, B and C to their corresponding outputs.
+
+### Chroma Keyer
+
+Red, Green and Blue require a single dominant channel. Hue measures the shortest distance around
+the hue circle. The key decision uses RGB limited to 0–1. MIN SAT rejects weak colour, and the
+neutral test rejects greys even with MIN SAT at zero. TOLERANCE defines full selection and SOFT
+extends it with a linear falloff. INVERT complements the selection. White on MATTE replaces FRONT
+with BACK, and the composite uses the original signed RGB. With no FRONT, a present BACK passes
+through with a white matte. When both are open, BUS and MATTE are black. Bypass sends FRONT to BUS.
+Demo 21 compares colour selection with a luma key on an equal-brightness foreground.
+
+### Band Separator
+
+LOW and HIGH sort after CV. With zero softness, a value on a boundary belongs to the higher band.
+With softness, the low and high transitions produce weights `1 − low`, `low − high` and `high`.
+Picture mode multiplies each weight by every source channel, so adding the three outputs at the same
+instant reconstructs the source up to float rounding. Mask mode returns mono weights. Open BUS IN
+sends zero on every output. Bypass sends the input to MIDDLE only. Demo 20 delays the three bands
+separately, where gaps and overlaps between the times become visible.
+
+### Video Filter
+
+FINE and BROAD give reaches of `0.12 × knob² × picture width` pixels and sort after CV. DIRECTION works
+across, down or both ways. Each blur runs two fractional running-sum boxes with repeated borders in
+each selected direction. Both blurs start from BUS IN. LOW is the broader blur, BAND is the finer blur
+minus LOW, and HIGH is the original minus the finer blur. Equal reaches give exact zero on BAND.
+EDGE is the slope of the finer blur, normalised to a black-to-white step and measured in the colour
+channel with the strongest edge. It is mono. An open input gives mono black on all taps.
+
+One Matrix Mixer row at gains 1, 1 and 1 adds LOW, BAND and HIGH back exactly for a byte picture;
+for a float picture or signed signal source the sum matches within float error, which at a Display
+can occasionally differ by one byte level; layers that reach the ±1024 safety limit no longer add
+back. Ordinary colour modules cut off levels below black on BAND and HIGH. Bypass
+passes BUS IN through LOW only. The renderer borrows up to three mono scratch planes after the operand
+has finished, shares them between filters at that size, and frees them after 120 passes without use.
+Across work starts each sum at the left edge. Down work starts at the top and runs both passes in
+each 64-column strip. Demo 24 delays LOW while keeping BAND and HIGH live.
+
+### Texture Generator
+
+WIDTH and HEIGHT set grain size in picture heights, from one line of a 1080-line frame to four
+picture heights. Each size samples the same seeded lattice at its own pixel centres. A small preview
+can miss grains finer than a pixel. SOFT blends neighbouring cells in space and time always blends
+neighbouring slices. The weights preserve variance as the blend changes. A and B are independent
+mono signals. BUS is grey at COLOR zero. At full COLOR, red equals A, green equals B and blue is a
+third noise. OFFSET zero gives a signed texture for moving coordinates.
+
+The audio callback advances time and drift in unsigned 32.32 position counters at the 59.94 Hz
+video field boundary. The renderer samples the published counters and keeps no motion state.
+RATE zero holds time and RATE full advances four slices per field. Positive drift moves right and
+down. Drift is measured in grains, so changing the grain size zooms around the centre. Initialization,
+load and the RESET trigger start the counters over. A bypassed generator clears its outputs. On
+return it advances by the fields that elapsed during bypass. Only the seed and other parameters
+are saved with the primary bus id.
+
+Two sizes in one live service tick can straddle a field boundary and show adjacent texture positions.
+The service reads each size separately. Offline audio processing pauses for the render tick, so both
+sizes use the same counters. UI and thread modes produce the same result with a fixed snapshot.
+Demo 22 adds the signed A and B textures to raster coordinates.
+
+### Video Router
+
+Each output chooses a FROM source independently. FROM CV rounds and wraps at one source per volt.
+In Switch with CONTROL open or empty, only FROM is drawn. When CONTROL has a picture, its luma
+divides the range into as many bands as there are patched sources, starting at FROM and wrapping.
+SOFT blends over a fraction of one band. A nonzero source token with no current picture keeps its
+place as black. CONTROL 2 is independent of CONTROL 1.
+
+In Stack, FROM is on top. A layer covers what is below according to its own Rec. 709 luma above KEY.
+SOFT gives the width of that rise. The last patched source is solid and CONTROL is unused. Colour
+channel counts are set per output by its sources. A source shared between outputs is resolved once
+per pass. Bypass forwards the two FROM knob selections.
+
+A source with memory stops advancing while neither output uses it. OUT 1's selected source (and
+its CONTROL picture in Switch) is drawn even with no cable on OUT 1. A loop or over-deep chain on
+a source used by either output blanks both outputs. Put a Frame Delay in a loop. Demo 23 uses one
+texture as CONTROL for two arrangements and moves the second FROM with an LFO.
+
 ## Picture as modulation
 
 A picture can modulate a control inside another module's frame. A module takes a second video bus, and the
@@ -1168,7 +1530,7 @@ right third three times the left at full amount.
   `tests/picture_mod_test.cpp` measures this: with a ramp going from 0 to 12.5 percent brightness, the bars are
   0.005 px from the exact bend with a float ramp and 3.6 px with a byte ramp; on a float picture the same ramp
   rounded to 1/255 steps sits 0.046 px from the exact bend and the unrounded ramp 0.002 px.
-- The Video Oscillator's own panel preview draws without the FM IN picture.
+- The Video Oscillator's panel preview resolves FM IN through the same bus graph as the main picture.
 
 ### Tests
 
@@ -1200,9 +1562,10 @@ Each frame carries its own format, so pools need no key and a flip never makes a
 Store rules. Each node's maths is float. A converted node ends with `dst.put(i, value)` where the destination is
 chosen once, outside the pixel loop (`withSource`, `withDest` in `video_frame.hpp`). Into a byte frame the value is
 stored by the node's own old rule, unchanged: truncate (Color Lab, Keyer, Bus Mixer, Wave Shaper, Freeze Frame, the
-oscillator generator), round half up (Video Mixer) or `lround` (Ramps, Shapes). Into a float frame it is stored
-clamped to 0..255 and not rounded. With the setting off no frame is ever `F32`, and the pictures are byte for byte
-what they were; the pinned hashes in `tests/bus_test.cpp`, `tests/vru_bus_api_golden_test.cpp`,
+oscillator generator), round half up (Video Mixer) or `lround` (Ramps, Shapes). Neutral Color Lab uses source RGB
+levels directly, including for integer hue turns and full-MIX channel permutations. This avoids the HSV conversion
+and intermediate byte cut. Partial MIX still truncates on byte output. Color Lab writes opaque alpha. Into a float frame each value is stored
+clamped to 0..255 and not rounded. With the setting off, ordinary video frames use bytes. The pinned hashes in `tests/bus_test.cpp`, `tests/vru_bus_api_golden_test.cpp`,
 `tests/frame_delay_test.cpp`, `tests/vru_bus_api_service_test.cpp` and `tests/feedback_fade_test.cpp`, and the
 rendered PNGs of every patch in `patches/`, are the gate for that. Values are still clamped to 0..1 inside each node.
 
@@ -1260,12 +1623,12 @@ output changes, and with the setting off the code path is the old one.
   `-ffp-contract=off`).
 - Freeze Frame's store holds a float picture as float32 (`FreezeFrameData::rgbaF`, 16 bytes a pixel, 23.7 MiB at
   1440 x 1080); a byte picture is held as bytes. A slot holds one or the other.
-- Frame Delay stores a float picture as float-only ring entries. Memory guard: a module's ring holds `frames + 1`
-  pictures, and the float store is used only while those together stay within 256 MiB a module
-  (`kFrameDelayFloatBudgetBytes`, `frameDelayFloatStoreFits()` in `frame_ring.hpp`). Above that the delay stores bytes
-  (the float picture rounded half up), the render notes it (`frameRingSetByteFallback`), and the FRAMES tooltip and
-  the module's context menu say "Stored as 8-bit". At 1440 x 1080 that is 9 frames or fewer as floats; at 640 x 480
-  every setting up to 30 frames fits (152 MiB).
+- Frame Delay caps its retained float history at 256 MiB per module, including planar signed history at
+  four bytes per value. At a steady size, a full ring of
+  `frames + 1` must fit. When size or FRAMES changes, existing float pictures and the last picture served
+  also count toward the cap after accounting for the entry being replaced. A picture that would exceed the
+  cap is rounded to bytes. The FRAMES tooltip and context menu report when the latest winning store rounded
+  a float picture for this reason. At 1440 x 1080, FRAMES 9 fits. At 640 x 480, FRAMES 30 fits (152 MiB).
 - Not converted: external frames (Video Player, Syphon In are bytes by origin; nothing to gain), and Video Probe, whose input is the service's rounded 320 x 240 picture and whose tables are integer sums;
   its outputs are CV volts averaged over a region, so the one-level step does not show.
 
@@ -1398,8 +1761,8 @@ the ring at each pixel's scan time.
   reads unpack them into one span per channel. The first Yoke to own a slot reserves 1.25 MiB at
   construction, which the slot retains until unload so readers can safely finish a copy.
   `video_clock_test.cpp` checks all channels across the ring boundary and concurrent reads during a frame gap.
-- `signalRingClear()` (writer side) hides earlier samples without stopping the
-  ring. Scope Trace reset uses it.
+- `signalRingClear()` (writer side) hides earlier samples without stopping the ring. Scope Trace
+  uses a separate full-rate capture (see "Scope Trace").
 - Readers (UI thread):
   - `signalRingReadFrame(slot, out, periodSeconds)`: the newest complete frame of
     that period (the 60 Hz raster by default, or a field from
@@ -1426,9 +1789,9 @@ Code: `src/video_clock.hpp` (header only, namespace `vclock`), `SignalRing::push
 `src/signal_ring.{hpp,cpp}`, `src/scan_sync_math.hpp` and `src/ScanSync.cpp`. Tests: `tests/video_clock_test.cpp` and
 `tests/scan_sync_module_test.cpp`, both in `make test`; `make tsan` runs the ring part under ThreadSanitizer.
 
-What it owns. One place that says where an audio sample is in video time. Video time is a pure function of three
+What it owns. One place that says where an audio sample is in video time. Video time is a pure function of four
 numbers: Rack's frame counter (`ProcessArgs::frame`, samples since the engine's first sample, the same number in every
-module), the sample rate and the line count. `vclock::Clock` is a small value type built from the last two. It has no
+module), the sample rate, line count and SLOW factor. `vclock::Clock` is a small value type built from the last three. It has no
 state that anything writes, so the audio thread (no lock, no allocation) and the render side read it the same way and
 cannot disagree. There is no global instance to race on.
 
@@ -1442,13 +1805,15 @@ The mapping.
 - Field `n` starts at frame `n x samplesPerField()`, a fractional frame; frame 0 is the top of field 0. Nothing moves
   that origin, so every module that asks about a frame gets the same answer.
 - `fromFrame(frame)` gives a `VideoTime`: the field number, the line (0 at the top; the visible lines come first, then
-  the 22.5 flyback lines), the phase along the line and the phase down the field. `toFrame` goes back. A frame within
-  1e-7 sample of a field or line start counts as on it, so frame 4004 at 48 kHz is the top of field 5 whatever the
-  rounding. The round trip is exact to better than 1e-6 sample over an hour at 44.1, 48 and 96 kHz (the test measures
-  2e-13).
+  the 22.5 flyback lines), the phase along the line and the phase down the field. `toFrame` goes back. At integer
+  sample rates, ambiguous whole-sample comparisons use exact quarter-line timing units, including the pulse ends.
+  This puts frame 4004 at the top of field 5 at 48 kHz and preserves nearby fractional boundaries. Fractional
+  frame queries use floating-point rounding slack. The round trip is exact to better than 1e-6 sample over an
+  hour at 44.1, 48 and 96 kHz.
 
 How the scan modules use it. The Deflection Yoke and the Scan Processor call `signalRingPushAt(slot, samples, args.frame)`
-once per sample, and the renderer calls `signalRingReadField(slot, window, lines)`. The window is the newest field whose
+once per sample. For ordinary complete captures at x1 the renderer calls `signalRingReadField(slot, window, lines)`.
+The window is the newest field whose
 last sample, and two samples of interpolation margin, have been written: `floor(spf) + 3` samples that start at the whole
 sample before the field's top, with `startFraction` saying how far into that sample the top is. A pixel's scan time `t`
 (seconds from the top, `(line + u) x line time`) reads the ring at `startFraction + t x sampleRate`, by linear
@@ -1466,8 +1831,9 @@ or 120 Hz, in thread mode or not, or what the public API asks for: all of them g
 contents. Scan Sync's TOP pulse goes high on the first whole frame at or after `n x spf`, so it marks the top of field
 `n`'s picture to within one sample (a third of a line at 48 kHz); `SignalWindow::field` and `startFraction` carry the
 exact position. `testFieldAgreement` checks this at 44.1, 48 and 96 kHz and for a ring that began part way through a
-field. A signal that TOP resets therefore starts at the top of a picture, give or take one sample. A signal that DOWN
-drives is exact at the sample rate, because DOWN is computed from the same frame number the ring is stamped with.
+field. Each Rack cable delays the signal by one sample. A reset module receives TOP one sample after Scan Sync produces it.
+Its output reaches the scanner one sample later if the two are connected directly. A scanner connected directly to
+DOWN sees the value calculated at the previous sample.
 
 What a locked tone does. A tone at a whole multiple `N` of the field rate has the same phase at the top of every field,
 so it draws the same rows every time. The tests render 610 fields at 44.1, 48 and 96 kHz for N = 1 and 6, in the Yoke
@@ -1480,8 +1846,9 @@ of the field rate, agrees to 0.25 px, the linear interpolation error at 44.1 kHz
 What still depends on the sample rate. The tone is sampled: a high tone has few samples per cycle and linear
 interpolation shortens it (the 1 kHz case above, and the line-rate scallops in "Deflection Yoke"). A line is about three
 samples, so line-rate detail stays coarse. The Yoke's own oscillators run in Hz. A fresh module's home rate is the field rate, 59.94006 Hz, so its coil holds still; a patch saved with the old 60 Hz value keeps it and creeps once in about 17 s (lock it with Scan Sync or FINE). A window is at most 16 381 samples, so 600 lines at 192 kHz (7 600) fits, and a Scan
-Processor at 2048 lines does not fit at 192 kHz (25 000). The Video Oscillator's IN A, IN B, IN C and BEND read the same field
-(`signalRingReadField`), and its field latch and Snow tick come from the clock (`PairClock::advanceAt`); its SOUND outputs
+Processor at 2048 lines does not fit at 192 kHz (25 000). The Video Oscillator's IN A, IN B, IN C and BEND read the most recent complete field
+(`signalRingReadField`) and use that field's oscillator latch and parity. Its field latch and Snow tick come from the clock
+(`PairClock::advanceAt`); its SOUND outputs
 free-run. Scope Trace reads the newest samples and has
 no field.
 
@@ -1514,34 +1881,36 @@ fraction of a line. The first sample of a line reaches back to 0 and the last on
 with no gap and no overlap (`raster_scan::cellAt`; the neighbours are looked up with `fromFrame` of the frame before and the
 frame after, so a field or line boundary is whatever the clock says). In the flyback (the last 22.5 lines of a field) there is
 no cell. Video Probe's SCAN outputs the summed-area-table average of the 320 x 240 picture over the cell, per channel, in
-double precision, so LUMA, R, G and B are the exact box average (with the SIZE patch only ever widening the cell); in the
-flyback it reads black. SCAN works per axis: with the X jack uncabled, X is the cell across the line; with Y uncabled, Y is the
-row band; a cabled axis is the knob plus jack read point as before. SCAN off calls the old `process()` path unchanged (the test
-compares the two bit for bit).
+double precision. At SIZE 0 each scanned axis uses its exact cell edges, including bands less than one source pixel tall.
+Increasing SIZE can widen the cell, clipped to the picture. The preview outlines the same clipped region. SCAN works per axis.
+With the X jack uncabled, X is the cell across the line. With Y uncabled, Y is the row band. Flyback sends black into the sampler
+and hides the marker when Y follows the clock. With Y patched, the read continues through flyback at the knob plus jack position.
+A manual axis keeps the same bilinear read at SIZE 0 whether SCAN is off or its axis is patched.
 
-Raster paints the cell with the sample (HOLD) or joins sample centres with straight segments (JOIN). A pixel belongs to the
-cell that holds its centre; the cell edge between two samples is computed once (`edge[k]`) and used for both neighbours, so
-there are no gaps. Rows use the same rule at the line edges. Samples from a different field than the one being drawn (the
-margin the ring window carries) are skipped.
+Raster paints the cell with the sample in HOLD and interpolates between sample centres in JOIN. A pixel belongs
+to the cell that holds its centre. When X or Y is patched, that axis uses the cable's voltage, from −5 V to +5 V
+across the full image. +5 V on Y is the top. HOLD uses a dot on each patched axis and the cell span on each open
+axis. JOIN connects consecutive positions but skips across scan lines when either axis follows the clock, and
+across pictures in all modes. Y on the clock blanks flyback. Patching Y keeps drawing through flyback. If X is
+open, it continues to sweep there. The dot is 2 × 2 pixels at 320 × 240 and scales with the picture.
 
-How the audio side talks to the render side, with no allocation and no lock in `process()`. Raster pushes `[R, G, B, 0]` (volts /
-10, so 10 V is 1) with `signalRingPushAt(slot, v, args.frame)`, the Deflection Yoke's call, and publishes a `RasterParams`
-(slot, LINES, X and Y cabled flags, FILL) to its bus every 64 samples and when it changes. The renderer
-(`VideoBusNodeType::Raster`) calls `signalRingReadField(slot, window, lines)` for the newest complete field and
-`raster_scan::render` fills the bus picture; a failed read (no field yet, or overrun) keeps the last good picture. Video Probe
-takes its picture to the audio thread the way it always did: the widget fills a `Frame` and the lock-free `TripleBuffer` hands
-it over. With X or Y cabled, the ring carries `[x, y, grey, 0]` (the grey is the Rec. 709 mix of R, G and B, `0.2126 R + 0.7152 G
-+ 0.0722 B`, the Keyer's weights; the ring has four channels, so a placed picture is grey); an axis without a cable still follows
-the raster. Placed samples are 2 x 2 pixel dots at 320 x 240 (a 160th of the width) or lines between them, later over earlier,
-no glow.
+Each input colour is clipped to 0–10 V. The BRIGHT jack supplies any unpatched colour. Raster captures three
+RGB values or, with any axis patched, X, Y and Rec. 709 grey (0.2126 R + 0.7152 G + 0.0722 B). The audio thread
+stamps every sample with Rack's frame counter. The capture has a new ID after a cable connection changes, the
+line count, speed, fill, cable compensation or sample rate changes, or capture resumes after bypass or an engine frame discontinuity.
+The renderer starts with a black picture for each capture ID. At x1 it draws the newest complete field. If a
+read temporarily fails within the same capture, it holds the last picture.
 
-Resolution, honestly, and SLOW. The line rate is fixed at 15 750 000 / 1001 Hz, a line is 63.55 us, so at SLOW x1 a line has
-`sampleRate / 15734.27` samples (2.80 at 44.1 kHz, 3.05 at 48 kHz, 6.10 at 96 kHz, 12.2 at 192 kHz) whatever LINES is, and a
-picture is about that many columns wide. LINES sets how many lines a picture has, so a picture has `(LINES + 22.5) x samples per
-line` samples (800.8 at 240 lines at 48 kHz, 434 at 120, 252 at 60). A full 240-line picture therefore gets about 3 samples a line.
-These modules are for low line counts, for audio and for processing a picture's signal through other modules; they are not a
-full-resolution path. The picture Video Probe reads is 320 x 240, refreshed with Rack's UI, one picture late, so only a still
-picture round-trips exactly; at x1 Raster draws the newest finished field, about a field behind the sound.
+At SLOW x1 a line lasts 63.55 µs and gets about 2.80 samples at 44.1 kHz, 3.05 at 48 kHz, 6.10 at 96 kHz and
+12.2 at 192 kHz. LINES sets the picture height. A complete field including flyback takes about 801 samples at
+240 lines and 48 kHz, 435 at 120 lines and 252 at 60 lines. Set Probe, Raster and Scan Sync to matching LINES
+and SLOW. A direct Rack cable delivers the voltage one engine sample later. Raster's **Compensate one Rack
+cable** context menu setting stamps all incoming signals with the previous engine frame, so a direct cable
+from Probe can recover the intended scan placement. It skips engine frame zero, where there is no previous
+sample. The saved setting defaults to off, including in older patches and after Initialize. Other modules
+and more cable hops can add delay beyond one sample. Video Probe reads a 320 × 240 picture from
+the render service, so changes in its source picture also arrive at the next update. Raster's x1 mode adds the
+wait for a complete field. Fine horizontal detail requires enough samples per line and enough source pixels.
 
 Slow scan. Video Probe (SLOW param 9), Raster (SLOW param 2) and Scan Sync (SLOW param 1) each have a snapped SLOW knob, step 0
 to 7 meaning K = 1, 2, 4 ... 128 (`vclock::slowFromStep`), default 0, which is the old clock exactly. The rule is one pure
@@ -1565,14 +1934,20 @@ Samples a line scale with the sample rate (2.80 x K at 44.1 kHz, 6.10 x K at 96 
 lines of time, 22.5 of them the flyback, so fewer lines come round faster (120 lines at x1 is about 110 pictures a second,
 434 samples a picture). Sharper means slower: every doubling of the columns doubles the time a picture takes.
 
-Raster with K above 1 builds the picture over K fields and does not need a whole picture in the 32768-sample ring (x64 at 48 kHz
-is 51 200 samples). The renderer keeps a held picture per bus (`raster_scan::Held`) and, on every pass, takes the samples stamped
-after the last one it painted (`SignalRing::readSince`, up to 8192, so a pass that skips a field or two loses nothing) and
-paints their cells into it (`raster_scan::paintSince`); the rest of the picture keeps the previous pass, so the screen shows a
-steady picture refreshed from the top down. With both X and Y placed the held picture is cleared when a new slow picture starts,
-since a placed sample can land anywhere. Scan Sync at K above 1: TOP once per slow picture (K fields apart, tested to one
-sample), DOWN over the whole slow picture, LINE and ACROSS on the slow line. Beyond 320 columns (x128 at 48 kHz, x64 at 96 kHz)
-a cell is narrower than a pixel of the picture Probe reads, so the extra samples add nothing: the tests stop short of that.
+At SLOW above x1 Raster paints each new slice into a held picture. With both axes on the clock, the
+new picture gradually overwrites the previous one. Patching either axis clears the picture at the next
+picture boundary so deflected samples cannot leave permanent trails. JOIN carries the previous sample
+across render passes and breaks the join if samples were missed.
+
+Raster allocates a 65,536-sample capture bank (1 MiB) on first use of each slot and retains it for safely
+reusing that slot. At x1 the complete field plus a small interpolation margin must fit in 32,768 samples,
+which covers 600 lines at 768 kHz (about 30,385 samples). At higher rates, check that
+`floor((LINES + 22.5) × sampleRate / 15734.27) + 3 ≤ 32768`. At SLOW above x1, a render pass can paint up
+to 32,768 new samples, regardless of the length of the picture. A longer gap between passes drops older
+samples and restarts the held picture with the newest slice. At 768 kHz that limit is about 42.7 ms. Scan
+Sync at SLOW above x1 still emits TOP once per slow picture. DOWN spans that picture and LINE and ACROSS
+follow each slow line. A horizontal scan finer than 320 columns samples below Video Probe's source pixel
+spacing.
 
 Tests (x1 and slow). Fixed X and Y return the known pixel's R, G and B (0.03 V). 2 bars a line at 48 kHz and 6 bars a line at 192 kHz give 1
 and 3 rising edges a line over 196 lines (to within 2). The round trip (test picture, Video Probe SCAN, Raster at the same LINES)
@@ -1599,18 +1974,21 @@ LINES 0, FILL 1; inputs BRIGHT 0, X 1, Y 2, R 3, G 4, B 5; output BUS 0. Append-
 ### Scan Sync (VRU–28)
 
 `src/ScanSync.cpp` (module and panel) and `src/scan_sync_math.hpp` (the outputs as a function of a `vclock::Clock` and a
-frame, no Rack types). No video bus. `process()` rebuilds the clock when the sample rate or LINES changes (a few doubles,
-no allocation) and sets four voltages from `args.frame`. The panel is 10 HP (50.8 mm): the standard header, two stepped knobs
+frame, no Rack types). No video bus. `process()` rebuilds the clock when the sample rate, LINES or SLOW changes (a few doubles,
+no allocation) and sets four voltages from `args.frame`. The new clock applies immediately at the same engine frame, so phase can jump. The panel is 10 HP (50.8 mm): the standard header, two stepped knobs
 LINES (8 to 1050, default 240) and SLOW (x1 to x128), and four plated outputs at y 118, 11 mm apart, labelled TOP, DOWN, LINE
 and ACROSS. Param 0 is LINES and param 1 is SLOW. Outputs 0 to 3 are TOP, DOWN, LINE and ACROSS. The LINES tooltip reports the rate at the selected SLOW.
+SLOW accepts a typed factor such as `32` or `x32`. Saved values are steps 0 to 7. A legacy LINES-only preset
+loads at x1. Scan Sync has no CV inputs. Match the destination’s effective settings, including its line presets and
+CV. Use 240 lines and x1 for fixed-clock clients such as Video Oscillator’s scan-sampled inputs and Colorizer’s level CV.
 
 - TOP is 10 V while `frame - n x spf < min(1 ms, half a field)`. DOWN is `10 V x min(1, fieldPhase / (lines / (lines +
   22.5)))`, so it reaches 10 V at the bottom of the last visible line and holds through the flyback. LINE is 10 V while
   the time since the line start is under `min(1 ms, half a line)`. ACROSS is `10 V x linePhase`. LINE and ACROSS count all
-  `lines + 22.5` lines, flyback lines included. The last line of a field is half a line (1.5 samples), so its pulse runs straight into the first line's
-  pulse of the next field and the two read as one on a rising-edge counter (15 705 edges a second at 48 kHz, not 15 734).
-  Left as it is: a narrower half-line pulse could miss every sample. A full line holds at least three samples, so it
-  always has its own pulse.
+  `lines + 22.5` lines, flyback lines included. At x1 and 48 kHz the final half-line is about 1.5 samples.
+  Its pulse joins the first line’s pulse at the next TOP, producing one sampled rising edge across the
+  boundary. At x32 the final half-line is about 48.81 samples and the pulse is 48 samples, so the gap can fall
+  between samples. At 48 kHz and 240 lines, LINE rises at 10 of the first 12 TOP boundaries after frame zero.
 - `scan_sync_module_test` runs the module into the Deflection Yoke's H coil input and compares pictures out to field
   660. The top 40 rows are left out of the comparison: the coil filter (3 kHz, about five lines) smooths the ramp's restart by
   an amount that depends on where the restart falls between two samples.
@@ -1650,10 +2028,11 @@ ends at the last boundary. `testFieldWindowStep` in `tests/bus_test.cpp` pins th
 sample lands on the line `(sample - window start) / S * (lines + 22.5)` (three steps, worst error 0.7 of a row of 640), a step
 written before the window is on every line, and a step written after the window's end is not in the picture yet.
 
-Scope Trace does not use a field window. It reads the newest samples (`signalRingReadLatest`,
-`src/video_graph_renderer.cpp:862` and `:884`), so the newest end of its trace is only a render tick old: up to 16.7 ms, 8.3
-ms on average, plus the screen. With a trigger the trace starts at the trigger point and can end up to one window
-older. Video Probe goes the other way: it is one picture late (`docs/architecture.md`, "Video Probe").
+Scope Trace captures audio continuously in its own buffer. When it free-runs, the newest end of the
+trace is up to a render tick old (about 16.7 ms at 60 Hz), plus display latency. An X-triggered window
+can end up to one TIME window earlier. An external TRIG window can hold longer, while its samples
+remain in the capture buffer. Video Probe goes the other way: it is one picture late
+(see "Video Probe").
 
 ### Deflection Yoke
 
@@ -1664,37 +2043,72 @@ Rack types: the RATE mapping, the waveforms, every CV scaling and the S coil str
 and `DeflectionYokeSignalChannel` in `src/video_engine.hpp`, and `renderDeflectionYokeFrame` in
 `src/video_graph_renderer.cpp` (beam side).
 
+#### Rigid raster rotation
+
+SPIN (param 60) uses the Rotator's bipolar quadratic rate and display, from −2 to +2 turns per
+second. SPIN CV (input 39) adds to the knob before the curve, with 5 V full scale. ANGLE (input 40)
+adds one turn per 10 V to the accumulated angle. Positive angles turn counterclockwise. Unpatched
+or non-finite CV contributes zero.
+
+The module integrates the turn per Rack sample, dividing elapsed time by SLOW. REF, FINE, PHASE
+and HI RES apply to the coil or zoom oscillators. The module publishes one rigid angle with the
+control snapshot, so every scanline and consumer sees the same turn for that snapshot. Because the
+angle travels in the bus snapshot at control rate while the scan capture is read separately from the
+signal ring, a rendered frame can pair an angle with coil samples up to about a field apart. RESET
+zeros the phase on its rising edge (while keeping any ANGLE voltage offset). Initialize zeros it and
+restores the knob default. Bypass pauses it without refreshing cached oscillator rates on resume, and
+changes to the sample rate preserve accumulated turns. Patch data saves the phase alongside the other
+oscillator phases. Older patches and presets without SPIN restore SPIN to zero and zero `spinPhase`
+(including JSON without a `data` block).
+
+With a nonzero angle the renderer rotates the landed beam corners in pixels about the same centre
+as the S coil (`width/2, height/2`). This rotates the regular scan, coil deflection and retrace
+together. The turn commutes with centred zoom. The spinning path uses a separate rotated beam spot
+(`crt::RotatedBeamSpot`) and rotated `SPOT X` blur (`beam_response::finishRotated`) so scanline width
+and brightness stay steady across angles while leaving stationary callers untouched; persistence and
+glow stay screen-relative. Clamp enables synthetic border extension whenever the rotated corners exceed
+what the bounded grid supplies, Wrap tiles the rotated strokes on the screen grid, and Black clips them
+at the viewport. The stationary corner and deposit loops retain their float arithmetic. Before scan
+capture starts, Clamp and Black use the Rotator sampler and Wrap tiles the turned source on the screen
+grid to match the running beam path. All consumers use the same graph path.
+
 #### Clock, coil response and beam controls in 2.7
 
-Params 28–59 and inputs 29–38 are appended. The original 20 HP stays on the left,
-and `src/deflection_yoke_layout.hpp` supplies the right-hand 17 HP. The signal channels,
+Version 2.7 appended params 28–59 and inputs 29–38. The right-hand 17 HP and the row
+below the coil inputs are set out in `src/deflection_yoke_layout.hpp`. The signal channels,
 including the side bank, are ordered H, V, zoom, S. The panel orders the coils H, V, S, zoom.
 
 - `src/yoke_drive.hpp` combines the analytic clock and the captured phase. A signed ratio step n
   gives n+1 cycles for nonnegative n or 1/(1−n) cycles for negative n. FIELD keeps the field
   number modulo the divisor. LINE restarts each field so the half-line of flyback cannot invert
-  alternate pictures. V/OCT, FINE and DRIFT accumulate only their difference from the clock rate.
-  RESET cancels the clock phase at that sample without changing the clock for any other module.
+  alternate pictures. V/OCT and FINE scale the reference rate, then DRIFT adds up to ±2 Hz in all three
+  modes. Locked oscillators accumulate only their difference from the clock rate. RESET cancels the clock
+  phase at that sample. Patch JSON stores these offsets separately from the free phases.
 - Free oscillators at neutral settings follow the existing signal path. HI RES, a reference or a
-  changed winding setting reconstructs the drive at 256 samples per sweep. The renderer
-  interpolates phase across wraps, applies the waveform and the audio-rate gains, then cross-couples
-  H and V. Each winding has a polarity bias, soft saturation, backlash, a low-pass and an optional
+  changed winding setting reconstructs the drive at 256 samples per sweep. The fourteen auxiliary
+  values store four drives, four gains, Z, BLANK and each drive’s source, waveform and reference encoding.
+  The renderer interpolates compatible phases across wraps and cross-couples H and V. Each winding has a polarity bias, soft saturation, backlash, a low-pass and an optional
   resonant state-variable filter. FILTER blends the filtered signal with the shaped drive. The final
-  22.5 lines prime the filters before a field. This is a controllable model of coil behaviour.
+  22.5 lines prime the filters before a field. A stationary drive starts at its low-pass and resonant
+  equilibrium. With HYST enabled and a preceding complete field available at x1, the renderer replays
+  it to prime the current field. This preserves the previous reversal across TOP without tying the result
+  to render cadence. A rolling capture uses its retained flyback as the available history. At full SAT the
+  gain near zero is about 5×, and a unit drive stays at unity before filtering.
 - X MOD and Y MOD are ordinary dependencies of the node. Resolve both before using the renderer's
   shared displacement buffers. Read the brightness at scanline centres, interpolate at the boundaries
   between cells, subtract 0.5 and apply the signed amount. These offsets join H and V before rotation
   and zoom. A zero amount skips the entire branch. A cycle needs a Frame Delay, as elsewhere.
 - Z and BLANK are read at each cell's scan time. RETURN deposits a white stroke to the next line's
-  start with a maximum energy of 18% of the nominal white sweep. COMP interpolates between uncompensated
+  start with a maximum energy of 18% of the nominal white sweep. Wrap tiles the return as well. COMP interpolates between uncompensated
   light and the original occupancy correction. The ordinary position, colour and gain calculations
   retain their original float order. The optimized patch comparison also checks this order.
 - `src/beam_capture.hpp` uses the complete fractional field at x1 if it fits the 16384-sample read.
   At higher sample rates with long rasters (for example 1050 lines at 384 kHz) or SLOW above x1, it
   gathers successive audio chunks into a rolling window. Each new sweep replaces the preceding picture from the top.
+  Retained samples keep their original field number so a divided carrier changes only as the beam reaches it.
   The renderer keeps at most 262144 samples per channel plus interpolation margin, taking a regular
   stride for very long scans. A missed chunk restarts the capture. The video source itself stays live.
-- `src/beam_response.hpp` applies horizontal Gaussian spread and per-channel offsets to incoming light.
+- `src/beam_response.hpp` applies horizontal Gaussian spread (sigma capped at 8 pixels) and per-channel offsets to incoming light.
   A TIMED exposure uses the elapsed audio stamps. For 60 Hz retention r and time multiplier m the
   per-channel base is b = r^(1/m). After d nominal frames the old light is multiplied by b^d and
   incoming energy by (1−b^d)/(1−b). Two half exposures of a fixed picture equal a whole one. With
@@ -1705,8 +2119,8 @@ including the side bank, are ordered H, V, zoom, S. The panel orders the coils H
 Design basis (rework of 2026-11-09). The module is modelled on the behaviour of extra coils on a monitor's
 deflection yoke, driven by
 oscillators, that move the scanned picture: a horizontal coil, a vertical coil and a third, hand-wound "S
-curve" coil. The oscillators give sine, triangle and square waves from about 10 Hz to 30 kHz, and 30, 60 and
-90 Hz give the most symmetrical pictures. Enough level folds the picture over on itself, DC through a coil
+curve" coil. The oscillators give sine, triangle and square waves from 0.1 Hz to 20 kHz in FREE. Rates
+near 30, 60 and 90 Hz give the most symmetrical pictures at the default line count. Enough level folds the picture over on itself, DC through a coil
 shifts the raster, and the normal scan can be collapsed to a line or a point so that the coils draw alone:
 60 Hz on both gives a circle, 120 Hz against 60 Hz in phase gives a bow tie or a figure 8, and 30 Hz on a
 collapsed horizontal scan gives two sine shapes half a cycle apart. The module follows that behaviour. It is
@@ -1726,7 +2140,7 @@ V_SIZE, ZOOM, Z_RATE, LINE_CURL, TWIST, FLIP_H, FLIP_V, EDGE, LINES, SPOT, COIL,
 the video bus token; an audio-rate input for each coil and for zoom, which replaces that oscillator; RESET;
 and a CV jack for every other control except the WAVE and EDGE switches and the ZOOM amount. Output: the
 video bus token, with a SIG light. A fresh module works at once: DEPTH 0.5, H amount 0.75, all three rates
-at 60 Hz, everything else neutral (S amount 0, both SIZE at 1, phases 0, waves sine, ZOOM 0, EDGE black).
+at 59.94 Hz, everything else neutral (S amount 0, both SIZE at 1, phases 0, waves sine, ZOOM 0, EDGE black).
 Before the rework a fresh module had DEPTH 0, H amount 0 and rates of 28.3 Hz, which drew nothing. A saved
 patch keeps its own values either way.
 
@@ -1737,7 +2151,8 @@ Signal side (audio rate):
   its exact Hz) and the knob's end, v = 1.0812, is 20 kHz. The mapping is the unclamped
   `deflection_yoke::rateHzFromKnob`; the shared `expHzFromNormalized` clamps to 0..1 and is left alone. One FINE
   ratio (+/-50 cents) scales the H, V and S rates together, so circles stay circles. Each rate has a 1 V/oct
-  input (clamped to +/-10 V). An oscillator never runs below 1 mHz or above 0.45 x the sample rate. The zoom
+  input (clamped to +/-10 V). In FREE, DRIFT adds after pitch and FINE. The resulting FREE frequency
+  runs between 1 mHz and 0.45 x the sample rate. The zoom
   oscillator is a sine, Z RATE 0.01 to 20 Hz (default 0.5 Hz).
 - WAVE picks sine, triangle, square or DC per coil. DC is a constant +1: through a coil it shifts the raster,
   and through the S coil it turns the picture a fixed angle. PHASE offsets all four oscillators together;
@@ -1747,8 +2162,9 @@ Signal side (audio rate):
 - A cable on a coil input (H, V, S or zoom) replaces that oscillator: +/-5 V is +/-1, limited to +/-2.
 - Level. DEPTH is the master level of the three coils. The H and V channels carry
   `DEPTH x AMOUNT x source x 0.5` in picture widths and heights, so full scale moves the picture by half its
-  width (or height) and it can leave the screen completely. The S channel carries `DEPTH x AMOUNT x source`
-  as a plain strength, and the renderer multiplies it by `kSCoilRadians`. The zoom channel carries
+  width (or height) at unity zoom before winding effects. A ±10 V cable at full depth and amount can move
+  the raster a whole width or height. The S channel carries `DEPTH x AMOUNT x source`
+  as a plain strength, and the renderer multiplies it by the selected S range in radians. The zoom channel carries
   `2 x ZOOM x signal`. The renderer uses zoom = 1 + value, clamped to 0.02 to 4, so zoom near 0 collapses the
   raster toward a point and zoom above 1 overscans. Each sample the module pushes these four values (H, V,
   zoom, S) to its signal ring, one channel each (`DeflectionYokeSignalChannel`).
@@ -1786,7 +2202,7 @@ Beam side (per render):
   against the previous build at the default settings and at a saved-patch set, X 0.85, DEPTH 0.55, RATE 0.35).
   The general one does the new work in this order, all in pixels so a circle stays round: the normal scan,
   scaled by SIZE, plus the H and V coils (`ox = fw ((gx - 0.5) hSize + dx)`, `oy = fh ((gy - 0.5) vSize + dy)`);
-  then the S coil rotates (ox, oy) about the centre by `S x kSCoilRadians`, where a positive angle turns the
+  then the S coil rotates (ox, oy) about the centre by S times the selected range in radians, where a positive angle turns the
   picture clockwise on screen; then zoom scales the result about the centre. A window whose S signal stays
   under `kSCoilMinSignal` (1e-5) is drawn as if the coil were off.
 - **Collapse brightness.** `depositPath` gives every cell the same energy whatever its path, so a raster
@@ -1813,9 +2229,12 @@ Edge modes apply to where the beam lands:
 - **Black.** Cells that land off the screen deposit nothing. Cells outside the source are not drawn.
 - **Clamp.** The source is extended with its edge colour. The beam keeps going, so extra cells
   beyond the first and last column, and extra scanlines beyond the first and last line, carry the
-  edge colour. Their count covers the largest excursion of the picture (costs more, see the bench). With
+  edge colour. The extension stays within one additional raster width and height per side. Deep zoom, CURL and TWIST
+  extend the landed border to the viewport within that grid. TWIST uses a wider spot for the synthetic
+  border sweeps, proportional to SPOT. The real sweeps retain their original spot and gaps can appear
+  where they spread apart. With
   the S coil it also covers the rotation's reach, `half diagonal x (sin t + 1 - cos t) x largest zoom` with
-  `t = min(pi/2, largest S x kSCoilRadians)`, so a turned raster shows no dark corner. On an axis whose SIZE is
+  `t = min(pi/2, largest S x range)`, with range in radians, so a turned raster shows no dark corner. On an axis whose SIZE is
   below 1 there is no extension: a smaller raster shows its own edge, so Clamp jumps from the extended picture
   to the smaller raster as SIZE passes exactly 1.
 - **Wrap.** Each path is drawn again at each whole-screen offset that reaches the band, so the
@@ -1842,7 +2261,7 @@ COIL x DEPTH x AMOUNT is above about 5 kHz. At the default 3 kHz COIL it never f
 0.6 of the scan speed); with COIL at 8 kHz, DEPTH 1 and AMOUNT 1, a tone folds from about 6.4 kHz up, and 1.4
 times the scan speed is reached at the line rate. The V coil folds at 60 Hz and 240 lines once
 `DEPTH x AMOUNT x 0.5` passes about 0.17 picture heights, because the scan crosses a height in 15.25 ms;
-preset 06 sets it to 0.5. The S coil folds at one sine cycle per field once `DEPTH x AMOUNT x kSCoilRadians` passes about 0.26 rad, so the
+preset 06 sets it to 0.5. The S coil folds at one sine cycle per field once `DEPTH x AMOUNT x range` passes about 0.26 rad, so the
 default DEPTH of 0.5 with a full S amount (0.25 rad) sits just under it (preset 07), and DEPTH or the S
 amount past that is where the fold-over starts.
 
@@ -1857,29 +2276,58 @@ Timing notes.
   internal coil.
 - 30 Hz is one cycle in two fields, so alternate fields are displaced in opposite directions. With
   persistence both stay visible: two images half a cycle apart (preset 08). How they look depends on the
-  PERSIST setting and the frame cadence of the Display.
+  PERSIST setting. With field recovery off, the frame cadence of the Display also matters.
 - Near the line rate the ring is the limit: at 48 kHz a line lasts 3.05 samples, not a whole number, so the
   sample grid slips against the start of each line by 0.05 sample and the pattern repeats about every 20 lines
   (12.3 per field in the ripple measurement). A tone at the line rate has only 3.05 samples per cycle, so the
   picture shows this sampling beat as well as the tone. This is the "scallops" look and is expected.
 
-Presets. `presets/DeflectionYoke/` holds twelve `.vcvm` files. Each lists all 28 params and pins the four
-oscillator phases to 0, so a load always starts the same. Rates are stored as knob values. 00 Neutral
-changes nothing. 00 to 02 are the earlier presets retuned to the 60 Hz home rate (02 also lowers V to 0.5,
-so its 60 Hz sweep stays under the fold point). 03 to 05 keep their stored values, with V RATE set equal to
-RATE because the old files never stored it. 06 to 11 set up the manuals' recipes: 06 Fold Over (V coil at
-60 Hz, DEPTH and V amount full), 07 S Curve (S coil at 60 Hz), 08 Two Images (H coil at 30 Hz, more
-persistence), 09 Dancing Line (H collapsed, H coil at 243 Hz), 10 Circle (both collapsed, 60 Hz, H amount
-0.75 and V amount 1.0 so the 4:3 picture draws a round circle) and 11 Bow Tie (V at 120 Hz in phase with H,
-both collapsed).
+The saved module data keys `reverseScan`, `recoverField` and `wideSCoil` are false when absent. In
+physical scan reversal, each selected axis reflects its normal coordinate about the centre before curl,
+twist, SIZE and coil displacement. Scan time, input picture and X/Y map order stay forward. The
+synthetic Clamp border on each reflected axis extends toward the corresponding reversed screen edge.
+An axis at SIZE zero contributes no normal deflection in either direction. The legacy flip instead
+reverses the source column or row order.
+
+Field recovery, with PERSIST above zero and a complete x1 capture, paints at most one missed field
+immediately preceding the current one. The renderer skips a field it already drew and ignores older
+missed fields. It uses the captured H, V, S, zoom, Z and BLANK samples with the current input picture,
+maps and control settings. FRAME applies one persistence step per exposure. TIMED dates the previous
+exposure one exact field period before the current audio timestamp. The RESET input clears that mode’s
+stored light, excludes windows from before the reset from recovery, and suppresses a current field
+whose visible scan already ended before RESET. The regular current field can contain the reset itself.
+Rolling and decimated capture continue to draw one picture per pass.
+
+The S rotation acts on total displacement in pixel space. Wide range doubles the angle per unit of
+captured S signal to 1 radian at full internal drive. It also enlarges the Clamp extension budget.
+The angle and rotation model are software choices. The 1980 manual describes compression and elongation
+with the continuous-wind yoke, and the 2016 revision shows distorted rasters driven at 60 and 180 Hz.
+[Raster Manipulation Unit: Operation and Construction](https://www.videohistoryproject.org/raster-manipulation-unit-operation-and-construction)
+[Revised construction guide, pp. 30–31](https://cdn.experimentaltvcenter.org/vhp/sites/default/files/pdfs/Wobbulator_doc_appended.pdf#page=30)
+
+The FIELD carrier covers 262.5 lines at the default LINES. At x1 only 240 of those lines are visible,
+leaving approximately 31° of the circle in flyback. At x2 the visible interval covers a full period
+plus part of the next. With both sizes at zero and FILTER at zero, H FIELD x2 and V FIELD x2 produce
+a closed circle at H AMT 0.75, V AMT 1 and V PHASE 0° on a 4:3 picture. V PHASE is an offset from
+a built-in +90° lead. For the historical in-phase 2:1 bow tie, set H x4 and V x2 at −90° V PHASE.
+H x6 and V x4 similarly close a 3:2 figure.
+
+Presets. `presets/DeflectionYoke/` holds 23 module presets with all 61 parameters. They zero the five
+free oscillator phases and reset the locked offsets. Rates are stored as knob values and presets
+leave the output bus in place. 00 Neutral clears the raster effects, 01–07 cover single-axis bends,
+curl, twist, flip, fold and the S curve. 08 Two Images keeps the 30 Hz free oscillator and enables field recovery. 09 Dancing
+Line collapses H and sets the H coil to 243 Hz. 10 Circle and 11 Bow Tie offer the free-running
+figures. 12–16 demonstrate Field Fold, Line Weave, Ringing Square, Phosphor Return and Picture
+Steering. 17–21 provide Reversed Bend, Double Sine, S Vortex, Closed Circle and Closed Bow Tie.
+22 Turning Raster bends a field-locked grid with a steady spin.
 
 Known limits.
 
-- A rotated stroke keeps its Gaussian across rows and its linear spread along x, so a turned line loses a
-  little light (about 3% at 0.5 rad, 10 to 12% at 1.2 rad).
+- Under S-coil rotation alone (SPIN and ANGLE at zero), a rotated stroke keeps its Gaussian across rows
+  and its linear spread along x, so a turned line loses a little light (about 3% at 0.5 rad, 10 to 12%
+  at 1.2 rad). Rigid SPIN/ANGLE rotation uses a rotated spot instead.
 - Clamp shows the smaller raster when a SIZE is below 1 (it jumps at exactly 1), and a point loses its colour.
 - Near the line rate the ring's sample spacing, not the model, limits the picture (see the timing notes).
-- Two Images depends on PERSIST and on the frame cadence of the Display.
 - The S coil mechanism and its strength are inference (see above).
 
 Render size: the Display renders at its on-screen size (see "Display panel"). Test proofs use
@@ -1887,26 +2335,27 @@ Render size: the Display renders at its on-screen size (see "Display panel"). Te
 
 ### Scope Trace
 
-- Captures every sample into its ring at full rate (the ring is not decimated, so nothing
-  aliases). TIME sets the displayed window in seconds:
-  `10^(-3 + 2 * TIME)`, from 1 ms to 100 ms, where TIME is the knob plus its CV (see "Scope Trace
-  controls and CV"). The TIME knob shows the window in ms. The renderer does thin a long window when
-  it draws: at most 4096 points, one in every `stride` samples (a 100 ms window at 48 kHz is 4800
-  samples, so stride 2).
-- The fallback tone (used for an unpatched X or Y) advances once per sample at
-  `scopeFallbackHz(TIME)`, which is two cycles per window (399.05 Hz at the default
-  TIME, whose window is 5.012 ms). The Hz is the frequency the oscillator actually runs at. Its shape depends on
-  the mode (`scopeFallbackSignal`): XY and Polar get the Lissajous pair, Oscilloscope a
-  sine, Dual a sine plus a triangle at the same rate.
-- Trigger (Oscilloscope and Dual only; XY and Polar free-run on the newest window). The
-  window starts at a rising edge of X through the trigger level (TRIG LVL, 0 V by default),
-  the latest one that leaves room for the window in the newest 2 x window samples. It is a
-  Schmitt trigger centred on the level: armed 0.05 below it and fired 0.05 above it, in
-  channel units (volts / 5), so 0.25 V either side (see `scopeFindTrigger`). A periodic input
-  therefore draws the same picture each frame. If there is no edge in range (auto, which
-  includes a level the signal never reaches), the window free-runs. The optional TRIG input
-  stamps the ring on its rising edge through the level (`signalRingMarkTrigger`); with a cable
-  patched, the window starts at the newest stamp that has a full window after it.
+- Patch audio or CV to X IN and Y IN and route BUS to Display, Syphon Out or another VRU video input.
+  XY maps X and Y to the two axes. Oscilloscope puts time on the horizontal axis and X on the vertical.
+  Dual trace draws X above Y, both against time. Polar uses X as angle and Y as radius. Z controls
+  beam brightness in all four modes. Factory presets keep the module's allocated bus. A saved
+  patch still restores its preferred bus id when available.
+- TIME sets the window to `10^(-3 + 2 * TIME)` seconds, from 1 ms to 100 ms. The knob shows
+  milliseconds. Scope Trace captures X, Y and Z at the full Rack sample rate. Its dedicated buffer
+  holds 131,072 samples per channel and reads up to 38,400 samples for the picture, with up to
+  76,800 samples for the X-trigger search. This covers the complete TIME range through 384 kHz.
+  Above 384 kHz, the longest displayed window is 38,400 samples divided by the sample rate
+  (50 ms at 768 kHz). SWEEP, SYNC and the fallback tone still use the requested TIME. The renderer
+  thins long traces to at most 4096 points. The trigger search uses the full-rate capture.
+- An unpatched axis uses the corresponding fallback signal. X is a sine at two cycles per TIME
+  window (399.05 Hz at the default 5.012 ms). XY and Polar use a continuous Y sine at 1.51 times
+  the X frequency, starting a quarter turn ahead. Oscilloscope draws X alone. Dual trace uses a
+  Y triangle at the X frequency.
+- Oscilloscope and Dual trace wait for a complete window at startup, after RESET and after a
+  sample-rate change. XY and Polar free-run with the newest samples as soon as two are available.
+  The time modes prefer the newest complete external TRIG window, then the newest X crossing with
+  a complete window in the last two window lengths of available history. If neither is available,
+  they draw the newest complete window. See "Scope Trace trigger level, SWEEP, SYNC and RESET".
 - The mode name is drawn on the panel under the MODE knob (`ScopeModeReadout`). MODE is a
   snap switch with four positions (0 to 3); the param, the knob range and the seqlock
   payload all carry it unchanged.
@@ -1987,7 +2436,7 @@ rotation, INTENSITY and BLOOM move 1/5 of a unit per volt (as on the Deflection 
 (INTENSITY and BLOOM run 0 to 2, so 10 V sweeps their whole knob). TIME, HUE, DWELL, DECAY and BEAM
 move 1/10 per volt, so 0 to 10 V sweeps the whole knob. The trigger level is already in volts, so its
 CV adds volts one for one and the sum stays within +-5 V. There is no smoothing: every jack is read
-once per sample, as before, and the sum is a multiply and an add. The TIME jack already worked this way
+once per sample. NaN and infinite inputs are treated as 0 V. The TIME jack already worked this way
 (knob + V x 0.1), so +100 % reproduces it. HUE wraps instead of clamping, because a colour wheel has
 no end: a negative sum comes round from the top, and a knob at 1.0 wraps to 0, which is the same colour.
 
@@ -2008,34 +2457,26 @@ patched into Z the beam is always full.
 
 ### Scope Trace trigger level, SWEEP, SYNC and RESET
 
-- Trigger level. TRIG LVL (-5 to +5 V, default 0) is the level L. With a cable in TRIG, the module
-  runs a Schmitt trigger on that jack with thresholds L and L + 10 mV; each rising crossing stamps the
-  ring. At the default level a 0/10 V gate still fires on every gate. (The old thresholds were
-  0.1 V and 2 V.) With TRIG unpatched, the renderer finds the crossing in X itself:
-  `ScopeTraceParams::triggerLevel` carries L in channel units (volts / 5) to `scopeFindTrigger`,
-  which is bit-identical to the old finder at L = 0.
-- SWEEP output: a ramp from -5 V up to just under +5 V over one window, then a snap back to -5 V,
-  where it waits. The window is the TIME window, so the ramp follows TIME and its CV. It runs in
-  every mode, XY and Polar included. Counting is in whole samples: at 5 ms and 48 kHz the sweep is
-  240 samples, rising 10 V / 240 per sample, so the last running sample is about 4.958 V.
-- SYNC output: a 10 V pulse of 1 ms on the sample where each sweep starts. It is never longer than
-  half a window, so at the shortest timebase two sweeps in a row stay two pulses.
-- What starts a sweep (`ScopeSweep` in `src/scope_sweep.hpp`: pure maths, one call per sample). A
-  trigger edge starts it, and triggers that arrive while a sweep runs are ignored (holdoff). With no
-  trigger it starts itself after one idle window, like a scope's AUTO mode, so the period is two
-  windows: one ramp, one wait. The trigger source is the TRIG jack if patched, otherwise a second
-  Schmitt trigger in the module on the X signal (the fallback tone when X is unpatched) with the
-  same L and L + 10 mV band. That trigger paces the sweep only. The drawn window comes from the
-  renderer's own finder, so on a periodic input the two agree but they are not sample-locked.
-- RESET (rising edge, thresholds 0.1 V and 2 V as before) clears the ring, restarts the fallback
-  tone at phase 0, and restarts the sweep on the next sample, even in the middle of one. It now also
-  wipes the phosphor: the module counts RESET edges in `clearSerial`, which travels in
-  `ScopeTraceParams`, and the renderer clears the node's energy field when the number it sees is
-  not the one it last drew with. It is a counter rather than a flag so a RESET between two frames
-  cannot be lost. Only a change of the serial clears, so steady state never clears. The renderer
-  keeps the last serial per bus, so a replacement module that starts on a bus an earlier Scope Trace
-  used (it publishes serial 0 against the stored count) clears the trail once, when it first
-  publishes. `clearSerial` is not saved, and loading a patch does not bump it.
+- TRIG LVL (-5 to +5 V, default 0) sets level L. The TRIG jack arms at or below L and fires at or
+  above L + 10 mV, so 0/10 V gates work at the default level. The first high sample of an already
+  high cable does not trigger. Unplugging TRIG invalidates its earlier edges. Each fresh edge marks
+  a possible start for the time-mode picture, even during sweep holdoff. A marked window becomes
+  drawable after its remaining samples arrive and appears on the next render. With no complete
+  external window in the capture buffer, the renderer looks for an X crossing that arms at or
+  below L − 0.25 V and fires at or above L + 0.25 V.
+- SWEEP rises from -5 V toward +5 V over TIME, then returns to -5 V. SYNC is a 10 V pulse at each
+  sweep start. Its nominal duration is 1 ms or half the TIME window, whichever is shorter, and its
+  edges fall on audio samples. Both outputs run in all four modes. An edge during the ramp is ignored by SWEEP and SYNC. At the end of a ramp another edge
+  can start the next one immediately. With no edge, one idle TIME window elapses before auto-start.
+  The sweep follows TRIG when patched and otherwise uses the X signal with thresholds L and
+  L + 10 mV. With X and TRIG both unpatched at L = 0, the demo sweep starts once per TIME window
+  without an idle interval (241 samples per ramp at the default TIME and 48 kHz). The drawn
+  window uses the independent trigger search above.
+- RESET arms at or below 0.1 V and fires at or above 2 V. On the edge sample it clears captured
+  samples and trigger history, restarts both fallback phases and starts a fresh SWEEP and SYNC.
+  The next render clears the old phosphor. The renderer checks both an instance id and a RESET
+  serial, so a new module always starts with clean phosphor even on a reused bus, and a same-instance
+  data load preserves the trail. Neither the id nor the RESET serial is saved.
 
 ### Scope Trace panel
 
@@ -2086,8 +2527,16 @@ were.
   stepped with RK4 once per audio sample. Speed runs from 0.5 to 32 time units
   per second on a log scale. The X and Y outputs are the attractor's x and y,
   scaled to +/-1 before the output range.
-- CLK is a 1 ms gate.
-- RATE A and RATE B are exponential (0.01 to 20 Hz). The RATE inputs are 1 V/oct.
+- RATE A and RATE B are exponential (0.01 to 20 Hz). The 1 V/oct inputs are limited to
+  ±10 V, and the effective rates are capped at 40 Hz. Phases advance in double precision.
+  The unscaled A sine phase-modulates B by up to 1.7 radians.
+- CHAOS CV adds 0.1 per volt to the normalized speed control before limiting it to 0–1.
+  SLEW applies a one-pole filter to X and Y with up to a 0.2 s time constant.
+- An A wrap latches the current smoothed X into S&H and starts a 1 ms, 10 V CLK pulse.
+  RANGE affects the five modulation outputs. The CLK low level is always 0 V.
+- RESET sets the two phases to 0 and 0.25 cycles. Initialize returns the entire module
+  to its initial state. Patches store both phases, the three Lorenz coordinates, the smoothed
+  X and Y, the held sample and the remaining clock time.
 
 ### Behaviour changes for old patches
 
@@ -2125,8 +2574,8 @@ were.
   grows from 24 to 32 MiB.
 - Dual LFO Chaos: RATE knobs read as exponential Hz. A saved RATE value from the
   old linear 0 to 12 Hz scale is read as a knob position, so it will run at a
-  different rate. The CHAOS output looks different. The saved chaos state is
-  dropped unless it is on the attractor.
+  different rate. Factory presets encode their intended frequencies on the current scale.
+  Patches with the old two-dimensional chaos state start at the deterministic Lorenz seed.
 - Scope Trace: the strokes now use the shared CRT beam layer, sampled at 1 px of beam travel (was
   0.5 px) and with the shared glow, so the look is close to the old one. TIME now means the window length (1 to 100 ms), not a decimation
   factor, so the old display does not line up with the new one. The old
@@ -2203,16 +2652,19 @@ the lines up to 90 px over the field). The lift is read unrounded when "Full pre
 when it is off (see "Precision").
 
 - **Scan space.** The beam is drawn with lines as rows and the sweep along columns, so the spot is
-  Gaussian across the line (default sigma 0.22 x line pitch, at least 0.3 px). ROTATE 90 transposes that
-  scan into the output at the end, so the spot stays right on vertical lines too.
+  Gaussian across the line (default sigma 0.22 x line pitch, at least 0.3 px). The row kernel reaches
+  four rows on either side, for a maximum of nine taps. 90 DEG exchanges the final output axes.
+  ANGLE turns the sweep before projection.
 - **Energy.** Each segment deposits `0.8 x pitch x INTENSITY x Z factor`, with the same calibration
   as the Deflection Yoke, so brightness is the same whatever the line count. The Z factor is
   `(1 + Z-INTENSITY x (2 luma - 1)) x max(0, 1 + beam Z)`. Beam Z is the Z input, read at audio rate:
   -5 V turns the beam off, 0 V leaves it alone, +5 V doubles it. The monochrome beam is a green/white
   phosphor. COLOR takes the beam colour from the source at each point instead.
 - **Scan timing.** DEFLECT X, DEFLECT Y, BLANK and beam Z are read from the signal ring at each point's
-  scan time, `(k + r) x line time`, in a field of the chosen line count (`crt::fieldSeconds`).
-  Deflection is sampled per point, so the lines follow audio-rate signals.
+  scan time, `(k + r) x line time`, in a field of the chosen line count. While a complete field is
+  unavailable or the scan is slow, each captured sample retains its own field phase. With an
+  audio-rate input patched, a segment needs samples for both endpoints before it can emit light.
+  A module that initially has no signal ring retries once per second.
 - **Lift source.** `luma(r, L)` in the `y` formula normally comes from the same picture the line is drawn
   from. With LIFT IN patched it comes from that second picture instead (`ScanProcessorParams::liftBusId`),
   built the same way (band average or bilinear, then bilinear in x). The brightness (`Z-INTENSITY`) and
@@ -2233,7 +2685,7 @@ when it is off (see "Precision").
 `src/scan_processor_layout.hpp` places the 39 HP panel. Its first three columns hold the main controls,
 the audio-rate inputs and the two picture inputs. Each control in the banks on the right sits above
 its bipolar attenuverter and CV input. The live readout below the preset shows the count after CV.
-The original two outputs, ids 0 and 1, publish the same bus token. The signal light is id 0.
+The original two outputs, ids 0 and 1, publish the same bus token. The SIG light (id 0) indicates an active BUS IN source.
 
 | Param ids | Controls in stored order |
 | --- | --- |
@@ -2244,6 +2696,10 @@ The original two outputs, ids 0 and 1, publish the same bus token. The signal li
 | 25–32 | Visibility, transmission, black level, gamma, bipolar, invert, smoothing, detail |
 | 33–39 | Sweep, angle, sampling, timebase, red, green and blue decay |
 | 40–61 | Amounts for inputs 10–31 in jack id order |
+| 62–68 | DCU mode, split, A height multiplier, A zoom, A pivots X and Y, A picture phase |
+| 69–77 | B width, height, position X and Y, zoom, level, pivots X and Y, picture phase |
+| 78–83 | White rescan, pedestal, squeeze compensation, historical blank, manual cue, ANGLE CV as cue |
+| 84–102 | Independent cue offsets switch, then A and B offsets for width, height, X, Y, zoom, level, pivots X and Y, and phase |
 
 | Input ids | Signals in stored order |
 | --- | --- |
@@ -2254,7 +2710,9 @@ The original two outputs, ids 0 and 1, publish the same bus token. The signal li
 | 26–31 | Transmission, black, gamma, smooth, detail, sweep angle |
 
 The first twelve params and first ten inputs retain their defaults, ranges and ids. BUS IN defaults
-to bus 1. Lift and position CV add one unit per 5 V, level adds 0.3 per volt. A new input adds
+to bus 1 when open. An explicit cable from the module's own output to BUS IN reports CYCLE.
+If the open bus-1 default resolves to the module's output, it stays empty. Lift and position CV
+add one unit per 5 V, level adds 0.3 per volt. A new input adds
 `volts × AMT × (max − min) / 5` and the sum stops at the knob limits. COUNT at detent 7 starts from
 the original line preset (128, 256, 525 or 1050). Detents 8 through 1050 set the count directly.
 COUNT CV offsets that base in both cases. Requests below 8 from older direct bus callers retain
@@ -2266,7 +2724,8 @@ use the original 3 kHz coil filters unless the XY sweep reads them as absolute c
 paths run every sample. The new camera, lift shaping, timing, sweep and spot settings refresh every
 32 samples. COUNT and the original beam and picture controls are evaluated every sample.
 The shared video clock always reads `args.frame`. A change of line count, speed or audio rate
-restarts the slow capture. A live video input continues updating during the slow sweep.
+restarts the rolling capture, which can use existing samples on the new clock. SLOW lengthens the
+X, Y, Z and BLANK scan up to 128 times. BUS IN and LIFT IN pictures continue to update each render.
 
 ### Sweep and surface geometry in 2.8
 
@@ -2287,15 +2746,17 @@ a rotation and scales it back afterwards. The renderer chooses one of three poin
 The profile is the brightness of LIFT IN, or BUS IN when it lifts itself. Subtract BLACK, normalize
 by `1 − BLACK`, clamp to 0 through 1 and raise to `1 / GAMMA`. INVERT takes the complement. BI maps
 the result to −1 through 1. A prefix sum per sweep supplies symmetric smoothing and the local average
-for DETAIL. The latter adds back the original height minus this short average. The beam colour and
-Z gain continue to use BUS IN.
+for DETAIL. The latter adds back the original height minus this short average. TRACE RINGS filters
+across the closed seam. TRACE SPIRAL takes its filter neighborhood from adjacent turns where
+they meet, with open ends at the start and finish. WRAP profiles have open ends. The beam colour
+and Z gain continue to use BUS IN.
 
 In 3D the profile times LIFT times DEPTH is the surface height. The view rotates about its adjustable
 pivot in X, Y, Z order. The angles are stored in turns and shown in degrees. Positive Z points at the
 viewer. The perspective scale is `1 / (1 − LENS × Z / DIST)`. A denominator below 1/12 clips that
 point and any segment reaching it. FLAT uses the original vertical lift. A rotated, polar, XY or
-3D sweep uses a round Gaussian spot limited to 3 px sigma, so vertical stretches have the same
-weight profile as horizontal ones. The 90 DEG transpose still follows the entire drawing pass.
+3D sweep uses a round Gaussian spot limited to 3 px sigma and at most 17 taps per axis, so vertical
+stretches have the same weight profile as horizontal ones. The 90 DEG transpose still follows the entire drawing pass.
 
 `src/scan_visibility.hpp` fills triangles between neighbouring projected lines into an invisible
 depth buffer. Rays close the last strip onto the first. The stored value is Z times the perspective
@@ -2306,12 +2767,88 @@ energy among the pieces. Workers own disjoint rows for both depth and light, ski
 of a line when its bounds miss their rows. A fresh energy field receives the new light in TIMED
 mode. The shared exposure rule from the Yoke applies the three decay times before glow and tone mapping.
 
+### Display Control Unit
+
+The right-click **Display Control Unit** menu adds a raster-control workflow to VRU–02. Off uses
+the original signal paths and axis transpose. The menu controls are Rack parameters stored in
+patches and presets. A only assigns every original scan line to A. A split assigns lines by
+their source-row centres and the adjustable split percentage. Alternate lines assigns the first
+original line to A and the next to B, even when the path is folded or rotated. Both groups deposit
+into the same CRT energy field before persistence, glow and tone mapping.
+
+For each group, multiply width and signed height by its uniform zoom. Scale and invert the raster
+about the two pivots, then add H and V position. Set a pivot at 50% for a centred flip, or leave it
+at 0% to pin an edge. The lift and 3D paths use the same in-plane controls. A's bipolar height
+multiplier works on the panel HEIGHT value. B's height has a −2 to +2 range. At zero, raster height
+collapses into one line at the pivot while lift and independent steering can still give it shape.
+Horizontal picture phase offsets the wrapped source lookup, including LIFT IN, before deflection.
+It lets one group travel through the picture with the raster held still. 90 DEG turns the result
+clockwise, carrying a top/bottom split to the right/left of the display. To divide the original
+picture into left and right sections, feed it through a quarter-turn counterclockwise in Rotator
+before the Scan Processor and switch Scan Processor to 90 DEG.
+
+**White luma rescan** weights the white beam by source luma and the Black pedestal. Z IN,
+Z GAIN, blank and group level still act on the beam. The pedestal is the remaining fraction of
+beam energy on a black pixel, so 0% gives black and 100% gives a uniform white beam. Squeeze
+compensation reduces light as the projected raster area contracts, with a finite floor for the
+collapsed line. **Historical BLANK polarity** gives an unblanked beam above 3 V and a cut beam
+at or below 3 V when patched. An open cable unblanks the beam.
+
+HEIGHT CV adds two height units per +5 V at full AMT and traverses zero. WIDTH CV adds four units
+per +5 V at full AMT, and DEPTH CV adds three units of uniform zoom. DEPTH on the panel still
+controls 3D lift. H POS and V POS retain one screen dimension per +5 V, and LEVEL retains 0.3
+per volt. PIVOT X/Y CV feed DCU pivot offsets, with the panel PIVOT knobs available for 3D.
+A mono cable broadcasts to both groups and a two-channel cable provides independent A and B values.
+Per-jack AMT is shared between channels. The 14-value auxiliary bank shares X/Y/Z/BLANK's commit
+stamp. It captures the six final geometry and intensity controls for each group and the common cue
+on every audio sample. Pivot CV updates with the bus settings; saved pivot and phase endpoints
+follow the sampled cue. The same rolling capture handles slow sweeps and partial fields. Each slot
+allocates the bank once on a non-audio thread and can reuse it after release. After a slot shortage,
+the audio thread retries the slot and the renderer prepares its bank if needed.
+
+**Cue** previews the two ends at 0% and 100% in manual mode. Preview turns off cue CV.
+The manual slider interpolates between the ends. By default
+A and B travel towards each other's settings. **Use independent cue offsets** makes each group's
+100% state its own base plus the offsets specified in **Group A end offsets** and **Group B end
+offsets**. Select **ANGLE CV as cue** to add a 0–10 V cue to the manual slider. This reserves the
+ANGLE jack for the cue while the panel ANGLE knob continues to turn the sweep.
+
+- For a ramp hold or reversal, take Scan Sync DOWN or ACROSS through a sample-and-hold or an
+  offset/attenuverter before a DCU input. Use an offset of +10 V and gain −1 for a reversed 0–10 V
+  ramp. For absolute positioning, switch to XY and shift ACROSS or DOWN to −5…+5 V before X or Y.
+  A dual-axis joystick or two offsets patched to H/V POS move the raster, or patch them to X/Y
+  in XY to locate the beam directly.
+- For a repeating marquee, put Rotator upstream of BUS IN, set EDGE to Repeat and sweep Rotator
+  X or Y with a slow ramp. Use the independent horizontal picture phases for A/B offsets on that
+  moving source. For different pictures in the split, combine them upstream with Bus Mixer and
+  a mask, or place two Scan Processors on different branches and combine their pictures afterward.
+- A triggered envelope into ANGLE CV can run the cue. An audio envelope into LEVEL can vary the
+  current group's intensity; its audio waveform into Z moves brightness point by point. Use
+  Colorizer downstream of white rescan to colour the finished luminance.
+
+Scan Sync's clock comes from Rack's sample counter. Match the line count and SLOW, including any
+COUNT CV changes, when a cable needs to line up with the sweep. A 48 kHz engine supplies roughly
+three samples per line at x1, interpolation fills the space between them, and SLOW gives a
+patched waveform more samples per line. Source pictures update at the render cadence. Cable CV,
+a software CRT energy field and sampled bus pictures have their own resolution and timing limits.
+The module has no input for composite video sync and cannot genlock an external analog camera or
+monitor directly.
+
+The raster controls follow the original Display Control Unit and its application examples.
+[Rutt/Etra Video Synthesizer Operator's Manual, pp. 5–7, 17–20, 22](https://vasulka.org/archive/Artists5/Rutt-E/VidSynthCont.pdf)
+and [Bill Etra's system overview, p. 3](https://vasulka.org/archive/Artists2/Etra%2CBill/general.pdf).
+
 ### Tests and benchmark
 
 - `tests/scan_processor_module_test.cpp` exercises the real module and Scan Sync, the legacy ids,
   every new attenuverter, the shared clock up to 384 kHz, projection, lift filtering, visibility,
-  colour, blanking, XY, TRACE and precision. `tests/render_patch_test.py` drives demos 11 to 13
-  twice through the real render service and checks that the frames move and repeat exactly.
+  colour, blanking, XY, TRACE and precision. It also checks ring allocation retry, startup and
+  slow-scan coverage, retained pulse timing and both orders of a return through Frame Delay.
+  DCU tests use Scan Sync DOWN against a white stripe at x1 and x8, and check the split, line parity,
+  quarter-turn, signed-height collapse, independent poly CV and cue endpoints, rescan, historical
+  blank and loading a legacy preset after a DCU preset.
+  `tests/render_patch_test.py` drives demos 11 to 13 twice through the real render service and checks
+  that the frames move and repeat exactly.
 - `make test` checks: flat grey gives 128 evenly spaced, straight lines at the line pitch; a bright
   square lifts the interior lines by LUMA GAIN x luma (32 px measured against 32 px expected); a
   ramp that converges lines gives a brighter bunch than the same energy spread over the pitch (2.4x
@@ -2354,8 +2891,9 @@ Decisions:
     and fades in. The worker never rewrites data behind the reader.
   - Sync follows the picture's wall clock. The sound's timeline is mapped onto the picture's
     (`audioOffset_`, `audioHeadLocal_`). Every worker step compares what has played with `mediaNow()`
-    and realigns when they differ by more than 80 ms (`EngineOptions::audioDriftSeconds`), at most once
-    per 0.5 s. A change of Rack's sample rate also realigns, reopening the track at the new rate.
+    and realigns when they differ in the same direction by more than 80 ms
+    (`EngineOptions::audioDriftSeconds`) for 200 ms. This avoids resetting during Rack's
+    normal block-by-block processing. Realignments are at least 0.5 s apart. A change of Rack's sample rate also realigns, reopening the track at the new rate.
   - Silent while paused, stopped, ended, and at speed 0 (SPEED clamps to 0.25 in the engine, so only
     the reader itself can reach 0). Reverse play does not exist. A ring that runs dry ramps the level
     down over the last 4 ms and gives silence, counted by `audioUnderruns()`. The sound ending before
@@ -2365,21 +2903,26 @@ Decisions:
     file that already contains audio, so ffmpeg is not involved either way.
 - **Pixels.** Frames go into an external frame slot (`video_external_frame.hpp`), and `process()`
   publishes only the slot id on the bus, as Syphon In does. With no frame the bus is cleared, so a
-  removed video does not leave a stale picture. Frames are scaled down to 960 px on the long side,
-  never up. If all 64 slots are taken the module still runs, without a picture.
+  removed video or decode error clears the picture. Frames are scaled down to 960 px on the long
+  side. The decoder uses the track's pixel dimensions, applies quarter-turn rotation and rounds
+  output dimensions to even pixels. It does not correct non-square pixel aspect ratios. If all 64 slots are taken the module still runs, without a picture.
 - **Decoder.** AVAssetReader, reached through `FrameSource`, so `make test` runs the whole engine
   against a fake decoder. The decoder creates no thread. Decoding runs on the module's worker thread
   (`engine.cpp:167`) through `decodeSome()`, called from `step()` (`engine.cpp:379`). The track
-  lookup, `loadTracksWithMediaType`, waits on a dispatch semaphore
-  (`video_player_decoder_mac.mm:240, 246`), so that wait always happens on the worker, never the
-  audio thread. With `RASTERLAB_SYPHON=1`, the default on Apple silicon, the build targets macOS
-  12.0 or later (`Makefile:23` and `Makefile:102`). MKV and WebM are refused by file extension with a plain message,
+  lookup, `loadTracksWithMediaType`, waits up to five seconds per track on the worker. With
+  `RASTERLAB_SYPHON=1`, the default on Apple silicon, the build targets macOS 12.0 or later (`Makefile:23` and `Makefile:102`). MKV and WebM are refused by file extension with a plain message,
   before any decoding.
 - **Transport.** Play toggles (button or rising edge). Stop returns to the first frame and shows it.
   Play after the end restarts from the first frame. With LOOP off the clip stops at the end and holds
   the last frame. With LOOP on it wraps: the decoder rewinds while 8 decoded frames are still waiting
   and each pass has its own timeline offset, so the wrap shows no pause. END fires once per end of
-  clip, including each wrap. LOOP is on when the button is lit or the gate is high. SPEED is
+  clip, including each wrap. The last picture holds for its reported sample duration, including
+  variable-rate and single-frame clips. If that duration is missing, the decoder's video-track end
+  gives the hold time when available, then the engine falls back to the previous frame interval
+  or 1/30 s. The picture defines the endpoint even when the audio track is longer.
+  Stop takes priority over Play on the same Rack sample. Play edges after Stop toggle as usual.
+  Bypass mutes the outputs and clears the video bus while playback continues in the background.
+  LOOP is on when the button is lit or the gate is high. SPEED is
   0.25x to 2x on an exponential knob with 1 V per doubling.
 - **Seek.** Click or drag the thin progress line in the readout to move around the clip. A 10 px
   strip over the line takes a plain left press (no modifier keys) while a clip is loaded; every other
@@ -2388,21 +2931,23 @@ Decisions:
   newest target, in a flag next to the load request but separate from it: a fast drag skips the
   targets the worker never reached, and a seek never cancels a download. The worker moves the
   decoder (`FrameSource::seek`; AVAssetReader cannot reposition, so the Mac decoder starts a new
-  reader with a `timeRange` and drops the frames before the target, among them the first sample
-  AVFoundation hands over, which is stamped with the start of the range), then shows the first frame
-  at once. That is the first frame at or after the target, up to one frame late (33 ms at 29.97 fps,
-  measured on a real file). Playing keeps playing from there. Paused stays Paused with the new frame.
-  Ready and Ended become Paused, so Play continues from the sought spot instead of rewinding. A seek
-  never fires END and is dropped when a new video starts loading. The target is clamped to the clip,
-  about two frames short of the end. When the decoder finds no frame there, the worker steps back and
-  retries, and in the end falls back to the first frame; only a real decoder error becomes Error.
+  reader with a `timeRange`), then shows the first frame at or after the target. If the target is
+  in the last held frame, the Mac decoder can show that frame starting at the requested time.
+  Playing keeps playing from there. Paused stays Paused with the new frame. Ready and Ended become
+  Paused so Play continues from the sought spot. A seek never fires END and is dropped when a new
+  video starts loading. The target stops just before the video track end when available. With
+  incomplete timing metadata, the worker can step back and retry. An empty result can fall back
+  to the first frame. A frame decode failure clears the picture and shows an error.
   Positions stay relative to the clip start, also when the file's first frame is not at 0. The
   decision: a drag on the line, not a new control. It needs no new panel element or SVG change, and
   the position is not saved in the patch.
 - **YouTube.** yt-dlp is found in `/opt/homebrew/bin`, then `/usr/local/bin`, then PATH. The format
   is `best[ext=mp4][vcodec^=avc1][height<=1080]` with `--no-playlist`: one H.264 file that
   AVFoundation plays and no ffmpeg merge. It is saved as `<video ID>.mp4` in
-  `asset::user("VideoResearchUnit-video-cache")` and reused on later loads. Nothing is installed. When
+  `asset::user("VideoResearchUnit-video-cache")` and reused on later loads. If a cached copy
+  fails to decode, reloading the link can download a replacement. A failed replacement leaves
+  the old cache entry in place. The menu's link field also accepts explicit file paths and existing
+  relative paths. Other text shows a message and leaves the current source in place. When
   yt-dlp's last line says YouTube refused the request ("HTTP Error 403", `youtubeFailureMayPass`), the
   engine runs yt-dlp again: up to three runs for one link, two seconds apart
   (`EngineOptions::youtubeAttempts`, `youtubeRetryWaitSeconds`). YouTube refuses a download now and
@@ -2435,17 +2980,69 @@ Decisions:
   shorter than the picture, and a decoder that stalls (underrun, counted, no click).
   Dragging on the real panel is not covered; it needs a running Rack.
 
+## Camera (VRU–41)
+
+`src/Camera.cpp` publishes a private Syphon picture on its own bus. The engine reads the freeze button
+and gate, retries the bus id without waiting, and publishes an external-frame slot number.
+The widget's step owns the client and frame-store writes. Each module can mirror or hold its
+own picture; a held frame survives device unplug, suspension and catalogue restarts until the user
+un-freezes or selects another camera. FIT uses the graph's existing resampler into a renderer-owned
+buffer (no per-pass heap allocation), honours non-square pixel aspect ratios (such as 720 × 576 and
+720 × 480) while keeping square-pixel paths bit-identical, and centres the result on opaque black.
+With FIT off the external-frame path fills the raster as it does for Syphon In. The offline renderer
+links a stub client and presents an empty Camera bus. All seven status readouts (`LIVE`, `WAITING`,
+`NO CAMERA`, `NO PERMISSION`, `NO PICTURE`, `NO FREE SLOT`, `HELPER FAILED`) are sized to fit whole
+within the readout box, checked against Nunito-Bold font metrics (`scripts/check-camera-readout.py`).
+
+`helpers/CameraMain.mm` builds into `helpers/VRU Camera.app`. The host opens the signed app via
+LaunchServices whenever the host process has a bundle identifier and the helper bundle exists (a
+missing helper reports `HELPER FAILED`). Capture separates session control (`sessionQueue`) from
+sample-buffer conversion and publishing (`frameQueue`), drains `frameQueue` synchronously after
+`stopRunning`, guards device configuration with `@try/@catch/@finally`, holds the device lock across
+`commitConfiguration` and `startRunning`, reads back the actual mode and pixel aspect ratio, and
+falls back through ranked candidate modes and default device settings before reporting `NO PICTURE`.
+Mode choice (`src/camera_mode.hpp`) is a pure function weighing size and rate together (25, 30, 50 and
+60 fps), filtering to video media only and preferring progressive 8-bit formats on ties. The helper
+publishes through a private `RLSyphonOpenGLServer` (`RLSyphonServerOptionIsPrivate`), passes the
+sanitized property-list-safe server description through bounded, `O_NOFOLLOW`-validated control files
+(256 KiB cap, class-checked fields), holds an `NSProcessInfo` activity while capturing, and writes
+status only on change plus a ~1 s heartbeat. Default camera latches once when capture starts until the
+user chooses again or the device disappears. Shared format ownership follows the order modules joined
+that device's session. Leases last 30 s to survive modal dialogs and window drags, with an explicit
+quit request when the last subscriber leaves and clean shutdown (1.5 s fallback hard exit) on quit,
+idle timeout, `SIGTERM` and host exit. Launch failures and hung workers (stale heartbeat while locked,
+verified by `proc_pidpath` before signalling) are bounded to three retries before reporting
+`HELPER FAILED` with a **Try again** action. See [Syphon implementation notes](syphon.md#camera-helper).
+
+`make` and `make test-package` run `scripts/check-camera-boundary.py` (with self-test) on both
+`plugin.dylib` and `Frameworks/RLSyphon.framework` to reject camera capture, authorisation, CMIO,
+CoreMediaIO and ContinuityCapture symbols and links. `make test` and `make test-package` run the
+signed helper with `--test-pattern` to verify responsible-process attribution, private server
+transport, format ownership, UI-stall lease survival, malformed control files, failure budgets and
+clean lifetime without opening a camera. `make tsan` stresses the Camera handoff across the UI, engine
+and renderer with an in-process frame fixture.
+
 ### Focus (VRU–24)
 
 A single-input processor, bus node type `Focus` carrying `FocusParams` (focus, smear, sharp, converge,
-mix). `Focus.cpp` only publishes the knobs; `renderFocusFrame` does the work with the separable
+mix). `Focus.cpp` publishes the controls at sample rate. An open BUS IN reads bus 1, which stays empty
+if Focus itself owns it. A cabled inactive source emits an empty processor hint so Bus Mixer can
+start a return loop with Frame Delay on either side of Focus. A direct self-patch publishes a
+cycle with SIG off. Bypass clears the owned bus and forwards BUS IN or the open-input token 1.
+Focus retries a missing bus every 256 samples and treats nonfinite control CV as zero modulation.
+
+`renderFocusFrame` uses separable
 running-sum filters in `src/focus_filter.hpp`: box windows with fractional ends, two passes each, so
 the kernel is a triangle. Order: CONVERGE (red and blue shifted by up to 3% of the width, linear
 sampling) while the rows are loaded, then FOCUS (radius up to 6% of the width, rows then columns),
 then SMEAR (rows only, a window of 80% behind and 20% ahead, up to 15% of the width in all), then
-SHARP (unsharp mask, radius 0.4% of the width, amount 3 x SHARP), then MIX against the source. When
-MIX is 0 or every effect is 0 the source frame is swapped through. Scratch buffers are sized only when
-the frame size changes. `tests/focus_test.cpp` (in `make test`, also `focus_test <dir> bench` for
+SHARP (unsharp mask, radius 0.4% of the width with a one-pixel minimum, amount 3 × SHARP), then
+MIX against the source. When MIX is 0 or every effect is 0, the renderer copies the source frame
+without filtering. Horizontal jobs process four rows at once, and vertical jobs work in 64-column
+strips. Scratch planes grow when more pixels are needed, with a third plane for SHARP. Row scratch
+depends on width, the largest active filter window and the number of jobs, and column scratch depends
+on width. `tests/focus_module_test.cpp` checks routing, bypass, slot recovery and nonfinite CV.
+`tests/focus_test.cpp` (in `make test`, also `focus_test <dir> bench` for
 timings) checks identity at zero, MIX, FOCUS reach in x and y, the SMEAR tail and that lines stay
 apart, SHARP overshoot, CONVERGE direction, and writes `focus_contact_sheet.png`.
 
@@ -2456,12 +3053,12 @@ and has no bus output. `VideoProbe.cpp` owns the knobs, jacks and the preview wi
 (namespace `video_probe`, no Rack types) is the per-sample maths and the hand-off, tested by
 `tests/video_probe_test.cpp` (in `make test`).
 
-- Frame path. `VideoProbeFrameWidget::draw()` calls `VideoGraphRenderer::renderBus()` on the selected bus at a
-  fixed 320 x 240 (`kW`, `kH`), the same way Display and Syphon Out render, then `Analyzer::analyze()` turns the
-  RGBA frame into a `Frame`: four summed-area tables (red, green, blue, luma 77/150/29 over 256, as `uint32`),
-  the mean brightness (AVG) and the change from the previous frame's luma (MOTION, mean absolute difference
-  times 8, so 12.5% reads 10 V; the first frame after a gap reads 0). The same frame is drawn as the panel
-  preview with the read point and patch on it. About 3.7 MB for three slots, allocated in the constructor.
+- Frame path. The widget requests a 320 x 240 picture (`kW`, `kH`) from the shared render service.
+  `Analyzer::analyze()` turns each successful delivery into four summed-area tables (red, green, blue,
+  luma 77/150/29 over 256, as `uint32`), the mean brightness (AVG) and the change from the previous frame's
+  luma (MOTION, mean absolute difference times 8, so 12.5% reads 10 V). MOTION is zero on the first delivery
+  after a bus change or a signal gap. The same picture is shown in the preview. About 3.7 MB for three slots,
+  allocated in the constructor.
 - Hand-off. `TripleBuffer` has three `Frame` slots and one atomic index. The widget fills its own slot and
   `publish()` swaps it with the middle slot; `process()` calls `readIndex()` and takes the middle slot only when
   it is marked new. Neither side ever touches a slot the other holds, there is no lock and no allocation, and
@@ -2477,24 +3074,23 @@ and has no bus output. `VideoProbe.cpp` owns the knobs, jacks and the preview wi
 - FRAME. A fixed 10 V pulse, 1 ms long (48 samples at 48 kHz, the length of Scope Trace's SYNC), each time
   `process()` takes a picture it has not read before (`TripleBuffer::readIndex(bool& fresh)`,
   `FrameClock`). Two pictures published before `process()` looks give one pulse; no new picture gives none.
-  The picture is taken on the same sample the pulse rises, so LUMA, R, G and B change at or after it. The
-  per-sample read is `video_probe::Reader::process`, which `VideoProbe::process()` calls and the tests run.
+  A repeat draw or a render that holds an older picture does not trigger FRAME. FRAME reports deliveries
+  from the render service, independently of the SCAN clock, LINES and SLOW. The pulse starts on the same engine
+  sample that takes the new picture. X, Y, SCAN and SMOOTH can change the read between pulses. A Rack cable
+  introduces one engine sample of delay to the receiving module.
 - Sampler. X and Y are knob plus AMT times jack, clamped to +/-5 V, which spans the picture (+5 V on Y is the
   top). At each sample `sample()` averages the square of half-width `halfWidthPx(SIZE)` (0.5 px at SIZE 0, so
   exactly bilinear between pixel centres, up to 120 px at SIZE 1, squared taper) with four reads of each table
   in double precision. Near an edge the square is cut and the average is over what is left. SMOOTH is a one-pole
-  slew (off at 0, time constant 0.5 ms growing to 1 s) on LUMA, R, G and B. GATE reads the unsmoothed luma of the
-  same patch against LEVEL with a margin of 0.03 either side.
-- Limits. The frame is as fresh as Rack's UI frame (60 Hz by default) and one frame late. Since the render
-  service keeps registered buses running (see "Render service"), the widget's `step()`, which Rack calls
-  every UI frame whether or not the widget is drawn, registers the bus and takes the finished picture, so
-  `process()` keeps getting frames while the module is scrolled off screen, at 30 a second when nothing at
-  all is drawn. `process()` still holds its last values when the module is bypassed (no `process()`), when the
-  bus has no signal (no frame is published, the SIG light goes dark and the preview shows NO VIDEO), and
-  when the plugin setting "Keep video running when hidden" is off, in which case only `draw()` takes the
-  picture, as before. When Rack's window is minimised nothing in this plugin can run if Rack stops calling
-  `step()` then; the SDK headers do not say, and this has not been checked in Rack. The hand-off does not
-  tell `process()` that frames have stopped; the SIG light (frame counter checked every 0.1 s) is the only sign.
+  slew (off at 0, time constant 0.5 ms growing to 1 s) on LUMA, R, G and B. GATE compares the unsmoothed luma
+  of the same patch against LEVEL on every audio sample. The hysteresis margin is 0.03 on either side in the
+  middle of LEVEL's range and narrows near the ends. Black always closes the gate and white always opens it.
+- Delivery and hold. With hidden rendering enabled, the widget's `step()` takes finished pictures even when
+  the preview is out of view. The render service caps hidden UI ticks at 30 Hz when no consumer draws.
+  With hidden rendering and the render thread both off, `draw()` feeds the Probe. After 250 ms without a draw,
+  the Probe holds LUMA, R, G, B, AVG, MOTION and GATE until a fresh delivery. In either mode, a confirmed
+  signal loss or bypass also holds those voltages and clears SIG. A pulse already started runs to its
+  normal end. Bypass stops the Probe's render requests. Update rates depend on Rack's UI and render settings.
 - One render, not two. The probe asks the render service for its picture with `mayDerive` set. With "Render video
   on its own thread" on, while a Display, Syphon Out or API reader has the same bus drawn larger in the same 4:3
   shape, the service does not draw the graph again at 320 x 240: it averages the larger picture down
@@ -2505,8 +3101,10 @@ and has no bus output. `VideoProbe.cpp` owns the knobs, jacks and the preview wi
 - Panel (20 HP): the preview at the top (58.7 x 44 mm), a row of X, Y, SIZE, SMOOTH and LEVEL knobs at y 76, AMT
   trimmers for X and Y and the SIG light at y 90, the X, Y and BUS IN jacks at y 103, and eight outputs on plates
   at y 119 (LUMA, R, G, B, AVG, MOTION, GATE, FRAME), 11.8 mm apart on 11.2 mm plates, MOTION and FRAME in smaller type.
-- Params: X, Y, SIZE, SMOOTH, LEVEL, X AMT, Y AMT (0 to 6). Inputs: BUS IN, X, Y. Outputs in the order above; FRAME is the last id, appended.
-  Ids are append-only. Four presets are in `presets/VideoProbe/`.
+- Params 0–6 are X, Y, SIZE, SMOOTH, LEVEL, X AMT and Y AMT. SCAN, LINES and SLOW are IDs 7–9.
+  Older patches and presets that omit them load with SCAN off, LINES 240 and SLOW x1. The four factory
+  presets in `presets/VideoProbe/` explicitly store these defaults. Inputs are BUS IN, X and Y. Outputs
+  are in the panel order above. IDs are append-only.
 
 ### Vector Osc (VRU–25)
 
@@ -2525,64 +3123,79 @@ asks for ("Vector Osc"), so Scope Trace stays a sink. `VectorOsc.cpp` reads the 
   `RATIO_CV_PARAM`, `PHASE_CV_PARAM`, `DETUNE_CV_PARAM`, `WAVE_CV_PARAM`, `FINE_CV_PARAM`, `VOICES_CV_PARAM`,
   `WAVE_Y_CV_PARAM`, `LEVEL_CV_PARAM` after `LEVEL_PARAM`; inputs `FINE_INPUT`, `VOICES_INPUT`,
   `WAVE_Y_INPUT`, `LEVEL_INPUT` after `SYNC_INPUT`. V/OCT has no attenuverter. VOICES can change from sample
-  to sample; a voice that drops out keeps its phase and rejoins from there.
+  to sample. While detuned, a voice that drops out keeps its phase and rejoins from there. At zero detune
+  every voice, including inactive ones, follows the lead voice.
 - Two sides, X and Y, each the average of 1 to 8 voices. X runs at FREQ (C4 times 2 to the knob plus
   V/OCT, 0.06 Hz to 8 kHz). Y runs at X times RATIO; the RATIO knob is a snap list of 19 whole and simple
   ratios (`kRatios`), the RATIO jack adds whole steps (1 V per step) and FINE multiplies by up to plus or
-  minus one semitone with a squared taper. PHASE (turns, plus 10 V per turn from its jack) is added to Y's
-  phase, so at 1:1, sine and a quarter turn X is sin and Y is cos, a circle.
+  minus one semitone with a signed square taper. The FINE readout and entry use semitones. X and Y
+  use a shared double-precision base increment and apply the 0.45 turns per sample cap independently.
+  RATIO and FINE change the speed of the free-running Y phase. PHASE (turns, plus 10 V per turn from
+  its jack) offsets Y; at 1:1 after SYNC, sine and a quarter turn give a circle.
 - Voice k of n has frequency base times 2 to the (DETUNE squared times spread), spread running evenly from
   minus 1 to plus 1 (a single voice sits at 0), so DETUNE 1 puts the outer voices an octave away. Each
   voice's starting phase also gets DETUNE times a fixed constant (`kSkewX`, `kSkewY`), so the bundle opens
   out at once instead of only after the voices have drifted apart. At DETUNE 0 all voices are identical
-  and the average equals one voice. Phases start at 0 on reset and on a SYNC edge, so a patch redraws the
-  same figure.
+  and the average equals one voice. Phases start at 0 on initialization, when loading saved params,
+  and on a SYNC edge.
 - WAVE runs 0 to 1 through sine, triangle, saw and square with a smoothstep cross-fade between
   neighbours; the saw and square use a polynomial step correction so audio-rate figures stay clean. All four
   shapes start at zero (the square at plus 1) and rise, so the quarter-turn relation holds at any WAVE. Y WAVE
   is added to WAVE for Y only.
 - Outputs are plus or minus 5 V times LEVEL for X and Y. Z is brightness following inverse beam speed:
-  speed is the step between samples of the unit (X, Y) point, divided by the step of a unit circle at
-  X's frequency, and Z is 10 V over 1 plus half the speed squared, smoothed with a 2 ms time constant. A
-  resting point gives 10 V, a plain circle 6.7 V, a fast sweep close to 0 V.
+  speed is the step between samples of the unit (X, Y) point before LEVEL, divided by the step of a unit
+  circle at X's base frequency. The target voltage is 10 V over 1 plus half the speed squared. A resting
+  point gives 10 V, a plain circle 6.7 V, and a fast sweep approaches 0 V. Z starts at 10 V after reset and
+  lags speed changes with a 2 ms time constant.
 - Param, input and output ids are append-only. `tests/vector_osc_test.cpp` (in `make test`) checks the
   circle and its radius, 8 voices against 1 at DETUNE 0 for five wave settings, ranges over a grid of
   settings including NaN and out-of-range values, equal samples after reset, the wave ends, the Z levels
-  and the ratio table. Six presets are in `presets/VectorOsc/`.
+  and the ratio table. `tests/vector_osc_module_test.cpp` checks the real Rack module's FINE entry,
+  preset loading and SYNC. Six presets with all AMT values are in `presets/VectorOsc/`.
 
 ### Octoscillator (VRU–23)
 
 Added in the private 2.12.0 build, so it is in the first public release, 2.0.0. CV-only: no video bus, texture, frame or signal-ring allocation. Eight
 independent Lorenz trajectories (sigma 10, rho 28, beta 8/3) expose X, Y and centered Z, giving
 24 mono Rack voltage outputs. A ninth trajectory supplies common movement. RELATE is a convex
-blend of each local coordinate with the corresponding common coordinate, not nonlinear coupling
-or a calibrated statistical correlation coefficient. At RELATE 1 the raw coordinate outputs match
-across channels; local depth/offset can still differ. Local states keep advancing at all settings.
+blend of each local coordinate with the corresponding common coordinate. At RELATE 1 each
+channel takes the common XYZ values directly, then applies its depth and offset. Local trajectories
+keep advancing throughout the blend.
 
 `src/octoscillator_math.hpp` owns fixed-size state and pure voltage maths. RK4 advances at Rack's
 audio rate, subdividing time steps to at most 0.01 Lorenz time units. SPEED is an exponential time
-multiplier (1/256 to 128), not an exact periodic frequency. SPREAD places eight local rates over
-a four-octave span at maximum; each RATE adds +/-2 octaves, with final speed bounded to
-1/1024–128. At the fastest setting the output has rapid irregular movement in the tens-of-Hz
-region; it is not a line-locked or pixel-clock generator. Inputs: SPEED adds 1 V/oct, RELATE
-adds 0.1/V, RESET restarts all nine trajectories at distinct settled seeds. Controls update every
-32 audio samples; integration and all 24 outputs update every audio sample.
+multiplier (1/256 to 128). SPREAD distributes eight local rates evenly across a four-octave span
+at maximum. Each RATE adds ±2 octaves, with final speed bounded to 1/1024–128. The 128× ceiling
+sets the integration speed. The rate of swings and crossings depends on the coordinate and the
+trajectory, with no single periodic frequency or lock to the raster clock. Staggered Doubling uses
+87.5% SPREAD and local RATE offsets from −1.75 to +1.75 octaves, giving successive local rates in
+a 2:1 ratio.
 
-X and Y use tanh scaling at 22 and 28; Z subtracts 25 before tanh scaling at 22, so all three are
-bipolar and bounded smoothly, without clipping plateaus. Per-channel DEPTH (default 0.5) multiplies
-master LEVEL. RANGE selects +/-5 V, 0–5 V (midpoint 2.5 V) or +/-1 V; per-channel OFFSET then adds
--5 to +5 V. A final +/-10 V guard bounds emitted CV. Zero depth in unipolar mode leaves 2.5 V plus
-offset, rather than 0 V. One bipolar activity indicator per channel shows the raw X movement.
+SPEED CV adds one octave per volt, and RELATE CV adds 10 percentage points per volt. The module
+reads both CVs and the knobs at startup and on each tick of the 32-sample divider. RESET is
+evaluated every sample, trips on a rising crossing at 2 V and rearms at 0.1 V or below. It restarts all nine
+trajectories at distinct settled seeds while leaving the controls in place. Integration and all
+24 output voltages update every sample.
+
+X and Y use tanh scaling at 22 and 28. Z subtracts 25 before tanh scaling at 22. Per-channel DEPTH
+(default 0.5) and master LEVEL scale the excursion around the midpoint. RANGE selects nominal
+bounds of ±5 V, 0–5 V or ±1 V before per-channel OFFSET (−5 to +5 V). Actual peaks depend on the
+motion and depth. A final ±10 V guard bounds emitted CV. At zero depth, unipolar mode holds its
+2.5 V midpoint plus OFFSET. The green/red indicator per channel shows the sign and magnitude of the
+blended X before depth and offset, sampled every 256 audio samples. Bypass extinguishes the lights.
 
 Panel is 36 HP: a global control/input row, then eight channel strips, each RATE/DEPTH/OFFSET
 above X/Y/Z output plates. Tooltip names include channel numbers. There are no hidden output
 channel banks or polyphonic-only outputs.
 
-Patch JSON saves all nine XYZ states under `trajectories`. Invalid shapes, nonnumeric, nonfinite
-and out-of-bounds states are ignored. Engine recovery also replaces invalid integration state
-with the corresponding seed. RESET restarts the trajectory, and does not reset knob settings;
-Rack's module reset also restores parameters. Saving state preserves a trajectory; exact reproduction
-requires the same controls, modulation and sample rate. No random reseeding occurs on patch load.
+Patch JSON saves all nine XYZ states under `trajectories`, the control divider phase under
+`controlClock`, the last sampled controls under `heldControls` when available, and the RESET
+Schmitt trigger state under `resetState`. A save copies a coherent snapshot from one audio sample.
+The audio thread can skip snapshot publication while a reader copies the previous sample. Old
+trajectory-only patches still restore valid states and sample controls on the first active sample.
+Invalid trajectories are ignored, invalid held controls are read afresh, and the engine replaces
+invalid integration state with the corresponding seed. Exact continuation from the saved sample
+requires matching future parameter values, input voltages and sample rate.
 
 Video use: patch directly into other modules' CV inputs, never BUS inputs. For example X1 to
 Shapes TURN, Y2 to Color Lab HUE and Z3 to Video Mixer controls. Shapes and many colour parameters
@@ -2592,4 +3205,6 @@ responds within the raster. Existing module IDs/slugs are unchanged.
 
 `make test` includes `build/octoscillator_test`: integration versus a finer-step reference, all
 coordinates at 8/44.1/48/96 kHz, bounds and invalid inputs, independent seeds, exact RELATE endpoints
-and midpoint, rate laws, output ranges/offsets, deterministic state restoration and reset.
+and midpoint, rate laws, output ranges/offsets, deterministic state restoration and reset. The
+Rack-SDK module test also checks exact voltage continuation through a CV change, RESET edges after
+load, bypass lights, malformed and legacy JSON and all eight Staggered Doubling rates.

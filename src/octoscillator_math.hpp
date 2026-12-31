@@ -71,6 +71,10 @@ struct Engine {
 	void update(float relationship) {
 		const float r = sane(relationship, 0.f, 1.f);
 		const Triple common = coordinates(shared);
+		if (r == 1.f) {
+			values.fill(common);
+			return;
+		}
 		for (int i = 0; i < kChannels; ++i) {
 			const Triple own = coordinates(local[i]);
 			for (int c = 0; c < kCoordinates; ++c)

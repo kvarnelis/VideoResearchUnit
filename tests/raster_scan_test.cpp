@@ -13,7 +13,7 @@
 #include "video_probe_math.hpp"
 #include "video_bus.hpp"
 #include "video_graph_renderer.hpp"
-#include "signal_ring.hpp"
+#include "raster_capture.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -182,20 +182,20 @@ static void testBars() {
 
 // ---- 3 and 4. the round trip, and a processing step in between ----
 struct Rig {
-	int slot = signalRingAllocate();
-	~Rig() { signalRingRelease(slot); }
+	int slot = rasterCaptureAllocate();
+	~Rig() { rasterCaptureRelease(slot); }
 };
 
 static int runRoundTrip(double rate, int lines, bool invert, const std::vector<int64_t>& checkFields, double& worstMean) {
 	static VideoGraphRenderer renderer;
 	Rig ring;
-	signalRingSetSampleRate(ring.slot, static_cast<float>(rate));
+	const uint64_t captureId = rasterCaptureStart(ring.slot, static_cast<float>(rate));
 	const Pic pic = testPicture();
 	ProbeRig probe;
 	probe.show(pic);
 	const vclock::Clock vc(rate, lines);
 	RasterParams rp;
-	rp.slotId = ring.slot;
+	rp.slotId = ring.slot; rp.captureId = captureId;
 	rp.lines = lines;
 	constexpr int kBus = 9;
 	videoBusPublishRaster(kBus, rp);
@@ -208,10 +208,10 @@ static int runRoundTrip(double rate, int lines, bool invert, const std::vector<i
 			float v[3] = {o.r, o.g, o.b};
 			if (invert) for (float& x : v) x = 10.f - x;
 			float samples[kSignalRingChannels] = {v[0] * .1f, v[1] * .1f, v[2] * .1f, 0.f};
-			signalRingPushAt(ring.slot, samples, frame);
+			rasterCapturePush(ring.slot, samples, frame);
 		}
 		SignalWindow win;
-		if (!signalRingReadField(ring.slot, win, lines) || win.field != n) { ++problems; std::fprintf(stderr, "no field %lld\n", static_cast<long long>(n)); continue; }
+		if (!rasterCaptureReadField(ring.slot, captureId, lines, win) || win.field != n) { ++problems; std::fprintf(stderr, "no field %lld\n", static_cast<long long>(n)); continue; }
 		const VideoGraphRenderer::Frame& out = renderer.renderBus(kBus, W, H);
 		if (out.size() != static_cast<size_t>(W) * H * 4) { ++problems; continue; }
 		const Ref ref = reference(pic, rate, lines, n);
@@ -251,12 +251,12 @@ static void testRoundTrip() {
 	// No drift: the green channel only depends on the row, so a row's mean must not move from field to field.
 	{
 		Rig ring;
-		signalRingSetSampleRate(ring.slot, 48000.f);
+		const uint64_t captureId = rasterCaptureStart(ring.slot, 48000.f);
 		ProbeRig probe;
 		const Pic pic = testPicture();
 		probe.show(pic);
 		const vclock::Clock vc(48000.0, 240);
-		RasterParams rp; rp.slotId = ring.slot; rp.lines = 240;
+		RasterParams rp; rp.slotId = ring.slot; rp.captureId = captureId; rp.lines = 240;
 		videoBusPublishRaster(10, rp);
 		VideoGraphRenderer renderer;
 		std::vector<std::vector<unsigned char>> rows;
@@ -266,7 +266,7 @@ static void testRoundTrip() {
 			for (; frame <= until; ++frame) {
 				const vp::Reader::Out o = probe.reader.processScan(probe.tb, probe.frames.get(), vc, frame, true, true, 0.f, 0.f, 0.f, 0.f, .5f, 1.f / 48000.f);
 				float samples[kSignalRingChannels] = {o.r * .1f, o.g * .1f, o.b * .1f, 0.f};
-				signalRingPushAt(ring.slot, samples, frame);
+				rasterCapturePush(ring.slot, samples, frame);
 			}
 			const VideoGraphRenderer::Frame& out = renderer.renderBus(10, W, H);
 			std::vector<unsigned char> g(H);
@@ -284,15 +284,15 @@ static void testPlaced() {
 	VideoGraphRenderer renderer;
 	auto drive = [&](const RasterParams& base, auto sampleOf, int64_t n) {
 		Rig ring;
-		signalRingSetSampleRate(ring.slot, 48000.f);
+		const uint64_t captureId = rasterCaptureStart(ring.slot, 48000.f);
 		RasterParams rp = base;
-		rp.slotId = ring.slot;
+		rp.slotId = ring.slot; rp.captureId = captureId;
 		const vclock::Clock vc(48000.0, rp.lines);
 		const int64_t until = static_cast<int64_t>(std::ceil(vc.fieldStartFrame(n + 1))) + 4;
 		for (int64_t f = 0; f <= until; ++f) {
 			float s[kSignalRingChannels] = {};
 			sampleOf(f, s);
-			signalRingPushAt(ring.slot, s, f);
+			rasterCapturePush(ring.slot, s, f);
 		}
 		videoBusPublishRaster(11, rp);
 		return renderer.renderBus(11, W, H);
@@ -358,14 +358,14 @@ static void testSlowClock() {
 static int runSlowRoundTrip(double rate, int lines, int slow, bool invert, const std::vector<int64_t>& pictures, double& worstMean) {
 	VideoGraphRenderer renderer;
 	Rig ring;
-	signalRingSetSampleRate(ring.slot, static_cast<float>(rate));
+	const uint64_t captureId = rasterCaptureStart(ring.slot, static_cast<float>(rate));
 	const Pic pic = testPicture();
 	ProbeRig probe;
 	probe.show(pic);
 	const vclock::Clock vc(rate, lines, slow);
 	const vclock::Clock plain(rate, lines);
 	RasterParams rp;
-	rp.slotId = ring.slot;
+	rp.slotId = ring.slot; rp.captureId = captureId;
 	rp.lines = lines;
 	rp.slow = slow;
 	constexpr int kBus = 14;
@@ -380,7 +380,7 @@ static int runSlowRoundTrip(double rate, int lines, int slow, bool invert, const
 			float v[3] = {o.r, o.g, o.b};
 			if (invert) for (float& x : v) x = 10.f - x;
 			float samples[kSignalRingChannels] = {v[0] * .1f, v[1] * .1f, v[2] * .1f, 0.f};
-			signalRingPushAt(ring.slot, samples, frame);
+			rasterCapturePush(ring.slot, samples, frame);
 			if (frame >= nextRender && frame < lastOfPicture) { renderer.renderBus(kBus, W, H); nextRender += static_cast<int64_t>(plain.samplesPerField()); }
 		}
 		const VideoGraphRenderer::Frame& out = renderer.renderBus(kBus, W, H);
@@ -421,17 +421,17 @@ static void testSlowRoundTrip() {
 	{
 		VideoGraphRenderer renderer;
 		Rig ring;
-		signalRingSetSampleRate(ring.slot, 48000.f);
+		const uint64_t captureId = rasterCaptureStart(ring.slot, 48000.f);
 		ProbeRig probe;
 		probe.show(testPicture());
 		const vclock::Clock vc(48000.0, 240, 32);
-		RasterParams rp; rp.slotId = ring.slot; rp.lines = 240; rp.slow = 32;
+		RasterParams rp; rp.slotId = ring.slot; rp.captureId = captureId; rp.lines = 240; rp.slow = 32;
 		videoBusPublishRaster(15, rp);
 		const int64_t last = static_cast<int64_t>(std::ceil(vc.fieldStartFrame(2) - 1e-7)) - 1;
 		for (int64_t f = 0; f <= last; ++f) {
 			const vp::Reader::Out o = probe.reader.processScan(probe.tb, probe.frames.get(), vc, f, true, true, 0.f, 0.f, 0.f, 0.f, .5f, 1.f / 48000.f);
 			float s[kSignalRingChannels] = {o.r * .1f, o.g * .1f, o.b * .1f, 0.f};
-			signalRingPushAt(ring.slot, s, f);
+			rasterCapturePush(ring.slot, s, f);
 			if (f % 800 == 799) renderer.renderBus(15, W, H);
 		}
 		const VideoGraphRenderer::Frame& out = renderer.renderBus(15, W, H);
@@ -444,8 +444,8 @@ static void testSlowRoundTrip() {
 // ---- 6. across threads (make tsan runs this part alone) ----
 static void testThreads(int slow) {
 	Rig ring;
-	signalRingSetSampleRate(ring.slot, 48000.f);
-	RasterParams rp; rp.slotId = ring.slot; rp.lines = 120; rp.slow = slow;
+	const uint64_t captureId = rasterCaptureStart(ring.slot, 48000.f);
+	RasterParams rp; rp.slotId = ring.slot; rp.captureId = captureId; rp.lines = 120; rp.slow = slow;
 	videoBusPublishRaster(12, rp);
 	ProbeRig probe;
 	const Pic a = testPicture();
@@ -459,7 +459,7 @@ static void testThreads(int slow) {
 		for (int64_t f = 0; f < 200000 && !stop.load(); ++f) {
 			const vp::Reader::Out o = probe.reader.processScan(probe.tb, probe.frames.get(), vc, f, true, true, 0.f, 0.f, 0.f, 0.f, .5f, 1.f / 48000.f);
 			float s[kSignalRingChannels] = {o.r * .1f, o.g * .1f, o.b * .1f, 0.f};
-			signalRingPushAt(ring.slot, s, f);
+			rasterCapturePush(ring.slot, s, f);
 			written.store(f, std::memory_order_relaxed);
 		}
 	});

@@ -3,7 +3,7 @@
 #include "panel_style.hpp"
 #include "scope_sweep.hpp"
 #include "scope_timebase.hpp"
-#include "signal_ring.hpp"
+#include "scope_capture.hpp"
 #include "video_bus.hpp"
 
 #include <algorithm>
@@ -29,8 +29,7 @@ constexpr float kPerVoltUnipolar = 1.f / 10.f;
 // The trigger level is already in volts, so its CV adds volts one for one.
 constexpr float kPerVoltLevel = 1.f;
 
-// How often a module that found every signal ring slot in use asks for one again.
-constexpr float kSlotRetrySeconds = 1.f;
+std::atomic<uint64_t> nextScopeCaptureId {1};
 
 // TIME knob: 0..1 stored, displayed as the window length in milliseconds.
 struct ScopeWindowParamQuantity : engine::ParamQuantity {
@@ -147,20 +146,18 @@ struct ScopeTrace : Module {
 	ScopeSweep sweep;
 	dsp::PulseGenerator syncPulse;
 	uint32_t clearSerial = 0;  // counts RESET edges; the renderer wipes the phosphor when it changes
-	int scopeTraceSlotId = 0;    // signal ring slot; 0 while none is free (see process())
-	float slotRetryElapsed = 0.f;  // seconds since the last attempt to claim a ring slot
-	double internalPhase = 0.0;  // fallback tone, 0..1 cycles
+	const uint64_t captureId = nextScopeCaptureId.fetch_add(1, std::memory_order_relaxed);
+	int scopeTraceSlotId = scopeCaptureAllocate(captureId);
+	float slotRetryElapsed = 0.f;
+	bool triggerWasPatched = false;
+	double internalPhase = 0.0;  // fallback X, 0..1 cycles
+	double internalYPhase = 0.0;  // independent fallback Y in XY and Polar
 	VideoBusOwner videoBus;
 	ScopeTraceParams lastScope;  // what process() last published; the tests read it
 
 	ScopeTrace() {
-		scopeTraceSlotId = signalRingAllocate();
 		if (scopeTraceSlotId == 0) {
-			// All kSignalRingSlotCount rings are in use. Every ring call ignores slot 0, so without
-			// a slot the module records nothing and draws a blank trace. Say so once here (this runs
-			// on the UI thread, where logging is safe); process() keeps asking for a slot quietly.
-			WARN("Scope Trace: no signal ring slot is free (all %d are in use), so it draws nothing; "
-				"it will keep trying about once a second", kSignalRingSlotCount);
+			WARN("Scope Trace: no capture slot is free. It will keep trying about once a second.");
 		}
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
 		configSwitch(MODE_PARAM, 0.f, 3.f, 0.f, "Mode", {"XY Lissajous", "Oscilloscope", "Dual trace", "Polar"});
@@ -215,33 +212,37 @@ struct ScopeTrace : Module {
 	}
 
 	~ScopeTrace() override {
-		signalRingRelease(scopeTraceSlotId);
+		scopeCaptureRelease(scopeTraceSlotId);
 	}
 
 	void process(const ProcessArgs& args) override {
 		using namespace rasterlab_cv;
 
-		// No ring slot (the constructor found all of them in use and logged it): ask again about once a
-		// second, without waiting on the pool's lock, and start recording the moment one frees up.
 		if (scopeTraceSlotId == 0) {
 			slotRetryElapsed += args.sampleTime;
-			if (slotRetryElapsed >= kSlotRetrySeconds) {
+			if (slotRetryElapsed >= 1.f) {
 				slotRetryElapsed = 0.f;
-				scopeTraceSlotId = signalRingTryAllocate();
+				scopeTraceSlotId = scopeCaptureTryAllocate(captureId);
 			}
 		}
 
-		const bool resetEdge = inputs[RESET_INPUT].isConnected() && resetTrigger.process(inputs[RESET_INPUT].getVoltage(), 0.1f, 2.f);
+
+		auto voltage = [&](int inputId) {
+			const float value = inputs[inputId].getVoltage();
+			return std::isfinite(value) ? value : 0.f;
+		};
+		const bool resetEdge = inputs[RESET_INPUT].isConnected() && resetTrigger.process(voltage(RESET_INPUT), 0.1f, 2.f);
 		if (resetEdge) {
-			signalRingClear(scopeTraceSlotId);
 			internalPhase = 0.0;
+			internalYPhase = 0.0;
 			sweep.restart();
+			syncPulse.reset();
 			clearSerial++;  // published below; the renderer wipes the phosphor when it changes
 		}
 
 		// Each CV jack adds attenuverter x volts x (knob units per volt) to its knob. An unpatched jack
 		// reads 0 V, so with the attenuverters at their default +100% a patch without CV is unchanged.
-		const float timebase = modulated(params[TIME_PARAM].getValue(), inputs[TIME_INPUT].getVoltage(),
+		const float timebase = modulated(params[TIME_PARAM].getValue(), voltage(TIME_INPUT),
 			params[TIME_CV_PARAM].getValue(), kPerVoltUnipolar, 0.f, 1.f);
 		const int mode = static_cast<int>(clamp(std::round(params[MODE_PARAM].getValue()), 0.f, 3.f));
 
@@ -250,42 +251,47 @@ struct ScopeTrace : Module {
 		// to at most 4096 points, one in every stride samples.)
 		// The fallback tone advances once per sample at its Hz (scopeFallbackHz), so it runs at the
 		// frequency the code says, not a fraction of it. Its shape depends on the mode.
-		internalPhase = advanceScopeFallbackPhase(internalPhase, timebase, args.sampleTime);
+		const double phaseStep = static_cast<double>(scopeFallbackHz(timebase)) * args.sampleTime;
+		internalPhase = wrapScopePhase(internalPhase + phaseStep);
+		internalYPhase = wrapScopePhase(internalYPhase + kScopeFallbackYRatio * phaseStep);
 		const bool hasX = inputs[X_INPUT].isConnected();
 		const bool hasY = inputs[Y_INPUT].isConnected();
 		float fallbackX = 0.f;
 		float fallbackY = 0.f;
-		scopeFallbackSignal(mode, internalPhase, fallbackX, fallbackY);
-		const float x = hasX ? normalizeInput(inputs[X_INPUT].getVoltage()) : fallbackX;
-		const float y = hasY ? normalizeInput(inputs[Y_INPUT].getVoltage()) : fallbackY;
-		const float z = zModulation(inputs[Z_INPUT].getVoltage(), params[Z_CV_PARAM].getValue(), inputs[Z_INPUT].isConnected());
-		const float sample[kSignalRingChannels] = {x, y, z};
-		signalRingSetSampleRate(scopeTraceSlotId, args.sampleRate);
-		signalRingPush(scopeTraceSlotId, sample);
+		scopeFallbackSignal(mode, internalPhase, internalYPhase, fallbackX, fallbackY);
+		const float x = hasX ? normalizeInput(voltage(X_INPUT)) : fallbackX;
+		const float y = hasY ? normalizeInput(voltage(Y_INPUT)) : fallbackY;
+		const float z = zModulation(voltage(Z_INPUT), params[Z_CV_PARAM].getValue(), inputs[Z_INPUT].isConnected());
+		const float sample[] = {x, y, z};
 
 		// Trigger level, in volts. A rising crossing of the level with a 10 mV Schmitt band, so a 0/10 V gate
 		// still fires on every gate at the default 0 V. TRIG patched: its edge stamps this sample, so the
 		// time-based modes start their window here, and it paces the sweep. TRIG not patched: the renderer
 		// finds its own crossing, and a second trigger on the signal in channel 0 (in volts) paces the sweep.
 		// The level moves one volt per volt (it is already in volts) and stays within the knob's +-5 V.
-		const float triggerVolts = modulated(params[TRIG_LEVEL_PARAM].getValue(), inputs[TRIG_LEVEL_INPUT].getVoltage(),
+		const float triggerVolts = modulated(params[TRIG_LEVEL_PARAM].getValue(), voltage(TRIG_LEVEL_INPUT),
 			params[TRIG_LEVEL_CV_PARAM].getValue(), kPerVoltLevel, -5.f, 5.f);
 		const bool trigPatched = inputs[TRIG_INPUT].isConnected();
-		bool triggerEdge = false;
-		if (trigPatched) {
-			if (trigTrigger.process(inputs[TRIG_INPUT].getVoltage(), triggerVolts, triggerVolts + 0.01f)) {
-				signalRingMarkTrigger(scopeTraceSlotId);
-				triggerEdge = true;
-			}
+		const bool triggerChanged = trigPatched != triggerWasPatched;
+		triggerWasPatched = trigPatched;
+		if (triggerChanged) {
+			trigTrigger.reset();
+			internalTrigger.reset();
 		}
-		else {
-			triggerEdge = internalTrigger.process(x * 5.f, triggerVolts, triggerVolts + 0.01f);
-		}
+		const bool externalEdge = trigPatched && trigTrigger.process(voltage(TRIG_INPUT), triggerVolts, triggerVolts + 0.01f);
+		scopeCapturePush(scopeTraceSlotId, args.sampleRate, sample, resetEdge, triggerChanged, externalEdge);
+
+		// At zero level the unpatched demo runs one sweep per window. Its X tone
+		// completes two cycles per window, so using its sampled crossings for
+		// holdoff would sometimes miss the crossing nearest the sweep end.
+		const bool demoSweep = !trigPatched && !hasX && triggerVolts == 0.f;
+		const bool triggerEdge = trigPatched ? externalEdge :
+			internalTrigger.process(x * 5.f, triggerVolts, triggerVolts + 0.01f);
 
 		// SWEEP and SYNC. The ramp runs in every mode. The pulse is 1 ms, but never longer than half a
 		// window, so at the shortest timebase two sweeps in a row stay two separate pulses.
 		const float windowSeconds = scopeWindowSeconds(timebase);
-		if (sweep.process(args.sampleTime, windowSeconds, triggerEdge)) {
+		if (sweep.process(args.sampleTime, windowSeconds, triggerEdge, demoSweep)) {
 			syncPulse.trigger(std::min(1e-3f, 0.5f * windowSeconds));
 		}
 		outputs[SWEEP_OUTPUT].setVoltage(sweep.rampVolts());
@@ -293,34 +299,35 @@ struct ScopeTrace : Module {
 
 		ScopeTraceParams scope;
 		scope.mode = mode;
-		scope.scaleX = modulated(params[X_SCALE_PARAM].getValue(), inputs[X_SCALE_INPUT].getVoltage(),
+		scope.scaleX = modulated(params[X_SCALE_PARAM].getValue(), voltage(X_SCALE_INPUT),
 			params[X_SCALE_CV_PARAM].getValue(), kPerVoltBipolar, 0.f, 2.f);
-		scope.scaleY = modulated(params[Y_SCALE_PARAM].getValue(), inputs[Y_SCALE_INPUT].getVoltage(),
+		scope.scaleY = modulated(params[Y_SCALE_PARAM].getValue(), voltage(Y_SCALE_INPUT),
 			params[Y_SCALE_CV_PARAM].getValue(), kPerVoltBipolar, 0.f, 2.f);
-		scope.offsetX = modulated(params[X_POS_PARAM].getValue(), inputs[X_POS_INPUT].getVoltage(),
+		scope.offsetX = modulated(params[X_POS_PARAM].getValue(), voltage(X_POS_INPUT),
 			params[X_POS_CV_PARAM].getValue(), kPerVoltBipolar, -1.f, 1.f);
-		scope.offsetY = modulated(params[Y_POS_PARAM].getValue(), inputs[Y_POS_INPUT].getVoltage(),
+		scope.offsetY = modulated(params[Y_POS_PARAM].getValue(), voltage(Y_POS_INPUT),
 			params[Y_POS_CV_PARAM].getValue(), kPerVoltBipolar, -1.f, 1.f);
 		scope.timebase = timebase;
-		scope.thickness = modulated(params[THICKNESS_PARAM].getValue(), inputs[BEAM_INPUT].getVoltage(),
+		scope.thickness = modulated(params[THICKNESS_PARAM].getValue(), voltage(BEAM_INPUT),
 			params[BEAM_CV_PARAM].getValue(), kPerVoltUnipolar, 0.f, 1.f);
-		scope.decay = modulated(params[DECAY_PARAM].getValue(), inputs[DECAY_INPUT].getVoltage(),
+		scope.decay = modulated(params[DECAY_PARAM].getValue(), voltage(DECAY_INPUT),
 			params[DECAY_CV_PARAM].getValue(), kPerVoltUnipolar, 0.f, 1.f);
-		scope.hue = modulatedWrapped(params[HUE_PARAM].getValue(), inputs[HUE_INPUT].getVoltage(),
+		scope.hue = modulatedWrapped(params[HUE_PARAM].getValue(), voltage(HUE_INPUT),
 			params[HUE_CV_PARAM].getValue(), kPerVoltUnipolar);
-		scope.intensity = modulated(params[INTENSITY_PARAM].getValue(), inputs[INTENSITY_INPUT].getVoltage(),
+		scope.intensity = modulated(params[INTENSITY_PARAM].getValue(), voltage(INTENSITY_INPUT),
 			params[INTENSITY_CV_PARAM].getValue(), kPerVoltBipolar, 0.f, 2.f);
 		// ROTATE wraps instead of clamping: -1..+1 is -180 to +180 degrees, and past either end it comes round
 		// again, so a rising CV (10 V of travel is one full turn) spins the picture and the knob sets the start.
-		scope.rotation = modulatedTurn(params[ROTATION_PARAM].getValue(), inputs[ROTATION_INPUT].getVoltage(),
+		scope.rotation = modulatedTurn(params[ROTATION_PARAM].getValue(), voltage(ROTATION_INPUT),
 			params[ROTATION_CV_PARAM].getValue(), kPerVoltBipolar);
-		scope.bloom = modulated(params[BLOOM_PARAM].getValue(), inputs[BLOOM_INPUT].getVoltage(),
+		scope.bloom = modulated(params[BLOOM_PARAM].getValue(), voltage(BLOOM_INPUT),
 			params[BLOOM_CV_PARAM].getValue(), kPerVoltBipolar, 0.f, 2.f);
 		scope.triggerPatched = trigPatched;
 		scope.triggerLevel = triggerVolts / 5.f;  // the same units as the X channel (volts / 5)
-		scope.dwell = modulated(params[DWELL_PARAM].getValue(), inputs[DWELL_INPUT].getVoltage(),
+		scope.dwell = modulated(params[DWELL_PARAM].getValue(), voltage(DWELL_INPUT),
 			params[DWELL_CV_PARAM].getValue(), kPerVoltUnipolar, 0.f, 1.f);
 		scope.clearSerial = clearSerial;
+		scope.captureId = captureId;
 		lastScope = scope;
 
 		const int outputBusId = videoBus.id();
@@ -334,6 +341,7 @@ struct ScopeTrace : Module {
 	json_t* dataToJson() override {
 		json_t* rootJ = json_object();
 		json_object_set_new(rootJ, "phase", json_real(internalPhase));
+		json_object_set_new(rootJ, "yPhase", json_real(internalYPhase));
 		saveVideoBusId(rootJ, videoBus);
 		return rootJ;
 	}
@@ -341,8 +349,14 @@ struct ScopeTrace : Module {
 	void dataFromJson(json_t* rootJ) override {
 		json_t* phaseJ = json_object_get(rootJ, "phase");
 		if (phaseJ) {
-			internalPhase = json_number_value(phaseJ);
-			internalPhase -= std::floor(internalPhase);
+			internalPhase = wrapScopePhase(json_number_value(phaseJ));
+		}
+		if (json_t* yPhaseJ = json_object_get(rootJ, "yPhase")) {
+			internalYPhase = wrapScopePhase(json_number_value(yPhaseJ));
+		}
+		else if (phaseJ) {
+			// Start a legacy patch at the old Y position, then advance it continuously.
+			internalYPhase = wrapScopePhase(internalPhase * kScopeFallbackYRatio);
 		}
 
 		// clearSerial is not restored or bumped here: loading a patch must not wipe the phosphor.

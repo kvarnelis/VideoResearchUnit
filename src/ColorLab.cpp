@@ -2,7 +2,6 @@
 #include "panel_style.hpp"
 #include "video_bus.hpp"
 
-#include <atomic>
 #include <cmath>
 
 struct ColorLab : Module {
@@ -13,26 +12,40 @@ struct ColorLab : Module {
 	VideoBusOwner videoBus;
 	ColorLab() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
-		configParam(HUE_PARAM, -1.f, 1.f, 0.f, "Hue shift");
-		configParam(SAT_PARAM, 0.f, 2.f, 1.f, "Saturation");
-		configParam(BRIGHT_PARAM, 0.f, 2.f, 1.f, "Brightness");
-		configParam(CONTRAST_PARAM, 0.f, 2.f, 1.f, "Contrast");
-		configParam(POSTER_PARAM, 0.f, 1.f, 0.f, "Posterize");
-		configParam(SOLAR_PARAM, 0.f, 1.f, 0.f, "Solarize");
+		configParam(HUE_PARAM, -1.f, 1.f, 0.f, "Hue shift", " turns")->description =
+			"Hue CV adds 0.1 turn per volt. The sum is limited to ±1 turn before picture modulation.";
+		configParam(SAT_PARAM, 0.f, 2.f, 1.f, "Saturation", "×")->description =
+			"Scales HSV saturation. CV adds 0.1 per volt. 1× is neutral.";
+		configParam(BRIGHT_PARAM, 0.f, 2.f, 1.f, "Brightness", "×")->description =
+			"Scales HSV value. CV adds 0.1 per volt. 1× is neutral.";
+		configParam(CONTRAST_PARAM, 0.f, 2.f, 1.f, "Contrast", "×")->description =
+			"Scales RGB around mid-grey after the HSV adjustments. 1× is neutral.";
+		configParam(POSTER_PARAM, 0.f, 1.f, 0.f, "Posterize")->description =
+			"Off at minimum. Turning clockwise raises the number of levels per channel from 2 to 32.";
+		configParam(SOLAR_PARAM, 0.f, 1.f, 0.f, "Solarize")->description =
+			"Blends channels above halfway toward their inverse after POST.";
 		configSwitch(CHANNEL_PARAM, 0.f, 3.f, 0.f, "Channel swap", {"RGB", "GRB", "GBR", "BRG"});
 		configSwitch(INVERT_PARAM, 0.f, 1.f, 0.f, "Invert", {"Off", "On"});
-		configParam(MIX_PARAM, 0.f, 1.f, 1.f, "Mix");
-		configInput(VIDEO_BUS_INPUT, "Video bus token"); configInput(HUE_INPUT, "Hue CV"); configInput(SAT_INPUT, "Saturation CV"); configInput(BRIGHT_INPUT, "Brightness CV"); configInput(MIX_INPUT, "Mix CV");
+		configParam(MIX_PARAM, 0.f, 1.f, 1.f, "Original to processed mix", "%", 0.f, 100.f)->description =
+			"Blends the original RGB with the result of all adjustments. CV adds 10 percentage points per volt.";
+		configInput(VIDEO_BUS_INPUT, "Video bus token")->description = "Uses bus 1 when unpatched.";
+		configInput(HUE_INPUT, "Hue CV");
+		configInput(SAT_INPUT, "Saturation CV");
+		configInput(BRIGHT_INPUT, "Brightness CV");
+		configInput(MIX_INPUT, "Mix CV");
 		configParam(MOD_AMOUNT_PARAM, -1.f, 1.f, 0.f, "Mod amount");
 		paramQuantities[MOD_AMOUNT_PARAM]->description = "How far the MOD IN picture shifts the hue. 0 is none. At full, a black pixel shifts the hue half a turn one way and a white pixel half a turn the other way; mid grey shifts nothing.";
 		configInput(MOD_INPUT, "Mod In (video bus)");
-		inputInfos[MOD_INPUT]->description = "A second picture. Its brightness, at each pixel, shifts the hue at that pixel, on top of the HUE knob. Unpatched, or with AMT at zero, nothing changes.";
+		inputInfos[MOD_INPUT]->description = "A second picture. Its brightness, at each pixel, shifts the hue at that pixel, on top of the HUE knob. Unpatched, with AMT at zero, or patched from this module’s own output, MOD IN has no effect.";
 		configOutput(VIDEO_BUS_OUTPUT, "Video bus token");
+		configLight(SIGNAL_LIGHT, "Source active and output bus allocated");
 	}
 	void process(const ProcessArgs& args) override {
-		const int inBus = inputs[VIDEO_BUS_INPUT].isConnected() ? videoBusIdFromVoltage(inputs[VIDEO_BUS_INPUT].getVoltage()) : 1;
+		const bool hasCable = inputs[VIDEO_BUS_INPUT].isConnected();
+		const int inBus = hasCable ? videoBusIdFromVoltage(inputs[VIDEO_BUS_INPUT].getVoltage()) : 1;
 		const int outBus = videoBus.id();
-		const bool active = videoBusIsActive(inBus) && inBus != outBus;
+		const bool active = outBus > 0 && inBus != outBus && videoBusIsActive(inBus);
+		const bool selfPatch = hasCable && outBus > 0 && inBus == outBus;
 		ColorLabParams p;
 		p.hue = clamp(params[HUE_PARAM].getValue() + inputs[HUE_INPUT].getVoltage() * 0.1f, -1.f, 1.f);
 		p.saturation = clamp(params[SAT_PARAM].getValue() + inputs[SAT_INPUT].getVoltage() * 0.1f, 0.f, 2.f);
@@ -50,8 +63,26 @@ struct ColorLab : Module {
 				p.modAmount = clamp(params[MOD_AMOUNT_PARAM].getValue(), -1.f, 1.f);
 			}
 		}
-		if (active) videoBusPublishColorLab(outBus, inBus, p); else videoBusClear(outBus);
-		outputs[VIDEO_BUS_OUTPUT].setVoltage(videoBus.voltage()); lights[SIGNAL_LIGHT].setBrightnessSmooth(active ? 1.f : 0.f, args.sampleTime);
+		if (active || selfPatch) {
+			videoBusPublishColorLab(outBus, inBus, p);
+		}
+		else if (hasCable && inBus > 0) {
+			videoBusPublishWaitingProcessor(outBus, inBus);
+		}
+		else {
+			videoBusClear(outBus);
+		}
+		outputs[VIDEO_BUS_OUTPUT].setVoltage(videoBus.voltage());
+		lights[SIGNAL_LIGHT].setBrightnessSmooth(active ? 1.f : 0.f, args.sampleTime);
+	}
+	void onBypass(const BypassEvent&) override {
+		videoBusClear(videoBus.id());
+	}
+	void processBypass(const ProcessArgs& args) override {
+		videoBusClear(videoBus.id());
+		auto& input = inputs[VIDEO_BUS_INPUT];
+		outputs[VIDEO_BUS_OUTPUT].setVoltage(input.isConnected() ? input.getVoltage() : 1.f);
+		lights[SIGNAL_LIGHT].setBrightnessSmooth(0.f, args.sampleTime);
 	}
 	json_t* dataToJson() override { json_t* r=json_object(); saveVideoBusId(r, videoBus); return r; }
 	void dataFromJson(json_t* r) override { loadVideoBusId(r, videoBus, "outputBusVoltage"); }

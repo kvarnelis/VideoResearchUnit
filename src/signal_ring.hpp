@@ -24,7 +24,7 @@
 constexpr int kSignalRingChannels = 4;
 // The Yoke writes a side bank with the same index and commit stamp. Other modules
 // keep their four-channel captures, and a Yoke still uses just one of the 64 slots.
-constexpr int kYokeAuxChannels = 10;  // H/V/zoom/S phase or external drive, four gains, Z and blank
+constexpr int kYokeAuxChannels = 14;  // Four drives, four gains, Z, blank and four drive encodings
 constexpr int kYokeSignalChannels = kSignalRingChannels + kYokeAuxChannels;
 constexpr int kSignalRingCapacity = 1 << 15;  // samples per channel (power of two)
 constexpr int kSignalRingSlotCount = 64;
@@ -52,6 +52,24 @@ struct SignalWindow {
 	// readSince() windows: the audio frame of data[0] (data[i] is frame firstFrame + i).
 	int64_t firstFrame = 0;
 	std::vector<float> data;
+	// A rolling scan contains part of the new field and part of the previous one.
+	// Retained samples keep the field number they were captured with.
+	std::vector<int64_t> sampleFields;
+	// Scan Processor rolling samples keep their offset from the field's phase
+	// grid (in window samples). A negative entry has never been captured.
+	std::vector<double> sampleOffsets;
+
+	// Returns false without extrapolating through uncaptured scan time.
+	bool scanSpan(float t, int& first, int& next, float& fraction) const;
+	float sampleBetween(int channel, int first, int next, float fraction) const {
+		const float* values = data.data() + static_cast<size_t>(channel) * length;
+		return values[first] + (values[next] - values[first]) * fraction;
+	}
+
+
+	int64_t fieldAt(int index) const {
+		return sampleFields.empty() ? field : sampleFields[index];
+	}
 
 	bool valid() const {
 		return length > 0 && channels > 0;
@@ -67,7 +85,8 @@ struct SignalWindow {
 	float valueAtScanTime(int channel, float t) const;
 };
 
-class SignalRing {
+template <int kCapacity>
+class BasicSignalRing {
 public:
 	// Writer side (audio thread). Pushes one sample; values holds kSignalRingChannels floats.
 	void push(const float* values);
@@ -91,8 +110,9 @@ public:
 	// of `lines` visible lines, at the writer's sample rate: field n covers audio frames n x spf to
 	// (n + 1) x spf, spf fractional, and the window holds those samples plus the margin to interpolate at
 	// the ends, with startFraction saying where the field starts inside the first. Needs the writer's frame
-	// numbers (pushAt; a ring fed by push() counts its own samples as frames). False until a field is complete.
-	bool readField(SignalWindow& out, int lines, const std::atomic<float>* aux = nullptr) const;
+	// numbers (pushAt; a ring fed by push() counts its own samples as frames). A nonnegative field requests
+	// that specific complete field if it is still in the ring.
+	bool readField(SignalWindow& out, int lines, const std::atomic<float>* aux = nullptr, int64_t field = -1) const;
 	// Reader side. The samples stamped with frames after `afterFrame`, up to `maxCount` of the newest, with out.firstFrame
 	// set (data[i] is frame firstFrame + i). False when there is nothing newer (or the writer wrapped onto the copy).
 	// For a reader that paints each slice as it arrives (Raster at SLOW above x1) and so never needs a whole picture.
@@ -113,7 +133,8 @@ public:
 	}
 
 private:
-	std::atomic<float> samples[kSignalRingChannels * kSignalRingCapacity] {};
+	static constexpr int kMaxCopy = kCapacity / 2;
+	std::atomic<float> samples[kSignalRingChannels * kCapacity] {};
 	std::atomic<uint64_t> writes {0};
 	std::atomic<uint64_t> origin {0};
 	std::atomic<int64_t> frameOffset {0};  // audio frame of write index i is i + frameOffset
@@ -124,6 +145,8 @@ private:
 	void copyRange(uint64_t start, int count, SignalWindow& out, const std::atomic<float>* aux = nullptr) const;
 };
 
+using SignalRing = BasicSignalRing<kSignalRingCapacity>;
+
 // Per-module rings, claimed in the constructor and released in the destructor (UI/construction
 // thread). Push, setSampleRate and clear run on the audio thread; reads run on the UI thread. Release
 // resets the ring (SignalRing::reset), so the next module to claim the slot starts from a ring like a new
@@ -133,6 +156,9 @@ private:
 int signalRingAllocate();
 // Construction only. Reserves the auxiliary Yoke bank for this slot.
 int signalRingAllocateYoke();
+// Optional side bank for another capture format with the same stride.
+void signalRingEnsureAux(int slotId); // construction or render thread
+bool signalRingHasAux(int slotId);    // lock-free, audio thread safe
 // signalRingAllocate() for the audio thread: never waits. Returns 0 when no slot is free or the pool is
 // busy at that instant, so a module whose constructor got 0 can call it again from process().
 int signalRingTryAllocate();
@@ -144,7 +170,7 @@ bool signalRingReadFrame(int slotId, SignalWindow& out, double periodSeconds = k
 // Clock-stamped push (audio thread) and the field read that goes with it. See SignalRing::pushAt, readField.
 void signalRingPushAt(int slotId, const float* values, int64_t frame);
 void signalRingPushYokeAt(int slotId, const float* values, const float* aux, int64_t frame);
-bool signalRingReadField(int slotId, SignalWindow& out, int lines, bool yoke = false);
+bool signalRingReadField(int slotId, SignalWindow& out, int lines, bool yoke = false, int64_t field = -1);
 bool signalRingReadSince(int slotId, int64_t afterFrame, int maxCount, SignalWindow& out, bool yoke = false);
 bool signalRingReadLatest(int slotId, int count, SignalWindow& out);
 // Trigger stamps: the writer (audio thread) marks the sample it just pushed; the reader takes a

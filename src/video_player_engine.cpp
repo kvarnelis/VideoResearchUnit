@@ -46,6 +46,8 @@ constexpr int kAudioChunkFrames = 4096;
 constexpr double kAudioAheadSeconds = 0.5;
 // Least time between two drift corrections.
 constexpr double kAudioResyncGapSeconds = 0.5;
+// Rack can process a block of audio in a burst, then wait for the next block.
+constexpr double kAudioDriftConfirmSeconds = 0.2;
 
 std::string trimText(const std::string& text) {
 	const char* space = " \t\r\n";
@@ -76,6 +78,15 @@ bool isFile(const std::string& path) {
 	bool isDirectory = false;
 	long long size = 0;
 	return statPath(path, isDirectory, size) && !isDirectory;
+}
+
+bool isExplicitPath(const std::string& path) {
+	const bool driveRoot = path.size() >= 3 && path[1] == ':' &&
+		((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+		(path[2] == '/' || path[2] == '\\');
+	return path[0] == '/' || path.compare(0, 2, "./") == 0 || path.compare(0, 3, "../") == 0 ||
+		path.compare(0, 2, ".\\") == 0 || path.compare(0, 3, "..\\") == 0 ||
+		path.compare(0, 2, "\\\\") == 0 || driveRoot;
 }
 
 bool fileHasData(const std::string& path) {
@@ -215,8 +226,11 @@ void Engine::loadLink(const std::string& text) {
 			return;
 		case SourceClass::LocalFile:
 		case SourceClass::UnsupportedContainer:
-			loadFile(trimmed);
-			return;
+			if (isExplicitPath(trimmed) || isFile(trimmed)) {
+				loadFile(trimmed);
+				return;
+			}
+			break;
 		case SourceClass::YouTube: {
 			const std::string url = youtubeWatchUrl(youtubeVideoId(trimmed));
 			{
@@ -240,6 +254,12 @@ void Engine::loadLink(const std::string& text) {
 			return;
 		}
 	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		notice_ = "Enter a video file path or a YouTube link.";
+		noticePending_ = true;
+	}
+	cv_.notify_one();
 }
 
 void Engine::clearSource() {
@@ -312,6 +332,7 @@ void Engine::run() {
 		if (request.kind != Request::Kind::None) {
 			if (request.kind == Request::Kind::Clear) {
 				unloadSource();
+				transportRequests_.exchange(0, std::memory_order_relaxed);
 				publishSnapshot(true);
 			} else {
 				beginLoad(request.kind == Request::Kind::YouTube, request.text);
@@ -433,9 +454,11 @@ void Engine::beginLoad(bool youtube, const std::string& text) {
 	loadSource(youtube, text);
 	// Button presses made while a download was running do not start playback afterwards. Neither
 	// does a seek made then, which can only have been aimed at the video before it.
-	playSeen_ = playRequests_.load(std::memory_order_relaxed);
-	stopSeen_ = stopRequests_.load(std::memory_order_relaxed);
+	transportRequests_.exchange(0, std::memory_order_relaxed);
 	dropPendingSeek();
+	if (state_ == TransportState::Ready) {
+		publishSnapshot(true);
+	}
 }
 
 void Engine::loadSource(bool youtube, const std::string& text) {
@@ -443,6 +466,8 @@ void Engine::loadSource(bool youtube, const std::string& text) {
 	state_ = transportStep(state_, TransportEvent::SourceRequested, false).next;
 
 	std::string path = text;
+	std::string error;
+	bool primed = false;
 	if (youtube) {
 		const std::string id = youtubeVideoId(text);
 		sourceName_ = id.empty() ? text : "youtube.com/watch?v=" + id;
@@ -452,7 +477,15 @@ void Engine::loadSource(bool youtube, const std::string& text) {
 			return;
 		}
 		path = cachePathForId(options_.cacheDir, id);
-		if (!fileHasData(path)) {
+		const bool cached = fileHasData(path);
+		if (cached && path != failedCachePath_) {
+			primed = primePath(path, error);
+			if (!primed && !customFactory_ && !platformSupportsPlayback()) {
+				fail(error);
+				return;
+			}
+		}
+		if (!primed) {
 			const char* pathEnv = std::getenv("PATH");
 			const std::vector<std::string> dirs = options_.useCustomYtDlpDirs
 				? options_.ytDlpDirs
@@ -466,13 +499,27 @@ void Engine::loadSource(bool youtube, const std::string& text) {
 				fail(msgYouTubeDownloadFailed("the download folder could not be created"));
 				return;
 			}
-			std::string error;
+			// Leave the existing cached file intact until a replacement has a decodable picture.
+			std::string downloadPath = path;
+#ifndef _WIN32
+			std::string recoveryDir;
+			if (cached) {
+				std::string pattern = options_.cacheDir + "/recovery.XXXXXXXX";
+				const char* dir = mkdtemp(&pattern[0]);
+				if (!dir) {
+					fail(msgYouTubeDownloadFailed("the recovery folder could not be created"));
+					return;
+				}
+				recoveryDir = dir;
+				downloadPath = cachePathForId(recoveryDir, id);
+			}
+#endif
 			Download result = Download::Failed;
 			const Clock::time_point started = Clock::now();
 			const int attempts = options_.youtubeAttempts < 1 ? 1 : options_.youtubeAttempts;
 			for (int attempt = 1; attempt <= attempts; ++attempt) {
 				bool mayPass = false;
-				result = download(exe, id, path, started, error, mayPass);
+				result = download(exe, id, downloadPath, started, error, mayPass);
 				if (result != Download::Failed || !mayPass || attempt == attempts) {
 					break;
 				}
@@ -482,6 +529,22 @@ void Engine::loadSource(bool youtube, const std::string& text) {
 					break;
 				}
 			}
+#ifndef _WIN32
+			if (cached) {
+				if (result == Download::Done) {
+					if (!primePath(downloadPath, error)) {
+						result = Download::Failed;
+					}
+					source_.reset();
+					if (result == Download::Done && std::rename(downloadPath.c_str(), path.c_str()) != 0) {
+						error = msgYouTubeDownloadFailed("the cached copy could not be replaced");
+						result = Download::Failed;
+					}
+				}
+				std::remove(downloadPath.c_str());
+				::rmdir(recoveryDir.c_str());
+			}
+#endif
 			if (result == Download::Cancelled) {
 				return;  // a newer request or shutdown; the loop deals with it
 			}
@@ -503,15 +566,15 @@ void Engine::loadSource(bool youtube, const std::string& text) {
 		}
 	}
 
-	std::string error;
-	if (!openPath(path, error)) {
+	if (!primed && !primePath(path, error)) {
 		fail(error);
 		return;
 	}
-	resetTimeline();
-	if (!decodeOne() || ring_.empty()) {
-		fail(msgDecodeFailed(path));
-		return;
+	if (youtube) {
+		currentCachePath_ = path;
+		if (failedCachePath_ == path) {
+			failedCachePath_.clear();
+		}
 	}
 	// The soundtrack is opened after the first picture, so a clip that cannot be shown never opens it.
 	audioOpenForSource();
@@ -523,7 +586,19 @@ void Engine::loadSource(bool youtube, const std::string& text) {
 	presentOffset_ = ring_.front().pts - ring_.front().localPts;
 	message_.clear();
 	messageIsError_ = false;
-	publishSnapshot(true);
+}
+
+bool Engine::primePath(const std::string& path, std::string& error) {
+	if (!openPath(path, error)) {
+		return false;
+	}
+	resetTimeline();
+	if (!decodeOne(true) || ring_.empty()) {
+		error = msgDecodeFailed(path);
+		source_.reset();
+		return false;
+	}
+	return true;
 }
 
 bool Engine::openPath(const std::string& path, std::string& error) {
@@ -756,6 +831,12 @@ void Engine::fail(const std::string& message) {
 }
 
 void Engine::enterError(const std::string& message) {
+	if (!currentCachePath_.empty()) {
+		failedCachePath_ = currentCachePath_;
+	}
+	audioStop();
+	flushRing();
+	clearOutput();
 	state_ = TransportState::Error;
 	message_ = message;
 	messageIsError_ = true;
@@ -773,6 +854,7 @@ void Engine::unloadSource() {
 	pool_.clear();
 	source_.reset();
 	currentPath_.clear();
+	currentCachePath_.clear();
 	sourceName_.clear();
 	durationSeconds_ = 0.0;
 	width_ = 0;
@@ -795,19 +877,12 @@ void Engine::unloadSource() {
 // Worker thread: transport
 
 void Engine::handleTransport() {
-	// Only the number of presses matters, not their order inside one 10 ms window. Two presses
-	// cancel out; any number of stop presses is one stop.
-	const uint32_t plays = playRequests_.load(std::memory_order_relaxed);
-	const uint32_t stops = stopRequests_.load(std::memory_order_relaxed);
-	const uint32_t newPlays = plays - playSeen_;
-	const uint32_t newStops = stops - stopSeen_;
-	playSeen_ = plays;
-	stopSeen_ = stops;
-	if (newPlays & 1u) {
-		applyEvent(TransportEvent::PlayToggle);
-	}
-	if (newStops > 0) {
+	const uint32_t requests = transportRequests_.exchange(0, std::memory_order_relaxed);
+	if (requests & kStop) {
 		applyEvent(TransportEvent::Stop);
+	}
+	if (requests & kPlayToggle) {
+		applyEvent(TransportEvent::PlayToggle);
 	}
 }
 
@@ -864,8 +939,11 @@ void Engine::handleSeek() {
 	}
 	const bool wasPlaying = state_ == TransportState::Playing;
 
-	// Stay a couple of frames short of the end, where a last frame is certain to exist.
-	const double latest = std::max(0.0, durationSeconds_ - 2.0 * frameDur_);
+	// Stop just before the video track ends. Without a track end, leave room to find a frame.
+	const double videoEnd = source_->videoEndSeconds();
+	const double latest = std::max(0.0, videoEnd > 0.0 && videoEnd > clipFirstPts_
+		? videoEnd - clipFirstPts_ - 0.001
+		: durationSeconds_ - 2.0 * frameDur_);
 	double at = std::min(std::max(target, 0.0), latest);
 
 	bool landed = false;
@@ -938,6 +1016,9 @@ bool Engine::restartFromBeginning() {
 }
 
 void Engine::startClock() {
+	// Enable the primed soundtrack before announcing playback. Otherwise the
+	// first Rack block can arrive while the worker is still decoding ahead.
+	audioActive_.store(audioOpen_ && audioPrimed_, std::memory_order_relaxed);
 	anchorWall_ = Clock::now();
 	anchorMedia_ = pausedMedia_;
 	anchorSpeed_ = speed_.load(std::memory_order_relaxed);
@@ -985,6 +1066,10 @@ bool Engine::decodeOne(bool allowEmpty) {
 			// A trip through the whole clip begins here. (A seek sets haveFirstOfPass_ itself.)
 			passFirstPts_ = frame.presentationSeconds;
 			clipFirstPts_ = passFirstPts_;
+			const double videoEnd = source_->videoEndSeconds();
+			if (videoEnd > 0.0 && videoEnd > clipFirstPts_ && std::isfinite(videoEnd)) {
+				durationSeconds_ = videoEnd - clipFirstPts_;
+			}
 			haveFirstOfPass_ = true;
 		}
 		double local = frame.presentationSeconds - passFirstPts_;
@@ -993,11 +1078,12 @@ bool Engine::decodeOne(bool allowEmpty) {
 				local = prevLocalPts_ + frameDur_;  // times must climb
 			}
 			const double delta = local - prevLocalPts_;
-			if (delta > 0.001 && delta < 1.0) {
+			if (delta > 0.001 && std::isfinite(delta)) {
 				frameDur_ = delta;
 			}
 		}
 		prevLocalPts_ = local;
+		lastSampleDuration_ = frame.durationSeconds;
 		++passFrames_;
 
 		Queued queued;
@@ -1011,7 +1097,9 @@ bool Engine::decodeOne(bool allowEmpty) {
 
 	recycle(std::move(frame));
 	if (!source_->lastError().empty()) {
-		enterError(msgDecodeFailed(currentPath_));
+		if (state_ != TransportState::Loading) {
+			enterError(msgDecodeFailed(currentPath_));
+		}
 		return false;
 	}
 	if (allowEmpty && passFrames_ == 0) {
@@ -1022,7 +1110,7 @@ bool Engine::decodeOne(bool allowEmpty) {
 }
 
 // The decoder reached the end of the clip. Records where this trip through the clip ends on the
-// timeline: one frame after the last frame.
+// timeline: the last picture stays until its sample ends.
 void Engine::onDecodeEnd() {
 	if (passFrames_ == 0) {
 		enterError(msgDecodeFailed(currentPath_));
@@ -1031,7 +1119,12 @@ void Engine::onDecodeEnd() {
 	PassEnd end;
 	end.pass = decodePass_;
 	end.startTimeline = decodePassOffset_;
-	end.endTimeline = decodePassOffset_ + prevLocalPts_ + frameDur_;
+	const double trackEnd = source_->videoEndSeconds();
+	const double sampleEnd = std::isfinite(lastSampleDuration_) && lastSampleDuration_ > 0.0
+		? prevLocalPts_ + lastSampleDuration_
+		: (std::isfinite(trackEnd) && trackEnd > 0.0 && trackEnd - passFirstPts_ > prevLocalPts_
+			? trackEnd - passFirstPts_ : prevLocalPts_ + frameDur_);
+	end.endTimeline = decodePassOffset_ + sampleEnd;
 	passEnds_.push_back(end);
 	lastPassEnd_ = end.endTimeline;
 	sourceAtEnd_ = true;
@@ -1191,6 +1284,7 @@ void Engine::audioRealign(double timelineAt, double localAt) {
 		localAt = 0.0;
 	}
 	audioLastRealign_ = Clock::now();
+	audioDriftDirection_ = 0;
 	audioOffset_ = timelineAt - localAt;
 	audioHeadLocal_ = localAt;
 	audioAtEnd_ = !source_->seekAudio(clipFirstPts_ + localAt);
@@ -1208,6 +1302,10 @@ void Engine::audioStartPlayback() {
 	audioPrimed_ = false;
 	// The state is Playing already when this runs from applyEvent and handleSeek.
 	audioRealign(pausedMedia_, pausedMedia_ - presentOffset_);
+	// A 4096-frame Rack block at 2x consumes two chunks. Leave a third
+	// for interpolation and the fade before the worker next gets to run.
+	while (audioRing_->pendingNewFrames() < 3u * kAudioChunkFrames && audioFill()) {
+	}
 }
 
 void Engine::audioStop() {
@@ -1267,7 +1365,14 @@ void Engine::audioKeepInSync() {
 	const double headTimeline = audioOffset_ + audioHeadLocal_;
 	const double playedTimeline = headTimeline - static_cast<double>(audioRing_->buffered()) / audioOpenRate_;
 	const double clock = mediaNow();
-	if (std::fabs(playedTimeline - clock) > options_.audioDriftSeconds) {
+	const double drift = playedTimeline - clock;
+	const int direction = drift > options_.audioDriftSeconds ? 1 :
+		(drift < -options_.audioDriftSeconds ? -1 : 0);
+	if (direction != audioDriftDirection_) {
+		audioDriftDirection_ = direction;
+		audioDriftSince_ = now;
+	}
+	if (direction != 0 && std::chrono::duration<double>(now - audioDriftSince_).count() >= kAudioDriftConfirmSeconds) {
 		audioRealign(clock, clock - audioOffset_);
 	}
 }

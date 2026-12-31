@@ -12,8 +12,8 @@
 #include <vector>
 
 // VRU-26 Video Probe: a picture in, voltages out. A read point that X and Y move over the picture gives the
-// brightness and colour under it at every audio sample (LUMA, R, G, B, 0 to 10 V). AVG, MOTION and GATE are
-// whole-picture meters that change once per picture. No video bus out.
+// brightness and colour under it at every audio sample (LUMA, R, G, B, 0 to 10 V). AVG and MOTION are whole-picture meters. GATE compares the
+// unsmoothed brightness under the probe at every audio sample. No video bus out.
 //
 // How the picture reaches process(): the module's widget (VideoProbeFrameWidget) asks the render service for the bus
 // at a fixed 320 x 240 (video_probe::kW x kH) and turns it into summed-area tables (video_probe_math.hpp). The tables
@@ -33,26 +33,39 @@ struct VideoProbe : Module {
 	enum LightId { SIGNAL_LIGHT, LIGHTS_LEN };
 
 	// Read by the widget.
-	std::atomic<int> selectedBus {1};
-	std::atomic<uint32_t> frameCount {0};     // pictures published so far
-	std::atomic<float> shownX {0.f}, shownY {0.f}, shownSize {0.f};   // where the probe is reading, for the marker
+	// Low bits carry the bus token. The remaining bits distinguish returning to the same bus
+	// from continuing to read it. The render floor excludes pictures made before the request.
+	static constexpr uint64_t kBusMask = 127;
+	static constexpr double kDrawGraceSeconds = .25;
+	std::atomic<uint64_t> pictureRequest {1}, renderFloor {0};
+	std::atomic<int64_t> audioFrame {0}, drawFrame {-1};
+	std::atomic<uint64_t> shownBox {0};   // four 16-bit normalized edges, zero during flyback
 
 	// Hand-off of finished pictures from the widget (writer) to process() (reader).
 	std::unique_ptr<video_probe::Frame[]> frames;
 	video_probe::TripleBuffer handOff;
 
 	// process() state.
+	RenderService& renderer = renderService();
 	video_probe::Reader reader;
 	vclock::Clock scanClock;   // SCAN: the video clock for the current LINES and sample rate
-	float liveTimer = 0.f;
-	uint32_t lastFrameCount = 0;
-	bool live = false;
+	uint64_t currentRequest = 1;
+	bool drawExpired = false;
+	float signalAge = 1.f;
+
+	void requestBus(int busId, bool restart = false) {
+		if (!restart && static_cast<uint64_t>(busId) == (currentRequest & kBusMask)) return;
+		currentRequest = ((currentRequest & ~kBusMask) + kBusMask + 1) | static_cast<uint64_t>(busId);
+		renderFloor.store(renderer.pictureStamp(), std::memory_order_relaxed);
+		pictureRequest.store(currentRequest, std::memory_order_release);
+	}
 
 	void describe(int paramId, const char* text) { paramQuantities[paramId]->description = text; }
 
 	VideoProbe() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
 		frames.reset(new video_probe::Frame[3]());
+		renderFloor.store(renderer.pictureStamp(), std::memory_order_relaxed);
 		configParam(X_PARAM, -5.f, 5.f, 0.f, "X position", " V");
 		configParam(Y_PARAM, -5.f, 5.f, 0.f, "Y position", " V");
 		configParam(SIZE_PARAM, 0.f, 1.f, 0.f, "Size", "%", 0.f, 100.f);
@@ -64,12 +77,12 @@ struct VideoProbe : Module {
 		auto* lines = configParam(LINES_PARAM, static_cast<float>(raster_scan::kMinLines), static_cast<float>(raster_scan::kMaxLines), static_cast<float>(raster_scan::kDefaultLines), "Scan lines");
 		lines->snapEnabled = true;
 		configSlow(this, SLOW_PARAM);
-		describe(SCAN_PARAM, "On: an axis with no cable in its jack follows the video clock instead of the knob, so with neither X nor Y patched the whole picture is read as a raster, left to right and top to bottom, once per picture (see LINES). Each sample is the average of the cell of picture it stands for. At SLOW x1 a line lasts 63.55 us, only about 3 samples at 48 kHz, so the picture reaches the outputs as about 3 columns; SLOW makes lines K times longer for K times the columns (sharper means slower). Between pictures the flyback reads black. Off: the read point is X and Y, as always.");
+		describe(SCAN_PARAM, "On: an axis with no cable in its jack follows the video clock instead of the knob, so with neither X nor Y patched the whole picture is read as a raster, left to right and top to bottom, once per picture (see LINES). Each sample is the average of the cell of picture it stands for. At SLOW x1 a line lasts 63.55 us, only about 3 samples at 48 kHz, so the picture reaches the outputs as about 3 columns; SLOW makes lines K times longer for K times the columns (sharper means slower). The flyback reads black when Y follows the clock. With Y patched, the probe keeps reading at the patched height. Off: the read point is X and Y, as always.");
 		describe(LINES_PARAM, "How many lines a scanned picture has, the same meaning as Scan Sync's LINES and Raster's. A picture takes (LINES + 22.5) lines of time (times SLOW). Only used when SCAN is on; match it to the module you are patching to.");
 		describe(X_PARAM, "Where the read point sits across the picture. -5 V is the left edge, +5 V the right edge. The X jack is added to this.");
 		describe(Y_PARAM, "Where the read point sits up the picture. -5 V is the bottom edge, +5 V the top edge. The Y jack is added to this.");
-		describe(SIZE_PARAM, "How big a patch of the picture is read. All the way down reads one point. Turned up, LUMA, R, G and B (and the gate) are the average of a square patch around the point, up to the picture's full height.");
-		describe(SMOOTH_PARAM, "Slows LUMA, R, G and B so jumps glide. All the way down is no slowing; all the way up takes about a second to settle. Turn it down for audio.");
+		describe(SIZE_PARAM, "How big a patch of the picture is read. All the way down reads a point on a manual axis or the exact cell on a scanned axis. Turning it up widens the patch, up to the picture's full height. LUMA, R, G, B and GATE read the average over the clipped patch.");
+		describe(SMOOTH_PARAM, "Slows LUMA, R, G and B so jumps glide. All the way down is no slowing; all the way up has a one-second time constant. Turn it down for audio.");
 		describe(LEVEL_PARAM, "How bright the patch under the read point must be for GATE to go high. GATE has a small margin: it turns on a little above this and off a little below.");
 		describe(X_AMT_PARAM, "How much of the X jack is used. Full is 1 V of jack moves the point 1 V across the picture; negative flips it.");
 		describe(Y_AMT_PARAM, "How much of the Y jack is used. Full is 1 V of jack moves the point 1 V up the picture; negative flips it.");
@@ -82,19 +95,31 @@ struct VideoProbe : Module {
 		configOutput(B_OUTPUT, "Blue under the read point (0 to 10 V)");
 		configOutput(AVG_OUTPUT, "Average brightness of the whole picture (0 to 10 V, changes once per picture)");
 		configOutput(MOTION_OUTPUT, "How much the picture changed since the last one (0 to 10 V; 10 V is an average change of 12.5% of full brightness)");
-		configOutput(GATE_OUTPUT, "10 V while the brightness under the read point is above LEVEL, otherwise 0 V");
-		configOutput(FRAME_OUTPUT, "A 10 V pulse, 1 ms long, each time a new picture arrives (about 60 a second). LUMA, R, G and B change only at or after the pulse, so it can clock a sample and hold or a sequencer to the picture.");
+		configOutput(GATE_OUTPUT, "10 V while the brightness under the read point is above LEVEL, otherwise 0 V (reads unsmoothed brightness every sample, with hysteresis)");
+		configOutput(FRAME_OUTPUT, "A 10 V pulse, 1 ms long, each time the audio side takes a new picture. The pulse and picture update start on the same engine sample. X, Y and SCAN can change the read between pictures.");
+	}
+
+	void paramsFromJson(json_t* rootJ) override {
+		for (int id = SCAN_PARAM; id < PARAMS_LEN; ++id)
+			params[id].setValue(getParamQuantity(id)->getDefaultValue());
+		Module::paramsFromJson(rootJ);
 	}
 
 	void onReset(const ResetEvent& e) override {
 		Module::onReset(e);
 		reader.reset();
+		requestBus(static_cast<int>(currentRequest & kBusMask), true);
 	}
 
 	void process(const ProcessArgs& args) override {
 		using namespace video_probe;
 		const int busId = inputs[VIDEO_BUS_INPUT].isConnected() ? videoBusIdFromVoltage(inputs[VIDEO_BUS_INPUT].getVoltage()) : 1;
-		selectedBus.store(busId, std::memory_order_relaxed);
+		audioFrame.store(args.frame, std::memory_order_relaxed);
+		const int64_t lastDraw = drawFrame.load(std::memory_order_relaxed);
+		const bool expired = !renderer.feedsFromStep() &&
+			(lastDraw < 0 || args.frame - lastDraw > kDrawGraceSeconds * args.sampleRate);
+		requestBus(busId, expired && !drawExpired);
+		drawExpired = expired;
 
 		const bool scan = params[SCAN_PARAM].getValue() > .5f;
 		const bool scanX = scan && !inputs[X_INPUT].isConnected();
@@ -109,43 +134,48 @@ struct VideoProbe : Module {
 		const float xv = position(params[X_PARAM].getValue(), params[X_AMT_PARAM].getValue(), inputs[X_INPUT].getVoltage());
 		const float yv = position(params[Y_PARAM].getValue(), params[Y_AMT_PARAM].getValue(), inputs[Y_INPUT].getVoltage());
 		const float size = sane(params[SIZE_PARAM].getValue(), 0.f, 1.f);
-		float markX = xv, markY = yv;
-		if (scanX || scanY) {
-			// The marker shows where this sample sits on the picture (as volts), so it sweeps while scanning.
-			const raster_scan::Cell c = raster_scan::cellAt(scanClock, args.frame);
-			if (scanX) markX = static_cast<float>(c.u * 10.0 - 5.0);
-			if (scanY) markY = static_cast<float>(5.0 - (c.line + .5) * 10.0 / scanClock.visibleLines());
-		}
-		shownX.store(markX, std::memory_order_relaxed);
-		shownY.store(markY, std::memory_order_relaxed);
-		shownSize.store(size, std::memory_order_relaxed);
+		const Box box = readBox(scanClock, args.frame, scanX, scanY, xv, yv, size);
+		auto edge = [](double x, int extent) { return static_cast<uint64_t>(x * (65535.0 / extent) + .5); };
+		shownBox.store(edge(box.x0, kW) | (edge(box.x1, kW) << 16) |
+			(edge(box.y0, kH) << 32) | (edge(box.y1, kH) << 48), std::memory_order_relaxed);
 
-		const Reader::Out o = scan
-			? reader.processScan(handOff, frames.get(), scanClock, args.frame, scanX, scanY, xv, yv, size, params[SMOOTH_PARAM].getValue(),
-				params[LEVEL_PARAM].getValue(), args.sampleTime)
-			: reader.process(handOff, frames.get(), xv, yv, size, params[SMOOTH_PARAM].getValue(),
-				params[LEVEL_PARAM].getValue(), args.sampleTime);
-		if (o.valid) {
-			outputs[AVG_OUTPUT].setVoltage(o.avg);
-			outputs[MOTION_OUTPUT].setVoltage(o.motion);
-		}
+		const Reader::Out o = expired ? reader.hold(args.sampleTime)
+			: reader.run(handOff, frames.get(), params[SMOOTH_PARAM].getValue(), params[LEVEL_PARAM].getValue(),
+				args.sampleTime, [&](const Frame& f) { return sample(f, box); }, currentRequest);
+
+		writeOutputs(o);
+
+		if (o.fresh) signalAge = 0.f;
+		else if (signalAge < kDrawGraceSeconds) signalAge += args.sampleTime;
+		if (o.valid && signalAge < kDrawGraceSeconds)
+			lights[SIGNAL_LIGHT].setBrightnessSmooth(1.f, args.sampleTime);
+		else
+			lights[SIGNAL_LIGHT].setBrightness(0.f);
+	}
+
+	void writeOutputs(const video_probe::Reader::Out& o) {
 		outputs[LUMA_OUTPUT].setVoltage(o.luma);
 		outputs[R_OUTPUT].setVoltage(o.r);
 		outputs[G_OUTPUT].setVoltage(o.g);
 		outputs[B_OUTPUT].setVoltage(o.b);
+		outputs[AVG_OUTPUT].setVoltage(o.avg);
+		outputs[MOTION_OUTPUT].setVoltage(o.motion);
 		outputs[GATE_OUTPUT].setVoltage(o.gate);
 		outputs[FRAME_OUTPUT].setVoltage(o.frame);
-
-		// SIG: lit while pictures keep arriving (checked ten times a second).
-		liveTimer += args.sampleTime;
-		if (liveTimer >= .1f) {
-			liveTimer = 0.f;
-			const uint32_t n = frameCount.load(std::memory_order_relaxed);
-			live = n != lastFrameCount;
-			lastFrameCount = n;
-		}
-		lights[SIGNAL_LIGHT].setBrightnessSmooth(live ? 1.f : 0.f, args.sampleTime);
 	}
+
+	void onBypass(const BypassEvent&) override {
+		requestBus(0);
+		drawFrame.store(-1, std::memory_order_relaxed);
+		shownBox.store(0, std::memory_order_relaxed);
+		lights[SIGNAL_LIGHT].setBrightness(0.f);
+	}
+
+	void processBypass(const ProcessArgs& args) override {
+		if (currentRequest & kBusMask) onBypass({});
+		writeOutputs(reader.hold(args.sampleTime));
+	}
+
 };
 
 namespace video_probe {
@@ -155,30 +185,45 @@ PictureFeed::~PictureFeed() {
 	renderService().forget(this);
 }
 
-void PictureFeed::ingest(const unsigned char* rgba) {
+uint64_t PictureFeed::updateRequest() {
+	const uint64_t next = module->pictureRequest.load(std::memory_order_acquire);
+	if (next != request) {
+		request = next;
+		lastStamp = module->renderFloor.load(std::memory_order_relaxed);
+		analyzer.reset();
+	}
+	return request & VideoProbe::kBusMask;
+}
+
+void PictureFeed::accept(uint64_t stamp, bool ok, const RenderService::Frame& pixels) {
+	if (stamp <= lastStamp) return;
+	lastStamp = stamp;
 	Frame& slot = module->frames[module->handOff.writeIndex()];
-	analyzer.analyze(rgba, slot);
+	slot.request = request;
+	if (ok && pixels.size() == static_cast<size_t>(kW) * kH * 4u) {
+		analyzer.analyze(pixels.data(), slot);
+	} else {
+		analyzer.reset();
+		slot.valid = false;
+	}
 	module->handOff.publish();
-	module->frameCount.fetch_add(1, std::memory_order_relaxed);
 }
 
 void PictureFeed::step() {
 	if (!module) return;
-	const auto taken = renderService().touch(this, module->selectedBus.load(std::memory_order_relaxed), kW, kH, true);
-	if (!taken.fresh) return;
-	if (taken.signal && taken.pixels->size() == static_cast<size_t>(kW) * kH * 4u)
-		ingest(taken.pixels->data());
-	else
-		analyzer.reset();
+	const int bus = updateRequest();
+	const auto taken = renderService().touch(this, bus, kW, kH, true);
+	if (taken.fresh) accept(taken.stamp, taken.ok, *taken.pixels);
 }
 
 RenderService::Result PictureFeed::frame() {
-	const auto picture = renderService().frame(this, module->selectedBus.load(std::memory_order_relaxed), kW, kH, true);
-	if (!renderService().feedsFromStep()) {
-		if (picture.signal && picture.pixels->size() == static_cast<size_t>(kW) * kH * 4u)
-			ingest(picture.pixels->data());
-		else if (!picture.pending)
-			analyzer.reset();
+	module->drawFrame.store(module->audioFrame.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	const int bus = updateRequest();
+	auto picture = renderService().frame(this, bus, kW, kH, true);
+	if (!renderService().feedsFromStep()) accept(picture.stamp, picture.ok, *picture.pixels);
+	if (picture.stamp && picture.stamp <= module->renderFloor.load(std::memory_order_relaxed)) {
+		picture.signal = false;
+		picture.pending = true;
 	}
 	return picture;
 }
@@ -233,19 +278,22 @@ struct VideoProbeFrameWidget : TransparentWidget {
 		nvgStroke(args.vg);
 	}
 
-	// The patch being read (a square, outlined dark then light so it shows on any picture) and a cross at its centre.
+	// The clipped patch being read (outlined dark then light so it shows on any picture) and a cross at its centre.
 	void drawMarker(const DrawArgs& args) {
 		using namespace video_probe;
-		const float cx = static_cast<float>(pixelX(module->shownX.load(std::memory_order_relaxed))) / kW * box.size.x;
-		const float cy = static_cast<float>(pixelY(module->shownY.load(std::memory_order_relaxed))) / kH * box.size.y;
-		const float hx = halfWidthPx(module->shownSize.load(std::memory_order_relaxed)) / kW * box.size.x;
-		const float hy = halfWidthPx(module->shownSize.load(std::memory_order_relaxed)) / kH * box.size.y;
+		const uint64_t edges = module->shownBox.load(std::memory_order_relaxed);
+		if (!edges) return;
+		const float x0 = (edges & 65535) * (box.size.x / 65535.f);
+		const float x1 = ((edges >> 16) & 65535) * (box.size.x / 65535.f);
+		const float y0 = ((edges >> 32) & 65535) * (box.size.y / 65535.f);
+		const float y1 = ((edges >> 48) & 65535) * (box.size.y / 65535.f);
+		const float cx = .5f * (x0 + x1), cy = .5f * (y0 + y1);
 		const float arm = std::max(2.f, mm2px(1.2f));
 		nvgSave(args.vg);
 		nvgScissor(args.vg, 0.f, 0.f, box.size.x, box.size.y);
 		for (int pass = 0; pass < 2; ++pass) {
 			nvgBeginPath(args.vg);
-			nvgRect(args.vg, cx - hx, cy - hy, hx * 2.f, hy * 2.f);
+			nvgRect(args.vg, x0, y0, x1 - x0, y1 - y0);
 			nvgMoveTo(args.vg, cx - arm, cy); nvgLineTo(args.vg, cx + arm, cy);
 			nvgMoveTo(args.vg, cx, cy - arm); nvgLineTo(args.vg, cx, cy + arm);
 			nvgStrokeColor(args.vg, pass == 0 ? nvgRGBA(0, 0, 0, 200) : nvgRGBA(255, 235, 120, 255));

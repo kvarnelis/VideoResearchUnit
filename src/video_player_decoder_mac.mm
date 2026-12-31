@@ -41,6 +41,32 @@ std::string describeError(NSError* error) {
 	return text.empty() ? std::string("unknown AVFoundation error") : text;
 }
 
+// The callback can finish after a timeout, so it owns the result and semaphore too.
+struct TrackLoad {
+	dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+	NSArray* tracks = nil;
+	NSError* error = nil;
+
+	~TrackLoad() {
+		[tracks release];
+		[error release];
+		dispatch_release(ready);
+	}
+};
+
+std::shared_ptr<TrackLoad> loadTracks(AVAsset* asset, AVMediaType type) {
+	const auto result = std::make_shared<TrackLoad>();
+	[asset loadTracksWithMediaType:type completionHandler:^(NSArray<AVAssetTrack*>* tracks, NSError* error) {
+		result->tracks = [tracks retain];
+		result->error = [error retain];
+		dispatch_semaphore_signal(result->ready);
+	}];
+	if (dispatch_semaphore_wait(result->ready, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+		return nullptr;
+	}
+	return result;
+}
+
 // Clockwise display rotation (0, 90, 180 or 270) from a track's preferredTransform.
 // A matrix that matches none of the quarter turns counts as 0.
 int rotationDegrees(const CGAffineTransform& transform) {
@@ -193,6 +219,9 @@ public:
 		}
 		try {
 			@try {
+				if (videoEnd_ > 0.0 && seconds >= videoEnd_) {
+					seconds = std::max(0.0, videoEnd_ - kSeekSlackSeconds);
+				}
 				return startReading(true, seconds);
 			} @catch (NSException* exception) {
 				lastErrorText = "AVFoundation exception: " + stdStringFromNSString([exception reason]);
@@ -205,6 +234,8 @@ public:
 		releaseReader();
 		return false;
 	}
+
+	double videoEndSeconds() const override { return videoEnd_; }
 
 	double durationSeconds() const override {
 		return duration_;
@@ -282,16 +313,8 @@ private:
 	bool openAudioTrack() {
 		@autoreleasepool {
 			if (!audioTrack) {
-				dispatch_semaphore_t loaded = dispatch_semaphore_create(0);
-				__block NSArray* loadedTracks = nil;
-				[asset loadTracksWithMediaType:AVMediaTypeAudio
-				             completionHandler:^(NSArray<AVAssetTrack*>* tracks, NSError*) {
-					loadedTracks = [tracks retain];
-					dispatch_semaphore_signal(loaded);
-				}];
-				dispatch_semaphore_wait(loaded, DISPATCH_TIME_FOREVER);
-				dispatch_release(loaded);
-				NSArray* audioTracks = [loadedTracks autorelease];
+				const auto loaded = loadTracks(asset, AVMediaTypeAudio);
+				NSArray* audioTracks = loaded ? loaded->tracks : nil;
 				if ([audioTracks count] == 0) {
 					return false;
 				}
@@ -443,23 +466,12 @@ private:
 
 			asset = [[AVURLAsset alloc] initWithURL:[NSURL fileURLWithPath:filePath] options:nil];
 			// The synchronous tracksWithMediaType: is deprecated from macOS 15, so wait on the async loader.
-			dispatch_semaphore_t loaded = dispatch_semaphore_create(0);
-			__block NSArray* loadedTracks = nil;
-			__block NSError* loadError = nil;
-			[asset loadTracksWithMediaType:AVMediaTypeVideo
-			             completionHandler:^(NSArray<AVAssetTrack*>* tracks, NSError* error) {
-				loadedTracks = [tracks retain];
-				loadError = [error retain];
-				dispatch_semaphore_signal(loaded);
-			}];
-			dispatch_semaphore_wait(loaded, DISPATCH_TIME_FOREVER);
-			dispatch_release(loaded);
-			NSArray* videoTracks = [loadedTracks autorelease];
-			NSError* loadFailure = [loadError autorelease];
-			if (loadFailure) {
-				lastErrorText = "cannot read tracks: " + describeError(loadFailure);
+			const auto loaded = loadTracks(asset, AVMediaTypeVideo);
+			if (!loaded || loaded->error) {
+				lastErrorText = loaded ? "cannot read tracks: " + describeError(loaded->error) : "video track load timed out";
 				return false;
 			}
+			NSArray* videoTracks = loaded->tracks;
 			if ([videoTracks count] == 0) {
 				lastErrorText = "no video track";
 				return false;
@@ -487,6 +499,8 @@ private:
 
 			const double seconds = CMTimeGetSeconds([asset duration]);
 			duration_ = std::isfinite(seconds) ? seconds : 0.0;
+			const double trackEnd = CMTimeGetSeconds(CMTimeRangeGetEnd([track timeRange]));
+			videoEnd_ = std::isfinite(trackEnd) ? trackEnd : 0.0;
 			return startReading();
 		}
 	}
@@ -494,7 +508,7 @@ private:
 	// Replaces any earlier reader with a new one on the same asset and track, then starts it.
 	// By default the reader covers the whole clip. With fromTime it starts at startSeconds instead,
 	// and readFrame() skips whatever the reader still hands over from before that time.
-	bool startReading(bool fromTime = false, double startSeconds = 0.0) {
+	bool startReading(bool fromTime = false, double startSeconds = 0.0, bool keepCoveringSample = false) {
 		@autoreleasepool {
 			releaseReader();
 			NSError* error = nil;
@@ -519,8 +533,11 @@ private:
 			double dropBefore = -std::numeric_limits<double>::infinity();
 			if (fromTime) {
 				// The range can only be set before reading starts. It runs to the end of the clip.
-				dropBefore = startSeconds - kSeekDropMarginSeconds;
-				const CMTime from = CMTimeMakeWithSeconds(std::max(0.0, startSeconds - kSeekSlackSeconds), kSeekTimescale);
+				if (!keepCoveringSample) {
+					dropBefore = startSeconds - kSeekDropMarginSeconds;
+				}
+				const double slack = keepCoveringSample ? 0.0 : kSeekSlackSeconds;
+				const CMTime from = CMTimeMakeWithSeconds(std::max(0.0, startSeconds - slack), kSeekTimescale);
 				[reader setTimeRange:CMTimeRangeMake(from, kCMTimePositiveInfinity)];
 			}
 			if (![reader startReading]) {
@@ -543,6 +560,14 @@ private:
 				if (!sample.get()) {
 					if ([reader status] == AVAssetReaderStatusFailed) {
 						lastErrorText = "read failed: " + describeError([reader error]);
+					}
+					else if (std::isfinite(dropBeforeSeconds_)) {
+						// A seek within the last held frame has no later sample. Read the
+						// frame covering the requested time, clipped to the new range start.
+						const double target = dropBeforeSeconds_ + kSeekDropMarginSeconds;
+						if (startReading(true, target, true)) {
+							continue;
+						}
 					}
 					return false;
 				}
@@ -619,6 +644,11 @@ private:
 
 		const double seconds = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
 		out.presentationSeconds = std::isfinite(seconds) ? seconds : 0.0;
+		const double duration = CMTimeGetSeconds(CMSampleBufferGetDuration(sample));
+		out.durationSeconds = std::isfinite(duration) && duration > 0.0 ? duration : 0.0;
+		if (videoEnd_ > out.presentationSeconds && out.durationSeconds > 0.0) {
+			out.durationSeconds = std::min(out.durationSeconds, videoEnd_ - out.presentationSeconds);
+		}
 		return true;
 	}
 
@@ -660,6 +690,7 @@ private:
 		width_ = 0;
 		height_ = 0;
 		duration_ = 0.0;
+		videoEnd_ = 0.0;
 	}
 
 	AVURLAsset* asset = nil;
@@ -684,6 +715,7 @@ private:
 	int width_ = 0;    // display size
 	int height_ = 0;
 	double duration_ = 0.0;
+	double videoEnd_ = 0.0;
 	std::string lastErrorText;
 };
 

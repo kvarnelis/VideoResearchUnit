@@ -83,6 +83,7 @@ struct VideoMixer : Module {
 
 	VideoBusOwner videoBus;
 	VideoMixerState state;
+	float recallGrace = 0.f;
 	dsp::SchmittTrigger cutTrigger, autoTrigger, nextTrigger;
 	int colorStates[kVideoMixerInputs] = {0, 0, 0, 0};
 	dsp::BooleanTrigger cutButton, autoButton, nextButton;
@@ -99,22 +100,22 @@ struct VideoMixer : Module {
 			configParam(HUE_PARAM + i, 0.f, 1.f, hues[i], name + " hue", "°", 0.f, 360.f);
 			configSwitch(COLOR_PARAM + i, 0.f, 2.f, 0.f, name + " color: click to step Off, Hue (one color), Gradient (several colors)", {"Off", "Hue", "Gradient"});
 			configInput(PICTURE_INPUT + i, name + " (video bus token)");
-			configOutput(LIVE_OUTPUT + i, name + " live")->description = "10 V while this input is the picture going out";
+			configOutput(LIVE_OUTPUT + i, name + " live")->description = "10 V when this input has a picture and is live";
 			// One two-color light shows both states, and Rack reads its hover text from the first of the pair, so both
 			// carry the same words.
 			for (int c = 0; c < 2; ++c) {
 				LightInfo* info = configLight(PICTURE_LIGHT + 2 * i + c, name + " status");
-				info->description = "Red means live. Green means next.";
+				info->description = "Red means live. Green means next. The input must have a picture.";
 			}
 			for (int c = 0; c < 3; ++c) configLight(COLOR_STATE_LIGHT + 3 * i + c, name + " color: off, white for Hue, amber for Gradient");
 			configParam(LEVEL_PARAM + i, 0.f, 1.f, 1.f, name + " level. Level while ALL is on", "%", 0.f, 100.f);
 		}
-		configSwitch(ALL_PARAM, 0.f, 1.f, 0.f, "All: every patched picture is live at its LEVEL. Mode, fader, cut, auto and next do nothing while this is on.", {"Off", "On"});
+		configSwitch(ALL_PARAM, 0.f, 1.f, 0.f, "All: mix every available picture at its LEVEL. Transition controls keep updating the live and next selections for when ALL is turned off.", {"Off", "On"});
 		configParam(SAT_PARAM, 0.f, 1.f, 1.f, "Saturation of every colored picture", "%", 0.f, 100.f);
 		configButton(NEXT_PARAM, "Next: step to the following picture");
 		configParam(FADER_PARAM, 0.f, 1.f, 0.f, "Fader", "%", 0.f, 100.f);
 		configButton(CUT_PARAM, "Cut: next goes live now");
-		configButton(AUTO_PARAM, "Auto: next goes live over TIME");
+		configButton(AUTO_PARAM, "Auto: take from the current mix at the speed set by TIME");
 		configSwitch(ADVANCE_PARAM, 0.f, 1.f, 0.f, "Advance: the following picture is next after each transition", {"Off", "On"});
 		configParam<VideoMixerTimeQuantity>(TIME_PARAM, 0.f, 1.f, 0.57f, "Take time", " s");
 		configSwitch(MODE_PARAM, 0.f, 2.f, 0.f, "Transition", {"Dissolve", "Add", "Wipe"});
@@ -135,7 +136,7 @@ struct VideoMixer : Module {
 		configInput(CUT_INPUT, "Cut trigger");
 		configInput(AUTO_INPUT, "Auto take trigger");
 		configInput(NEXT_INPUT, "Next trigger");
-		configInput(NEXT_CV_INPUT, "Next CV (0 to 10 V picks A to D in four equal bands)");
+		configInput(NEXT_CV_INPUT, "Next CV (four 2.5 V bands select A to D, including inputs without a picture)");
 		configInput(SAT_INPUT, "Saturation CV (10 V is full range)");
 		configInput(SHIFT_INPUT, "Hue shift CV (10 V is once round the colors)");
 		configInput(SPAN_INPUT, "Gradient span CV (10 V is full range)");
@@ -153,30 +154,61 @@ struct VideoMixer : Module {
 		configLight(ALL_LIGHT, "All on");
 	}
 
-	void onReset() override { state.reset(); }
+	void resetTransition() {
+		state.reset();
+		cutTrigger.reset();
+		autoTrigger.reset();
+		nextTrigger.reset();
+		cutButton.reset();
+		autoButton.reset();
+		nextButton.reset();
+		recallGrace = 0.f;
+	}
+
+	void onReset(const ResetEvent& event) override {
+		Module::onReset(event);
+		resetTransition();
+		allAverages.store(false, std::memory_order_relaxed);
+	}
+
+	void clearOutputs() {
+		videoBusClear(videoBus.id());
+		for (auto& output : outputs) output.setVoltage(0.f);
+		for (auto& light : lights) light.setBrightness(0.f);
+	}
+
+	void onBypass(const BypassEvent&) override { clearOutputs(); }
+	void processBypass(const ProcessArgs&) override { clearOutputs(); }
 
 	void process(const ProcessArgs& args) override {
+		if (videoBus.id() == 0 && args.frame % 256 == 0) videoBus.tryClaimIfMissing();
 		auto cv = [&](int param, int input, float lo, float hi) {
-			return clamp(params[param].getValue() + inputs[input].getVoltage() * 0.1f, lo, hi);
+			const float volts = inputs[input].getVoltage();
+			return clamp(params[param].getValue() + (std::isnan(volts) ? 0.f : volts) * 0.1f, lo, hi);
 		};
 		const int outBus = videoBus.id();
-		// A picture input is a bus when it is patched, reads a valid token, is not this mixer's own bus and has a
-		// source behind it. Anything else is "no picture": nothing patched is absent, never a default bus.
-		auto busOf = [&](int input) {
+		// An inactive token is retained only for the delayed-return hint. It reads as black.
+		auto tokenOf = [&](int input) {
 			if (!inputs[input].isConnected()) return 0;
 			const int bus = videoBusIdFromVoltage(inputs[input].getVoltage());
-			return bus != outBus && videoBusIsActive(bus) ? bus : 0;
+			return bus != outBus ? bus : 0;
 		};
+		auto available = [](int bus) { return videoBusIsActive(bus) ? bus : 0; };
 
 		VideoMixerParams p;
+		int pictureTokens[kVideoMixerInputs] = {};
 		unsigned patched = 0u;
 		for (int i = 0; i < kVideoMixerInputs; ++i) {
-			p.inputBus[i] = busOf(PICTURE_INPUT + i);
+			pictureTokens[i] = tokenOf(PICTURE_INPUT + i);
+			p.inputBus[i] = available(pictureTokens[i]);
 			if (p.inputBus[i] > 0) patched |= 1u << i;
 		}
-		p.patternBus = busOf(PATTERN_INPUT);
-		p.keyBus = busOf(KEY_INPUT);
-		p.matteBus = busOf(MATTE_INPUT);
+		const int patternToken = tokenOf(PATTERN_INPUT);
+		const int keyToken = tokenOf(KEY_INPUT);
+		const int matteToken = tokenOf(MATTE_INPUT);
+		p.patternBus = available(patternToken);
+		p.keyBus = available(keyToken);
+		p.matteBus = available(matteToken);
 
 		// A jack trigger and a button press both count. Each detector runs every sample, so neither misses an edge.
 		const bool cutJack = cutTrigger.process(inputs[CUT_INPUT].getVoltage(), 0.1f, 2.f);
@@ -198,6 +230,11 @@ struct VideoMixer : Module {
 		in.advance = params[ADVANCE_PARAM].getValue() > 0.5f;
 		in.takeSeconds = videoMixerTakeSeconds(params[TIME_PARAM].getValue());
 		in.patched = patched;
+		if (recallGrace > 0.f) {
+			if ((patched & (1u << state.next)) != 0u || step || cut || take || in.select >= 0) recallGrace = 0.f;
+			else recallGrace -= args.sampleTime;
+		}
+		in.tidyNext = recallGrace <= 0.f;
 		state.step(in, args.sampleTime);
 
 		const float shift = inputs[SHIFT_INPUT].getVoltage();
@@ -228,19 +265,49 @@ struct VideoMixer : Module {
 		p.keyFill = params[FILL_PARAM].getValue() > 0.5f ? 0 : 1;
 		p.keyInvert = params[KEY_INVERT_PARAM].getValue() > 0.5f;
 
-		// Nothing to show until at least one picture is patched; then the mixer is a bus like any other.
-		const bool active = patched != 0u;
-		if (active) videoBusPublishVideoMixer(outBus, p);
+		// A single-picture path can seed a Bus Mixer return through a Frame Delay. Distinct
+		// inputs make it a mix, so leave the header hint unset in that case.
+		int singleSource = 0;
+		auto addDependency = [&](int bus) {
+			if (bus > 0 && bus != singleSource) singleSource = singleSource == 0 ? bus : -1;
+		};
+		if (allMode) {
+			for (int i = 0; i < kVideoMixerInputs; ++i) {
+				if (p.level[i] > 0.f) addDependency(pictureTokens[i]);
+			}
+		}
+		else {
+			if (p.fader < 1.f) addDependency(pictureTokens[p.onAir]);
+			if (p.fader > 0.f) addDependency(pictureTokens[p.next]);
+			if (p.mode == 2 && p.fader > 0.f && p.fader < 1.f) addDependency(patternToken);
+		}
+		if (singleSource > 0 && p.keyOn) {
+			addDependency(matteToken);
+			if (p.keyFill == 0 || p.matteBus == 0) addDependency(keyToken);
+		}
+
+		const bool active = outBus > 0 && patched != 0u;
+		if (active) videoBusPublishVideoMixer(outBus, p, singleSource > 0 ? singleSource : 0);
+		else if (singleSource > 0) videoBusPublishWaitingProcessor(outBus, singleSource);
 		else videoBusClear(outBus);
 		outputs[VIDEO_BUS_OUTPUT].setVoltage(videoBus.voltage());
 
-		// In ALL every patched picture is live, so every connected light is red and every LIVE gate is up.
+		// In ALL every available picture has a tally, even with its level at zero.
 		for (int i = 0; i < kVideoMixerInputs; ++i) {
-			const bool connected = (patched >> i) & 1u;
-			const bool live = allMode ? connected : i == state.onAir;
+			const bool connected = outBus > 0 && ((patched >> i) & 1u) != 0u;
+			const bool live = connected && (allMode || i == state.onAir);
+			const bool next = !allMode && i == state.next && i != state.onAir;
 			outputs[LIVE_OUTPUT + i].setVoltage(live ? 10.f : 0.f);
-			lights[PICTURE_LIGHT + 2 * i].setBrightnessSmooth(!allMode && i == state.next && i != state.onAir ? 1.f : 0.f, args.sampleTime);
-			lights[PICTURE_LIGHT + 2 * i + 1].setBrightnessSmooth(live ? 1.f : 0.f, args.sampleTime);
+			auto& nextTally = lights[PICTURE_LIGHT + 2 * i];
+			auto& liveTally = lights[PICTURE_LIGHT + 2 * i + 1];
+			if (connected) {
+				nextTally.setBrightnessSmooth(next ? 1.f : 0.f, args.sampleTime);
+				liveTally.setBrightnessSmooth(live ? 1.f : 0.f, args.sampleTime);
+			}
+			else {
+				nextTally.setBrightness(0.f);
+				liveTally.setBrightness(0.f);
+			}
 			const float hueLight = colorStates[i] == 1 ? 1.f : 0.f;
 			const float gradientLight = colorStates[i] == 2 ? 1.f : 0.f;
 			lights[COLOR_STATE_LIGHT + 3 * i].setBrightness(hueLight + gradientLight);
@@ -269,15 +336,18 @@ struct VideoMixer : Module {
 	}
 	void dataFromJson(json_t* rootJ) override {
 		loadVideoBusId(rootJ, videoBus, "outputBusVoltage");
-		if (json_t* j = json_object_get(rootJ, "onAir")) {
-			if (json_is_integer(j)) state.onAir = clamp(static_cast<int>(json_integer_value(j)), 0, kVideoMixerInputs - 1);
+		resetTransition();
+		if (json_t* j = json_object_get(rootJ, "onAir"); json_is_integer(j)) {
+			state.onAir = static_cast<int>(std::clamp<json_int_t>(json_integer_value(j), 0, kVideoMixerInputs - 1));
 		}
-		if (json_t* j = json_object_get(rootJ, "next")) {
-			if (json_is_integer(j)) state.next = clamp(static_cast<int>(json_integer_value(j)), 0, kVideoMixerInputs - 1);
+		if (json_t* j = json_object_get(rootJ, "next"); json_is_integer(j)) {
+			state.next = static_cast<int>(std::clamp<json_int_t>(json_integer_value(j), 0, kVideoMixerInputs - 1));
+			// Audio processing can resume before cables have carried their first token.
+			recallGrace = 0.05f;
 		}
-		if (json_t* j = json_object_get(rootJ, "flipped")) state.flipped = json_is_true(j);
-		if (json_t* j = json_object_get(rootJ, "armed")) state.armed = json_is_true(j);
-		if (json_t* j = json_object_get(rootJ, "allAverages")) allAverages.store(json_is_true(j), std::memory_order_relaxed);
+		if (json_t* j = json_object_get(rootJ, "flipped"); json_is_boolean(j)) state.flipped = json_is_true(j);
+		if (json_t* j = json_object_get(rootJ, "armed"); json_is_boolean(j)) state.armed = json_is_true(j);
+		allAverages.store(json_is_true(json_object_get(rootJ, "allAverages")), std::memory_order_relaxed);
 	}
 };
 

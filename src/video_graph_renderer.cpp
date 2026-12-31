@@ -1,4 +1,5 @@
 #include "video_graph_renderer.hpp"
+#include "scope_capture.hpp"
 #include "video_clock.hpp"
 #include "video_bus.hpp"
 #include "video_external_frame.hpp"
@@ -9,6 +10,7 @@
 #include "deflection_yoke_math.hpp"
 #include "focus_filter.hpp"
 #include "raster_scan.hpp"
+#include "raster_capture.hpp"
 #include "render_pool.hpp"
 #include "shared_frame_pool.hpp"
 
@@ -35,9 +37,7 @@ constexpr float kScopeToneK = 1.6f;
 constexpr float kScopeBeamGain = 2.6f;
 }
 
-namespace {
-thread_local VideoGraphRenderer::ProfileSink profileSink = nullptr;
-}
+thread_local VideoGraphRenderer::ProfileSink VideoGraphRenderer::profileSink = nullptr;
 
 void VideoGraphRenderer::setProfileSink(ProfileSink sink) {
 	profileSink = sink;
@@ -88,9 +88,12 @@ const VideoGraphRenderer::Frame& VideoGraphRenderer::renderBus(int busId, int wi
 
 void VideoGraphRenderer::beginPass() {
 	++passId;
+	expireSignalStores();
 	profileChildren = 0.0;
 	passFloat = fullPrecision.load(std::memory_order_relaxed);
 	renderCounts.fill(0);
+	for (int i = 0; i < delayJobCount; ++i) delayJobs[i].past.reset();
+	retiredDelayFrames.clear();
 	delayJobCount = 0;
 	delayJobNext = 0;
 }
@@ -137,8 +140,9 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNode(int busId, int width, 
 	// Shared taps: borrow the completed picture for this pass. Its stateful nodes
 	// (Feedback, Freeze Frame, Scope Trace and the CRT beam nodes) therefore advance once per pass.
 	const bool inRange = busId >= 0 && busId <= kVideoBusCount;
-	if (inRange && memoPass[static_cast<size_t>(busId)] == passId && !onStack[static_cast<size_t>(busId)]) {
+	if (inRange && memoIsCurrent(busId) && !onStack[static_cast<size_t>(busId)]) {
 		const size_t index = static_cast<size_t>(busId);
+		if (memoSignal[index] && onStack[signalRoutes[index].owner]) return Status::Cycle;
 		// A fresh render would have walked memoHeight levels further down from here.
 		if (depth + memoHeight[index] > kMaxDepth) {
 			return Status::Cycle;
@@ -146,6 +150,10 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNode(int busId, int width, 
 		deepest = std::max(deepest, depth + memoHeight[index]);
 		result = tap[index];
 		return Status::Ok;
+	}
+
+	if (inRange && signalRouteIsCurrent(busId)) {
+		return renderSignalPicture(busId, nullptr, width, height, depth, result);
 	}
 
 	VideoBusNode node;
@@ -156,6 +164,9 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNode(int busId, int width, 
 
 	if (onStack[static_cast<size_t>(busId)]) {
 		return Status::Cycle;
+	}
+	if (node.type == VideoBusNodeType::OutputTap || isSignalPrimary(node.type)) {
+		return renderSignalPicture(busId, &node, width, height, depth, result);
 	}
 
 	onStack[static_cast<size_t>(busId)] = true;
@@ -169,7 +180,8 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNode(int busId, int width, 
 	const Status status = renderNodeBody(busId, node, width, height, depth, memo[index]);
 	if (profileSink) {
 		const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-		profileSink(busId, node.type, width, height, elapsed - profileChildren);
+		memoProfileType[index] = node.type;
+		profileSink(busId, node.type, width, height, elapsed - profileChildren, 0);
 		profileChildren = outerTime + elapsed;
 	}
 	const int height2 = deepest - depth;
@@ -182,6 +194,8 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNode(int busId, int width, 
 		tap[index] = result;
 		memoPass[index] = passId;
 		memoHeight[index] = height2;
+		memoIncarnation[index] = node.incarnation;
+		memoSignal[index] = false;
 	}
 	return status;
 }
@@ -237,45 +251,32 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNodeBody(int busId, const V
 		return engine.frame().hasPixels() ? Status::Ok : Status::Empty;
 	}
 
-	case VideoBusNodeType::Ramps: {
-		// MOD IN: a picture whose brightness offsets layer A's phase.
-		const float* modLuma = nullptr;
-		const Status modulation = renderModulation(busId, node.ramps.modBusId, node.ramps.modAmount, width, height, depth, modLuma);
-		if (modulation != Status::Ok) {
-			return modulation;
-		}
-		renderRamps(out, width, height, node.ramps, passFloat, modLuma, &rampsGeometry);
-		return Status::Ok;
-	}
+	case VideoBusNodeType::Ramps:
+		return renderRampsPicture(busId, node, width, height, depth, out);
 
 	case VideoBusNodeType::Shapes:
+		if ((node.shapes.coordXBus && node.shapes.coordXBus != busId)
+			|| (node.shapes.coordYBus && node.shapes.coordYBus != busId)) {
+			return renderShapesCoordinates(busId, node.shapes, width, height, depth, out);
+		}
 		renderShapes(out, width, height, node.shapes, passFloat);
 		return Status::Ok;
 
 	case VideoBusNodeType::Raster: {
-		// A picture built from the module's signal ring: the newest complete field of the video clock (VRU-29).
-		// A read that fails (no field yet, or the writer wrapped onto the copy) keeps the last good picture.
-		if (node.raster.slow > 1) {
-			// SLOW: each pass paints the samples that arrived since the last one into the held picture.
-			raster_scan::Held& held = rasterSlow[static_cast<size_t>(busId) % rasterSlow.size()];
-			if (signalRingReadSince(node.raster.slotId, held.lastFrame, 8192, scopeWindow)) {
-				raster_scan::paintSince(held, width, height, scopeWindow, node.raster);
+		const auto& params = node.raster;
+		auto& held = rasterPictures[static_cast<size_t>(busId)];
+		raster_scan::prepare(held, width, height, params.captureId);
+		if (params.slow > 1) {
+			if (rasterCaptureReadSince(params.slotId, params.captureId, held.lastFrame, scopeWindow)) {
+				raster_scan::paintSince(held, width, height, scopeWindow, params);
 			}
-			else {
-				raster_scan::paintSince(held, width, height, SignalWindow(), node.raster);
-			}
-			out.assign(held.pic.begin(), held.pic.end());
-			return Status::Ok;
 		}
-		std::vector<unsigned char>& hold = rasterHold[static_cast<size_t>(busId) % rasterHold.size()];
-		const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-		if (signalRingReadField(node.raster.slotId, scopeWindow, std::max(node.raster.lines, 1))) {
-			raster_scan::render(hold, width, height, scopeWindow, node.raster);
+		else if (rasterCaptureReadField(params.slotId, params.captureId, std::max(params.lines, 1), scopeWindow)) {
+			// Paint all and only the samples in the newest complete field.
+			held.lastFrame = INT64_MIN;
+			raster_scan::paintSince(held, width, height, scopeWindow, params);
 		}
-		else if (hold.size() != bytes) {
-			raster_scan::render(hold, width, height, SignalWindow(), node.raster);
-		}
-		out.assign(hold.begin(), hold.end());
+		out.assign(held.pic.begin(), held.pic.end());
 		return Status::Ok;
 	}
 
@@ -283,6 +284,45 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNodeBody(int busId, const V
 		externalFrame = videoExternalFrameReadShared(node.externalFrameId);
 		if (!externalFrame) {
 			return Status::Empty;
+		}
+		const auto sourceWidth = externalFrame->width;
+		const auto sourceHeight = externalFrame->height;
+		const float pixelAspect = std::isfinite(externalFrame->pixelAspect) && externalFrame->pixelAspect > 0.f ?
+			externalFrame->pixelAspect : 1.f;
+		const bool squarePixels = pixelAspect == 1.f;
+		if (externalFrame->preserveAspect &&
+			(!squarePixels || static_cast<int64_t>(sourceWidth) * height != static_cast<int64_t>(sourceHeight) * width)) {
+			int fitWidth = width;
+			int fitHeight = height;
+			if (squarePixels) {
+				const double scale = std::min(static_cast<double>(width) / sourceWidth,
+											  static_cast<double>(height) / sourceHeight);
+				fitWidth = std::clamp(static_cast<int>(std::lround(scale * sourceWidth)), 1, width);
+				fitHeight = std::clamp(static_cast<int>(std::lround(scale * sourceHeight)), 1, height);
+			}
+			else {
+				const double displayWidth = static_cast<double>(sourceWidth) * pixelAspect;
+				const double displayHeight = static_cast<double>(sourceHeight);
+				const double scale = std::min(static_cast<double>(width) / displayWidth,
+											  static_cast<double>(height) / displayHeight);
+				fitWidth = std::clamp(static_cast<int>(std::lround(scale * displayWidth)), 1, width);
+				fitHeight = std::clamp(static_cast<int>(std::lround(scale * displayHeight)), 1, height);
+			}
+			if (fitWidth == width && fitHeight == height) {
+				resampleInto(externalFrame->rgba, sourceWidth, sourceHeight, out, width, height);
+				return Status::Ok;
+			}
+			resampleInto(externalFrame->rgba, sourceWidth, sourceHeight, externalFitted, fitWidth, fitHeight);
+			out.beginU8(static_cast<size_t>(width) * height * 4);
+			std::fill(out.begin(), out.end(), 0);
+			for (size_t i = 3; i < out.size(); i += 4) out[i] = 255;
+			const size_t left = (width - fitWidth) / 2;
+			const size_t top = (height - fitHeight) / 2;
+			for (int y = 0; y < fitHeight; ++y) {
+				std::copy_n(externalFitted.data() + static_cast<size_t>(y) * fitWidth * 4, fitWidth * 4,
+						    out.data() + ((top + y) * width + left) * 4);
+			}
+			return Status::Ok;
 		}
 		if (externalFrame->width == width && externalFrame->height == height) {
 			out.beginU8(externalFrame->rgba.size());
@@ -296,6 +336,21 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNodeBody(int busId, const V
 
 	case VideoBusNodeType::ScopeTrace:
 		return renderScopeTraceFrame(busId, width, height, node.scopeTraceSlotId, node.scopeTrace, out) ? Status::Ok : Status::Empty;
+
+	case VideoBusNodeType::LayeredColorizer: {
+		const Frame* pictures[4] {};
+		bool hasPicture = false;
+		for (int i = 0; i < 4; ++i) {
+			const int source = node.layeredColorizer.layers[i].sourceBusId;
+			if (source <= 0) continue;
+			const Status child = renderNode(source, width, height, depth + 1, pictures[i]);
+			if (child == Status::Cycle || child == Status::Contended) return child;
+			hasPicture |= child == Status::Ok;
+		}
+		if (!hasPicture) return Status::Empty;
+		renderLayeredColorizerFrame(pictures, out, width, height, node.layeredColorizer);
+		return Status::Ok;
+	}
 
 	case VideoBusNodeType::DeflectionYoke:
 	case VideoBusNodeType::LineField:
@@ -403,16 +458,13 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNodeBody(int busId, const V
 		return renderVideoMixerNode(node.videoMixer, width, height, depth, out);
 
 	case VideoBusNodeType::FrameDelay: {
-		// A leaf: the picture comes from the ring, so the walk does not go into the source. The source is drawn
-		// after the root, once per pass per delay, and stored for later ticks.
-		if (delayQueued[static_cast<size_t>(busId)] != passId && delayJobCount < static_cast<int>(delayJobs.size())) {
-			delayQueued[static_cast<size_t>(busId)] = passId;
-			DelayJob& job = delayJobs[static_cast<size_t>(delayJobCount++)];
-			job.busId = busId;
-			job.sourceBusId = node.sourceBusId;
-			job.params = node.frameDelay;
+		const auto& job = readFrameDelay(busId, node);
+		if (job.past && job.past->signal.channels) {
+			signalToPicture(delaySignalFrame(job, width, height), passFloat, out);
 		}
-		renderFrameDelayLeaf(node.frameDelay, out, width, height);
+		else {
+			renderFrameDelayLeaf(job.past.get(), out, width, height);
+		}
 		return Status::Ok;
 	}
 
@@ -421,13 +473,38 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderNodeBody(int busId, const V
 	}
 }
 
-void VideoGraphRenderer::renderFrameDelayLeaf(const FrameDelayParams& p, Frame& out, int width, int height) {
-	frameRingClear(p.ringSlotId, p.clearCounter);
+VideoGraphRenderer::DelayJob& VideoGraphRenderer::readFrameDelay(int busId, const VideoBusNode& node) {
+	if (delayQueued[busId] == passId) {
+		auto& existing = delayJobs[delayJobIndex[busId]];
+		if (existing.incarnation == node.incarnation && existing.readPass == passId) return existing;
+		if (static_cast<int>(delayJobIndex[busId]) < delayJobNext && delayJobCount < kMaxDelayJobs) {
+			delayJobIndex[busId] = static_cast<unsigned>(delayJobCount++);
+		}
+		else if (existing.past) {
+			retiredDelayFrames.push_back(std::move(existing.past));
+		}
+	}
+	else {
+		delayQueued[busId] = passId;
+		if (delayJobCount < kMaxDelayJobs) {
+			delayJobIndex[busId] = static_cast<unsigned>(delayJobCount++);
+		}
+		else {
+			delayJobIndex[busId] = static_cast<unsigned>(kMaxDelayJobs - 1);
+			if (delayJobs[delayJobIndex[busId]].past) {
+				retiredDelayFrames.push_back(std::move(delayJobs[delayJobIndex[busId]].past));
+			}
+		}
+	}
+	auto& job = delayJobs[delayJobIndex[busId]];
+	const auto& p = node.frameDelay;
 	const int frames = std::clamp(p.frames, 1, kFrameDelayMaxFrames);
-	// The newest `frames` ticks plus the one being stored now.
-	frameRingSetCapacity(p.ringSlotId, frames + 1);
-	// A picture FRAMES ticks old, or, when FRAMES has just been made longer than the history kept, the oldest one.
-	delayPrev = frameRingReadDelayedShared(p.ringSlotId, p.frameCounter, frames);
+	job = {busId, node.sourceBusId, p, node.incarnation,
+		frameRingReadDelayTick(p.ringSlotId, p.clearCounter, p.frameCounter, frames), passId};
+	return job;
+}
+
+void VideoGraphRenderer::renderFrameDelayLeaf(const FrameRingFrame* delayPrev, Frame& out, int width, int height) {
 	if (delayPrev) {
 		const bool stored32 = !delayPrev->rgbaF.empty() && delayPrev->rgba.empty();
 		if (stored32 && passFloat) {
@@ -471,26 +548,32 @@ void VideoGraphRenderer::drawDelaySources(int width, int height) {
 	while (delayJobNext < delayJobCount) {
 		const DelayJob job = delayJobs[static_cast<size_t>(delayJobNext++)];
 		const FrameDelayParams& p = job.params;
-		frameRingClear(p.ringSlotId, p.clearCounter);
-		// A float store only while the module's whole ring stays within the budget (frame_ring.hpp).
-		const bool floatFits = frameDelayFloatStoreFits(p.frames, width, height);
-		frameRingSetByteFallback(p.ringSlotId, passFloat && !floatFits);
-		// One store per tick per delay: another pass, size or renderer may have stored this tick's picture already.
-		if (frameRingIsStored(p.ringSlotId, p.frameCounter)) {
+		if (!frameRingDelayNeedsPicture(p.ringSlotId, p.clearCounter, p.frameCounter, width, height)) continue;
+		deepest = 0;
+		// Draw the signed root at depth zero. This loop already drains the queue
+		// that a public signal root would drain, including jobs added by this read.
+		SignalView source;
+		const Status signedStatus = renderSignalOperand(0, job.sourceBusId, SignalRead::Native, width, height, 0, source, true);
+		if (signedStatus == Status::Ok) {
+			const int frames = std::clamp(p.frames, 1, kFrameDelayMaxFrames);
+			if (frameRingPushDelaySignal(p.ringSlotId, p.clearCounter, p.frameCounter, frames, source, width, height)) {
+				signalToPicture(source, width, height, false, delayFallbackPicture);
+				frameRingPushDelayClippedSignal(p.ringSlotId, p.clearCounter, p.frameCounter, delayFallbackPicture, width, height);
+			}
+			if (profileSink) profileSink(job.busId, VideoBusNodeType::FrameDelay, width, height, -1.0, frameRingSignalBytes(p.ringSlotId));
 			continue;
 		}
-		deepest = 0;
+		if (signedStatus != Status::Empty) continue;
 		const Frame* done = nullptr;
 		if (renderNode(job.sourceBusId, width, height, 0, done) != Status::Ok) continue;
-		if (done->isFloat() && floatFits) {
-			frameRingPushFloatOnly(p.ringSlotId, p.frameCounter, done->f, width, height);
-		}
-		else if (done->isFloat()) {
+		if (done->isFloat()) {
+			const int frames = std::clamp(p.frames, 1, kFrameDelayMaxFrames);
+			if (!frameRingDelayNeedsBytes(p.ringSlotId, p.clearCounter, p.frameCounter, frames, done->f, width, height)) continue;
 			done->copyBytesTo(delayBytes);
-			frameRingPush(p.ringSlotId, p.frameCounter, delayBytes, width, height);
+			frameRingPushDelayBytes(p.ringSlotId, p.clearCounter, p.frameCounter, delayBytes, width, height, true);
 		}
 		else {
-			frameRingPush(p.ringSlotId, p.frameCounter, *done, width, height);
+			frameRingPushDelayBytes(p.ringSlotId, p.clearCounter, p.frameCounter, *done, width, height, false);
 		}
 	}
 	deepest = outerDeepest;
@@ -563,6 +646,10 @@ void VideoGraphRenderer::renderColorLabFrame(const Frame& source, Frame& out, in
 	const float contrast = std::clamp(params.contrast, 0.f, 2.f);
 	const float posterize = clamp01(params.posterize);
 	const float solarize = clamp01(params.solarize);
+	const bool neutralAdjustments = fract(hueShift) == 0.f && sat == 1.f && bright == 1.f
+		&& contrast == 1.f && posterize <= 0.0001f && solarize <= 0.0001f && !params.invert;
+	const int channelOrder[4][3] = {{0, 1, 2}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}};
+	const int* order = channelOrder[params.channelMode >= 1 && params.channelMode <= 3 ? params.channelMode : 0];
 	const int steps = std::clamp(static_cast<int>(2.f + posterize * 30.f), 2, 32);
 	withSource(source, [&](auto src) {
 		withDest<StoreRule::Truncate>(out, [&](auto dst) {
@@ -570,6 +657,16 @@ void VideoGraphRenderer::renderColorLabFrame(const Frame& source, Frame& out, in
 			constexpr bool toFloat = std::is_same<decltype(dst), FloatDest>::value;
 			render_pool::parallelSpan(byteCount, 4u * 8192u, [&](size_t spanBegin, size_t spanEnd) {
 			for (size_t i = spanBegin; i < spanEnd; i += 4u) {
+				if (mix == 0.f || (neutralAdjustments &&
+					(modLuma == nullptr || params.modAmount == 0.f || modLuma[i / 4u] == 0.5f))) {
+					for (size_t channel = 0; channel < 3; ++channel) {
+						const float dry = src[i + channel];
+						const float wet = src[i + order[channel]];
+						dst.put(i + channel, mix == 1.f ? wet : dry + (wet - dry) * mix);
+					}
+					dst.put(i + 3, 255.f);
+					continue;
+				}
 				float r = src[i + 0] / 255.f;
 				float g = src[i + 1] / 255.f;
 				float b = src[i + 2] / 255.f;
@@ -629,8 +726,17 @@ void VideoGraphRenderer::renderKeyerSpan(const Frame& source, Frame& out, size_t
 	const float softness = std::clamp(params.softness, 0.001f, 1.f);
 	const float gain = std::clamp(params.gain, 0.f, 2.f);
 	const float mix = clamp01(params.mix);
-	unsigned char kr = 0, kg = 0, kb = 0;
-	hsvToRgb(params.hue, 0.9f, 1.f, kr, kg, kb);
+	float kr = 0.f, kg = 0.f, kb = 0.f;
+	if (out.isFloat()) {
+		hsvToRgb255(params.hue, 0.9f, 1.f, kr, kg, kb);
+	}
+	else {
+		unsigned char r = 0, g = 0, b = 0;
+		hsvToRgb(params.hue, 0.9f, 1.f, r, g, b);
+		kr = r;
+		kg = g;
+		kb = b;
+	}
 	withSource(source, [&](auto src) {
 		withDest<StoreRule::Truncate>(out, [&](auto dst) {
 			for (size_t i = spanBegin; i < spanEnd; i += 4u) {
@@ -724,7 +830,9 @@ void VideoGraphRenderer::renderBusMixerFrame(const Frame& a, const Frame& b, con
 			// Without a MAT BUS, Matte mode falls back to the MIX knob.
 			float factor = baseMix;
 			if (hasMatte) {
-				float m = (srcM[i + 0] * 0.2126f + srcM[i + 1] * 0.7152f + srcM[i + 2] * 0.0722f) / 255.f;
+				const float mr = srcM[i + 0], mg = srcM[i + 1], mb = srcM[i + 2];
+				float m = mr == 255.f && mg == 255.f && mb == 255.f
+					? 1.f : (mr * 0.2126f + mg * 0.7152f + mb * 0.0722f) / 255.f;
 				if (params.invertMatte) m = 1.f - m;
 				if (mode == 6) {
 					factor = clamp01(m);
@@ -734,8 +842,24 @@ void VideoGraphRenderer::renderBusMixerFrame(const Frame& a, const Frame& b, con
 				}
 			}
 			for (int c = 0; c < 3; ++c) {
-				const float av = srcA[i + c] / 255.f;
-				const float bv = srcB[i + c] / 255.f;
+				const float aValue = srcA[i + c];
+				const float bValue = srcB[i + c];
+				// Pass exact identities through in channel units. Normalizing to 0..1 and back can
+				// put a byte just below its starting value, which adds up in chains and feedback.
+				const bool dissolve = mode == 0 || mode == 6;
+				const bool neutralB = mode == 2 ? bValue == 255.f : bValue == 0.f;
+				if (factor == 0.f || (dissolve && aValue == bValue)
+					|| (mode >= 1 && mode <= 4 && neutralB) || (mode == 5 && aValue >= bValue)) {
+					dst.put(i + c, aValue);
+					continue;
+				}
+				const bool neutralA = mode == 2 ? aValue == 255.f : aValue == 0.f;
+				if (factor == 1.f && (dissolve || neutralA || mode == 5)) {
+					dst.put(i + c, bValue);
+					continue;
+				}
+				const float av = aValue / 255.f;
+				const float bv = bValue / 255.f;
 				float v = bv;
 				if (mode == 1) v = clamp01(av + bv);
 				else if (mode == 2) v = av * bv;
@@ -821,6 +945,23 @@ void VideoGraphRenderer::renderWaveShaperFrame(const Frame& source, Frame& out, 
 	const float mirror = clamp01(params.mirror);
 	const float contrast = std::clamp(params.contrast, 0.f, 2.f);
 	const float mix = clamp01(params.mix);
+	// An identity must bypass normalization and mix arithmetic before byte truncation.
+	if (mix == 0.f || (params.mode != 1 && drive == 1.f && bias == 0.f
+			&& fold <= 0.0001f && mirror <= 0.0001f && contrast == 1.f && quantize <= 0.0001f)) {
+		withSource(source, [&](auto src) {
+			withDest<StoreRule::Truncate>(out, [&](auto dst) {
+				render_pool::parallelSpan(byteCount, 4u * 16384u, [&](size_t first, size_t last) {
+					for (size_t i = first; i < last; i += 4u) {
+						dst.put(i, src[i]);
+						dst.put(i + 1, src[i + 1]);
+						dst.put(i + 2, src[i + 2]);
+						dst.put(i + 3, 255.f);
+					}
+				});
+			});
+		});
+		return;
+	}
 	const int steps = std::clamp(static_cast<int>(2.f + quantize * 62.f), 2, 64);
 	auto shape = [&](float c) {
 		float v = (c - 0.5f) * drive + 0.5f + bias * 0.5f;
@@ -880,26 +1021,22 @@ void VideoGraphRenderer::renderWaveShaperFrame(const Frame& source, Frame& out, 
 }
 
 void VideoGraphRenderer::renderFreezeFrame(const Frame& source, Frame& out, int width, int height, const FreezeFrameParams& params) {
-	// Clear first, then capture. A clear marks the current counter as handled, so the capture
-	// that was cleared is not taken again.
-	if (params.clear) {
-		freezeFrameClear(params.freezeSlotId, params.captureCounter);
-	}
 	if (params.captureCounter != 0) {
 		if (source.isFloat()) {
 			// Full precision: a float picture is held as float32, not rounded (16 bytes a pixel; a byte picture is
 			// already exact and is held as bytes).
-			freezeFrameCaptureFloatIfNew(params.freezeSlotId, params.captureCounter, source.f, width, height);
+			freezeFrameCaptureFloatIfNew(params.freezeSlotId, params.freezeGeneration, params.captureCounter, source.f, width, height);
 		}
 		else {
-			freezeFrameCaptureIfNew(params.freezeSlotId, params.captureCounter, source, width, height);
+			freezeFrameCaptureIfNew(params.freezeSlotId, params.freezeGeneration, params.captureCounter, source, width, height);
 		}
 	}
 
 	const float hold = clamp01(params.hold);
 	const float blend = clamp01(params.blend);
 	const float amount = clamp01(hold * blend);
-	frozenData = amount <= 0.0001f ? nullptr : freezeFrameReadShared(params.freezeSlotId);
+	frozenData = freezeFrameReadShared(params.freezeSlotId, params.freezeGeneration);
+	if (amount <= 0.0001f) frozenData.reset();
 	if (!frozenData) {
 		out.copyFrom(source);
 		return;
@@ -956,11 +1093,10 @@ bool VideoGraphRenderer::renderScopeTraceFrame(int busId, int width, int height,
 		bs.hasBeam = false;
 	}
 
-	// RESET on the module wipes the phosphor: the trail of earlier windows is dropped before the new
-	// one is drawn. Only a change of the serial clears, so steady state never clears. The stored
-	// serial belongs to the bus, so a replacement module that starts on a bus an earlier Scope Trace
-	// used (it publishes serial 0 against the old count) clears once, on its first frame.
-	if (params.clearSerial != bs.scopeClearSerial) {
+	// A bus can be reused by a different module that has the same RESET count.
+	// Keep the trail only for the same capture owner, including on a same-instance load.
+	if (params.captureId != bs.scopeCaptureId || params.clearSerial != bs.scopeClearSerial) {
+		bs.scopeCaptureId = params.captureId;
 		bs.scopeClearSerial = params.clearSerial;
 		bs.energy.clear();
 	}
@@ -995,31 +1131,38 @@ bool VideoGraphRenderer::renderScopeTraceFrame(int busId, int width, int height,
 }
 
 bool VideoGraphRenderer::readScopeWindow(int scopeTraceSlotId, const ScopeTraceParams& params, SignalWindow& out) {
-	// The window is the newest W samples, W = TIME in samples. Time-based modes start it at a
-	// trigger instead, so a periodic input lines up from frame to frame:
-	// 1. TRIG cable patched: start at the newest TRIG edge whose window is complete.
-	// 2. Otherwise: start at the latest rising crossing of the trigger level (0 V by default) by X,
-	//    with hysteresis, that leaves room for the window inside the newest W + S samples,
-	//    S = min(W, kSignalRingMaxCopy - W), so the span W + S fits in the longest read the ring gives
-	//    (S = W unless the window is more than half of that).
-	// 3. Auto: no trigger in range, so free-run on the newest W samples, as the XY and Polar modes do.
-	const float rate = signalRingRate(scopeTraceSlotId);
+	// Time modes prefer a complete external window, then a rising X crossing
+	// in the newest two windows, then the latest complete window. XY and Polar
+	// always take the latest complete window.
+	const bool ownCapture = params.captureId != 0;
+	const float rate = ownCapture ? scopeCaptureRate(scopeTraceSlotId, params.captureId) : signalRingRate(scopeTraceSlotId);
 	if (!(rate > 0.f)) {
 		return false;
 	}
-	const double seconds = scopeWindowSeconds(params.timebase);
-	const int W = std::clamp(static_cast<int>(std::lround(seconds * static_cast<double>(rate))), 2, kSignalRingMaxCopy);
+	const double samples = scopeWindowSeconds(params.timebase) * static_cast<double>(rate);
+	if (!std::isfinite(samples)) {
+		return false;
+	}
+	const int limit = ownCapture ? kScopeMaxWindowSamples : kSignalRingMaxCopy;
+	const int W = std::max(2, static_cast<int>(std::lround(std::min(samples, static_cast<double>(limit)))));
+	auto read = [&](int count, bool triggered, SignalWindow& dest, int minimum = 0) {
+		if (ownCapture) {
+			return scopeCaptureRead(scopeTraceSlotId, params.captureId, rate, count, triggered, dest, minimum);
+		}
+		const bool ok = triggered ? signalRingReadTriggered(scopeTraceSlotId, count, dest) : signalRingReadLatest(scopeTraceSlotId, count, dest);
+		return ok && dest.length >= (minimum ? minimum : count);
+	};
 	const int mode = std::clamp(params.mode, 0, 3);
 	const bool timeBased = mode == static_cast<int>(ScopeTraceMode::Oscilloscope) || mode == static_cast<int>(ScopeTraceMode::DualTrace);
 	if (!timeBased) {
-		return signalRingReadLatest(scopeTraceSlotId, W, out);
+		return read(W, false, out, 2);
 	}
 
-	if (params.triggerPatched && signalRingReadTriggered(scopeTraceSlotId, W, out)) {
+	if (params.triggerPatched && read(W, true, out)) {
 		return true;
 	}
-	const int S = std::min(W, kSignalRingMaxCopy - W);
-	if (S >= 1 && signalRingReadLatest(scopeTraceSlotId, W + S, scopeSpan) && scopeSpan.channels > 0) {
+	const int span = ownCapture ? 2 * W : std::min(2 * W, kSignalRingMaxCopy);
+	if (span > W && read(span, false, scopeSpan, W) && scopeSpan.channels > 0) {
 		const int p = scopeFindTrigger(scopeSpan.data.data(), scopeSpan.length, W, kScopeTriggerHysteresis, params.triggerLevel);
 		if (p >= 0) {
 			out.channels = scopeSpan.channels;
@@ -1034,7 +1177,7 @@ bool VideoGraphRenderer::readScopeWindow(int scopeTraceSlotId, const ScopeTraceP
 			return true;
 		}
 	}
-	return signalRingReadLatest(scopeTraceSlotId, W, out);
+	return read(W, false, out);
 }
 
 // Draws the window as a polyline of at most 4096 points, one stroke per segment, before the phosphor
@@ -1305,6 +1448,27 @@ void parallelRanges(int count, int threads, Fn fn) {
 	});
 }
 
+void spinTrig(float turn, float& cosSpin, float& sinSpin) {
+	cosSpin = 1.f;
+	sinSpin = 0.f;
+	if (turn == 0.f) {
+		return;
+	}
+	// Exact quadrants keep 90- and 180-degree turns aligned with the pixel grid.
+	if (turn == 0.25f || turn == -0.25f) {
+		cosSpin = 0.f;
+		sinSpin = std::copysign(1.f, turn);
+	}
+	else if (std::abs(turn) == 0.5f) {
+		cosSpin = -1.f;
+	}
+	else {
+		const float radians = turn * (2.f * kPi);
+		cosSpin = std::cos(radians);
+		sinSpin = std::sin(radians);
+	}
+}
+
 }  // namespace
 
 void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& source, Frame& out, int width, int height, const DeflectionYokeParams& params, const Frame* const mod[2]) {
@@ -1319,19 +1483,139 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 	BeamState& bs = beam[static_cast<size_t>(busId)];
 	const bool detailed = params.drive.detailed();
 	const int slow = std::clamp(params.slow, 1, 128);
-	const auto* captured = bs.capture.read(params.signalSlotId, lines, slow, detailed || params.drive.beamInput, beamWindow);
+	const bool driveBank = detailed || params.drive.beamInput || (slow > 1 && params.hasDriveBank);
+	const auto* captured = bs.capture.read(params.signalSlotId, lines, slow, driveBank, beamWindow, false);
 	if (!captured || !captured->valid()) {
-		out.copyFrom(source);
+		const float angle = finiteOr(params.spinAngle, 0.f);
+		if (angle == 0.f) {
+			out.copyFrom(source);
+		}
+		else if (std::clamp(params.edge, 0, 2) == static_cast<int>(DeflectionYokeEdge::Wrap)) {
+			// Match the running beam path's Wrap geometry: tile the turned source rectangle on
+			// the screen grid (dark shoulders where no tile lands, additive overlap where tiles meet).
+			const bool useFloat = passFloat || source.isFloat();
+			const Frame& src = useFloat ? floatInput(source) : source;
+			if (useFloat) out.beginF32(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+			else prepare(out, width, height);
+			float cosSpin = 1.f, sinSpin = 0.f;
+			spinTrig(angle, cosSpin, sinSpin);
+			const float fw = static_cast<float>(width), fh = static_cast<float>(height);
+			const float cx = (fw - 1.f) * 0.5f, cy = (fh - 1.f) * 0.5f;
+			const float halfDiag = 0.5f * std::hypot(fw, fh);
+			const int maxKx = static_cast<int>(std::ceil((halfDiag + 0.5f * fw) / std::max(1.f, fw)));
+			const int maxKy = static_cast<int>(std::ceil((halfDiag + 0.5f * fh) / std::max(1.f, fh)));
+			float* dstF = useFloat ? out.f.data() : nullptr;
+			unsigned char* dstU = useFloat ? nullptr : out.data();
+			render_pool::parallelSpan(static_cast<size_t>(height), 16u, [&](size_t begin, size_t end) {
+				for (int y = static_cast<int>(begin); y < static_cast<int>(end); ++y) {
+					for (int x = 0; x < width; ++x) {
+						float acc[3] = {0.f, 0.f, 0.f};
+						for (int ky = -maxKy; ky <= maxKy; ++ky) {
+							const float dy = static_cast<float>(y) - static_cast<float>(ky) * fh - cy;
+							for (int kx = -maxKx; kx <= maxKx; ++kx) {
+								const float dx = static_cast<float>(x) - static_cast<float>(kx) * fw - cx;
+								// Inverse of counterclockwise screen rotation (dx = ox*c + oy*s, dy = oy*c - ox*s).
+								const float sx = cx + (dx * cosSpin - dy * sinSpin);
+								const float sy = cy + (dy * cosSpin + dx * sinSpin);
+								if (sx < 0.f || sx > fw - 1.f || sy < 0.f || sy > fh - 1.f) continue;
+								if (useFloat) {
+									float rgba[4] = {};
+									sampleBilinearF(src.f, width, height, sx, sy, rgba);
+									acc[0] += rgba[0]; acc[1] += rgba[1]; acc[2] += rgba[2];
+								}
+								else {
+									unsigned char rgba[4] = {};
+									sampleBilinear(src, width, height, sx, sy, rgba);
+									acc[0] += rgba[0]; acc[1] += rgba[1]; acc[2] += rgba[2];
+								}
+							}
+						}
+						const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
+						if (useFloat) {
+							dstF[idx] = std::min(255.f, acc[0]);
+							dstF[idx + 1] = std::min(255.f, acc[1]);
+							dstF[idx + 2] = std::min(255.f, acc[2]);
+							dstF[idx + 3] = 255.f;
+						}
+						else {
+							dstU[idx] = static_cast<unsigned char>(std::clamp(acc[0] + 0.5f, 0.f, 255.f));
+							dstU[idx + 1] = static_cast<unsigned char>(std::clamp(acc[1] + 0.5f, 0.f, 255.f));
+							dstU[idx + 2] = static_cast<unsigned char>(std::clamp(acc[2] + 0.5f, 0.f, 255.f));
+							dstU[idx + 3] = 255;
+						}
+					}
+				}
+			});
+		}
+		else {
+			// There is no scan to deflect yet. Turn the same pass-through
+			// picture that would otherwise be shown.
+			static constexpr int edges[] = {1, 2, 0};  // Clamp, Wrap, Black in Rotator order
+			RotatorParams rotation;
+			rotation.angle = angle;
+			rotation.edge = edges[std::clamp(params.edge, 0, 2)];
+			renderRotatorFrame(source, out, width, height, rotation);
+		}
 		return;
 	}
-	const SignalWindow& wobbleSignal = *captured;
+	const SignalWindow& signal = *captured;
+	const bool complete = captured == &beamWindow;
+	const bool recover = params.recoverField && complete;
+	const bool changedClock = bs.yokeSlot != params.signalSlotId ||
+		bs.yokeSampleRate != signal.sampleRate || bs.yokeFieldSeconds != signal.framePeriodSeconds ||
+		signal.field < bs.yokeField;
+	const bool reset = bs.yokeReset != params.phaseResetFrame;
 	if (!bs.energy.matches(width, height)) {
 		bs.energy.resize(width, height);
 		bs.hasBeam = false;
 	}
+	else if (recover && (changedClock || reset)) {
+		bs.energy.clear();
+		bs.hasBeam = false;
+	}
+	const int64_t lastField = bs.hasBeam && !changedClock && !reset ? bs.yokeField : -1;
+	bs.yokeSlot = params.signalSlotId;
+	bs.yokeSampleRate = signal.sampleRate;
+	bs.yokeFieldSeconds = signal.framePeriodSeconds;
+	bs.yokeReset = params.phaseResetFrame;
+	bs.yokeField = complete ? signal.field : -1;
 	const float retention = kWobblePersistMax * clamp01(finiteOr(params.persist, 0.f));
 	if (!bs.hasBeam) bs.lastExposure = -1.0;
-	crt::EnergyField& energy = beam_response::begin(bs.energy, beamDraw, params.beam, retention, bs.lastExposure);
+	const float pitch = static_cast<float>(height) / lines;
+	const float spinTurn = finiteOr(params.spinAngle, 0.f);
+	float cosSpin = 1.f, sinSpin = 0.f;
+	if (spinTurn != 0.f) spinTrig(spinTurn, cosSpin, sinSpin);
+	auto expose = [&](const SignalWindow& field, double time) {
+		auto& energy = beam_response::begin(bs.energy, beamDraw, params.beam, retention, bs.lastExposure);
+		drawDeflectionYokeField(source, width, height, lines, slow, params, mod, field, energy);
+		if (spinTurn != 0.f) {
+			beam_response::finishRotated(bs.energy, energy, params.beam, pitch, retention, time, bs.lastExposure, cosSpin, sinSpin);
+		}
+		else {
+			beam_response::finish(bs.energy, energy, params.beam, pitch, retention, time, bs.lastExposure);
+		}
+		bs.hasBeam = true;
+	};
+	const vclock::Clock clock(signal.sampleRate, lines, slow);
+	const double samplesPerField = clock.samplesPerField();
+	if (recover && retention > 0.f && signal.field > 0 && signal.field - 1 > lastField &&
+			std::floor((signal.field - 1) * samplesPerField + vclock::kSnap) >= params.phaseResetFrame &&
+			signalRingReadField(params.signalSlotId, recoveredYokeField, lines, driveBank, signal.field - 1)) {
+		// Capture uses the time of the read. Place the missed exposure one field
+		// before this one, even when the two windows were read together.
+		expose(recoveredYokeField, signal.audioSeconds - signal.framePeriodSeconds);
+	}
+	const double visibleEnd = signal.field * samplesPerField + lines * clock.samplesPerLine();
+	if (!recover || std::ceil(visibleEnd - vclock::kSnap) > params.phaseResetFrame) {
+		expose(signal, signal.audioSeconds);
+	}
+	glow.compute(bs.energy, std::clamp(finiteOr(params.glow, 0.f), 0.f, 2.f));
+	toneMapOutput(bs.energy, kWobbleToneK, out, width, height);
+}
+
+void VideoGraphRenderer::drawDeflectionYokeField(const Frame& source, int width, int height, int lines, int slow,
+		const DeflectionYokeParams& params, const Frame* const mod[2], const SignalWindow& wobbleSignal, crt::EnergyField& energy) {
+	const bool detailed = params.drive.detailed();
 
 	const int N = lines;
 	const int W = width;
@@ -1345,6 +1629,11 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 	const float hSize = clamp01(finiteOr(params.hSize, 1.f));
 	const float vSize = clamp01(finiteOr(params.vSize, 1.f));
 	const bool scaled = hSize < 1.f || vSize < 1.f;
+	const bool reverseH = params.reverseScan && params.flipH;
+	const bool reverseV = params.reverseScan && params.flipV;
+	const bool mirrorH = !params.reverseScan && params.flipH;
+	const bool mirrorV = !params.reverseScan && params.flipV;
+	const float sRadians = params.wideSCoil ? 2.f * deflection_yoke::kSCoilRadians : deflection_yoke::kSCoilRadians;
 	const int edge = std::clamp(params.edge, 0, 2);
 	const bool clampEdge = edge == static_cast<int>(DeflectionYokeEdge::Clamp);
 	const bool wrap = edge == static_cast<int>(DeflectionYokeEdge::Wrap);
@@ -1358,7 +1647,13 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 	const vclock::Clock fieldClock(static_cast<double>(wobbleSignal.sampleRate), lines, slow);
 	const double samplesPerLine = detailed ? yoke_drive::kSteps : fieldClock.samplesPerLine();
 	const float fieldStart = detailed ? 0.f : static_cast<float>(wobbleSignal.startFraction);
-	if (detailed) yoke_drive::build(coilSamples, wobbleSignal, lines, slow, params.drive);
+	if (detailed) {
+		const bool previous = params.drive.hysteresis > 0.f && slow == 1 &&
+			wobbleSignal.sampleFields.empty() && wobbleSignal.field > 0 &&
+			(!params.recoverField || std::floor((wobbleSignal.field - 1) * fieldClock.samplesPerField() + vclock::kSnap) >= params.phaseResetFrame) &&
+			signalRingReadField(params.signalSlotId, previousYokeField, lines, true, wobbleSignal.field - 1);
+		yoke_drive::build(coilSamples, wobbleSignal, lines, slow, params.drive, previous ? &previousYokeField : nullptr);
+	}
 	else for (auto& table : coilSamples) table.resize(wobbleSignal.length);
 	const int tableLength = static_cast<int>(coilSamples[0].size());
 	auto beamLevel = [&](double line) {
@@ -1425,6 +1720,18 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 	// The S coil rotates the total deflection. A window with the coil silent is drawn the way it always
 	// was (no rotation arithmetic at all), so a patch that never touches the S coil renders as before.
 	const bool rotating = maxS > kSCoilMinSignal;
+	const float turn = finiteOr(params.spinAngle, 0.f);
+	const bool spinning = turn != 0.f;
+	float cosSpin = 1.f, sinSpin = 0.f;
+	float spinMarginX = 0.f, spinMarginY = 0.f;
+	if (spinning) {
+		spinTrig(turn, cosSpin, sinSpin);
+		if (clampEdge) {
+			const float absCos = std::abs(cosSpin), absSin = std::abs(sinSpin);
+			spinMarginX = std::max(0.f, 0.5f * (absCos * fw + absSin * fh - fw));
+			spinMarginY = std::max(0.f, 0.5f * (absSin * fw + absCos * fh - fh));
+		}
+	}
 	auto tableAt = [tableLength](const std::vector<float>& table, float pos) {
 		const float clamped = std::clamp(pos, 0.f, static_cast<float>(tableLength - 2));
 		const int i0 = static_cast<int>(clamped);
@@ -1438,6 +1745,14 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 	// enough to cover the largest excursion of the picture. Black and wrap need none.
 	int extraX = 0;
 	int extraY = 0;
+	// A deep zoom, warped raster, or turned corner that exceeds the bounded grid can leave the
+	// directly extrapolated edges inside the screen. Extend its border to the viewport with a bounded grid.
+	const float spinReachX = 0.5f * (std::abs(cosSpin) * fw + std::abs(sinSpin) * fh) + 1.f;
+	const float spinReachY = 0.5f * (std::abs(sinSpin) * fw + std::abs(cosSpin) * fh) + pitch;
+	const bool spinExceedsGrid = spinning && (
+		(hSize >= 1.f && spinReachX > zoomLo * fw * std::max(0.f, 1.5f - maxDx)) ||
+		(vSize >= 1.f && spinReachY > zoomLo * fh * std::max(0.f, 1.5f - 0.5f / static_cast<float>(N) - maxDy)));
+	const bool extendBorder = clampEdge && (twisted || curled || zoomLo < 0.5f || spinExceedsGrid);
 	if (clampEdge) {
 		const float zoomSpread = std::max(std::abs(zoomHi - 1.f), std::abs(1.f - zoomLo));
 		extraX = std::min(W, static_cast<int>(std::ceil(fw * (maxDx * zoomHi + zoomSpread))) + 2);
@@ -1447,10 +1762,20 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 			// pixels (R is the half diagonal), past the edges in both directions. A cell is one pixel wide
 			// and a scanline `pitch` pixels tall.
 			const float halfDiagonal = 0.5f * std::sqrt(fw * fw + fh * fh);
-			const float theta = std::min(1.5707963f, maxS * deflection_yoke::kSCoilRadians);
+			const float theta = std::min(1.5707963f, maxS * sRadians);
 			const float reach = halfDiagonal * (std::sin(theta) + 1.f - std::cos(theta)) * zoomHi;
 			extraX = std::min(W, extraX + static_cast<int>(std::ceil(reach)));
 			extraY = std::min(N, extraY + static_cast<int>(std::ceil(reach / pitch)));
+		}
+		if (extendBorder) {
+			const float contraction = 0.5f * (1.f - zoomLo);
+			const float warpMargin = twisted ? 0.5f : (curled ? 0.08f * std::abs(lineCurl) * depth : 0.f);
+			extraX = std::min(W, std::max(extraX, 2 + static_cast<int>(std::ceil(W * (contraction + warpMargin)))));
+			extraY = std::min(N, std::max(extraY, 2 + static_cast<int>(std::ceil(N * (contraction + (twisted ? warpMargin : 0.f))))));
+		}
+		if (spinning) {
+			extraX = std::min(W, extraX + static_cast<int>(std::ceil(spinMarginX / zoomLo)));
+			extraY = std::min(N, extraY + static_cast<int>(std::ceil(spinMarginY / (zoomLo * pitch))));
 		}
 		// A collapsed axis is a real smaller raster, not a picture to stretch past its edge.
 		if (hSize < 1.f) {
@@ -1472,7 +1797,7 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 		render_pool::parallelChunks(threads, [&](int job) {
 			float* sums = wobbleSums.data() + job * stride;
 			for (int k = N * job / threads; k < N * (job + 1) / threads; ++k) {
-				const int band = params.flipV ? N - 1 - k : k;
+				const int band = mirrorV ? N - 1 - k : k;
 				const int y0 = std::min(height - 1, band * height / N);
 				const int y1 = std::max(y0 + 1, std::min(height, (band + 1) * height / N));
 				std::fill_n(sums, stride, 0.f);
@@ -1485,7 +1810,7 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 				const float inv = 1.f / (255.f * static_cast<float>(y1 - y0));
 				float* dst = wobbleColour.data() + k * stride;
 				for (int x = 0; x < W; ++x) {
-					const int sx = params.flipH ? W - 1 - x : x;
+					const int sx = mirrorH ? W - 1 - x : x;
 					for (int c = 0; c < 3; ++c) dst[x * 3 + c] = sums[sx * 3 + c] * inv;
 					if (params.drive.beamInput) {
 						const float level = beamLevel(k + (x + 0.5) / W);
@@ -1529,11 +1854,11 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 		grid[static_cast<size_t>(cy) * static_cast<size_t>(gridW) + static_cast<size_t>(cx)] = 1;
 	};
 
-	// The corner loop comes in two instantiations. A patch that uses neither the S coil nor a SIZE below 1
-	// runs the one that holds only the original arithmetic, so such a patch renders exactly as it always
-	// did, whatever the optimiser does with the general one.
-	auto landRows = [&](auto general, int sBegin, int sEnd, auto maps) {
+	// Instantiate spinning corners separately. The stationary corner loops
+	// preserve their float order, including the simpler path for neutral SIZE and S.
+	auto landRows = [&](auto general, int sBegin, int sEnd, auto maps, auto spin) {
 		constexpr bool kGeneral = decltype(general)::value;
+		constexpr bool kSpin = decltype(spin)::value;
 		std::vector<unsigned char> seen;
 		if constexpr (kGeneral) {
 			if (scaled) {
@@ -1561,11 +1886,13 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 				const float zoom = std::clamp(1.f + tableAt(zTable, pos), kZoomMin, kZoomMax);
 
 				// Static geometry on the landing position: twist and line curl, as before.
-				float gx = gx0;
-				float gyy = gy;
+				float gx = extendBorder ? std::clamp(gx0, 0.f, 1.f) : gx0;
+				float gyy = extendBorder ? std::clamp(gy, 0.5f / N, (N - 0.5f) / N) : gy;
+				if (reverseH) gx = 1.f - gx;
+				if (reverseV) gyy = 1.f - gyy;
 				if (twisted || curled) {
-					const float cx0 = gx0 * 2.f - 1.f;
-					const float cy0 = gy * 2.f - 1.f;
+					const float cx0 = gx * 2.f - 1.f;
+					const float cy0 = gyy * 2.f - 1.f;
 					if (twisted) {
 						const float angle = -twist * depth * cy0 * 1.35f;
 						const float ca = std::cos(angle);
@@ -1593,7 +1920,7 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 					float ox = fw * ((gx - 0.5f) * hSize + dx);
 					float oy = fh * ((gyy - 0.5f) * vSize + dy);
 					if (rotating) {
-						const float angle = tableAt(sTable, pos) * deflection_yoke::kSCoilRadians;
+						const float angle = tableAt(sTable, pos) * sRadians;
 						const float ca = std::cos(angle);
 						const float sa = std::sin(angle);
 						const float rx = ox * ca - oy * sa;
@@ -1602,6 +1929,28 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 					}
 					px = fw * 0.5f + zoom * ox;
 					py = fh * 0.5f + zoom * oy;
+				}
+				if (extendBorder) {
+					if (x < 0 || x > W) {
+						float target = (x < 0) != reverseH ? -1.f : fw + 1.f;
+						if constexpr (kSpin) target += (x < 0) != reverseH ? -spinMarginX : spinMarginX;
+						const float fraction = static_cast<float>(std::max(-x, x - W)) / extraX;
+						px += (target - px) * fraction;
+					}
+					if (k != kEdge) {
+						float target = (k < 0) != reverseV ? -pitch : fh + pitch;
+						if constexpr (kSpin) target += (k < 0) != reverseV ? -spinMarginY : spinMarginY;
+						const float fraction = static_cast<float>(std::abs(k - kEdge)) / extraY;
+						py += (target - py) * fraction;
+					}
+				}
+				if constexpr (kSpin) {
+					// A positive turn is counterclockwise in screen coordinates.
+					// Zoom is uniform about the same centre, so it commutes with this turn.
+					const float x = px - fw * 0.5f;
+					const float y = py - fh * 0.5f;
+					px = fw * 0.5f + (x * cosSpin + y * sinSpin);
+					py = fh * 0.5f + (y * cosSpin - x * sinSpin);
 				}
 				row[c] = {px, py};
 				lo = std::min(lo, py);
@@ -1641,12 +1990,13 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 	// Keep the unmapped landing arithmetic in a separate instantiation. In a
 	// plugin build reassociating the displacement terms changes old pictures.
 	parallelRanges(Ntot, threads, [&](int sBegin, int sEnd) {
-		auto land = [&](auto general) {
-			if (mod[0] || mod[1]) landRows(general, sBegin, sEnd, std::true_type {});
-			else landRows(general, sBegin, sEnd, std::false_type {});
+		auto land = [&](auto general, auto spin) {
+			if (mod[0] || mod[1]) landRows(general, sBegin, sEnd, std::true_type {}, spin);
+			else landRows(general, sBegin, sEnd, std::false_type {}, spin);
 		};
-		if (rotating || scaled) land(std::true_type {});
-		else land(std::false_type {});
+		if (spinning) land(std::true_type {}, std::true_type {});
+		else if (rotating || scaled) land(std::true_type {}, std::false_type {});
+		else land(std::false_type {}, std::false_type {});
 	});
 
 	// Collapse brightness. depositPath gives every cell the same energy whatever its path, so a raster
@@ -1667,15 +2017,105 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 	// Phase 2: deposit. Each thread owns a band of rows, so no two threads write one pixel. Every
 	// thread visits the scanlines that reach its band and writes only those rows.
 	const float spotFraction = std::clamp(finiteOr(params.spot, 0.2f), 0.05f, 2.f);
-	const crt::BeamSpot spot(std::max(kMinSpotPx, spotFraction * pitch));
+	// The synthetic strips can spread farther apart than real scanlines.
+	// Scale their spot with SPOT so they fill the edge without changing the
+	// focus of the actual scan.
+	const float borderSpread = extendBorder && twisted ? 1.75f * std::min(1.f, std::abs(twist) * depth) : 0.f;
 	float gain = kWobbleGain * pitch;  // energy per cell at rest (one pixel of path), per unit colour
 	if (scaled) {
 		gain *= params.compensation == 1.f ? coverageGain : 1.f + clamp01(params.compensation) * (coverageGain - 1.f);
 	}
-	const float pad = static_cast<float>(spot.reach()) + 1.f;
 	const float* colour = wobbleColour.data();
 	const std::array<float, 2>* corners = wobbleCorners.data();
 	const std::array<float, 2>* bounds = wobbleBounds.data();
+	if (spinning) {
+		const float spotSigma = std::max(kMinSpotPx, spotFraction * pitch);
+		const crt::RotatedBeamSpot rotSpot(spotSigma, cosSpin, sinSpin);
+		const crt::RotatedBeamSpot rotBorderSpot = borderSpread > 0.f
+			? crt::RotatedBeamSpot(std::max(kMinSpotPx, spotFraction * (pitch + borderSpread)), cosSpin, sinSpin)
+			: crt::RotatedBeamSpot();
+		const float pad = static_cast<float>(std::max(rotSpot.reach(), rotBorderSpot.reach())) + 1.f;
+		parallelRanges(height, threads > 1 ? threads * 4 : 1, [&](int bandY0, int bandY1) {
+			const float y0 = static_cast<float>(bandY0);
+			const float y1 = static_cast<float>(bandY1);
+			for (int s = 0; s < Ntot; ++s) {
+				const int k = s - extraY;
+				const float lo = bounds[s][0];
+				const float hi = bounds[s][1];
+				int kyLo = 0;
+				int kyHi = 0;
+				if (wrap) {
+					kyLo = static_cast<int>(std::ceil((y0 - pad - hi) / fh));
+					kyHi = static_cast<int>(std::ceil((y1 + pad - lo) / fh)) - 1;
+				}
+				else if (hi + pad < y0 || lo - pad >= y1) {
+					continue;
+				}
+				for (int ky = kyLo; ky <= kyHi; ++ky) {
+					const float ty = static_cast<float>(ky) * fh;
+					for (int block = 0; block < blocks; ++block) {
+						const auto& range = strokeBounds[static_cast<size_t>(s) * blocks + block];
+						if (range[1] + ty + pad < y0 || range[0] + ty - pad >= y1) continue;
+						const int first = block * kStrokeBlock;
+						const int end = std::min(first + kStrokeBlock, Wc - 1);
+						for (int c = first; c < end; ++c) {
+							const int x = c - extraX;
+							const float* rgb;
+							if (clampEdge) {
+								rgb = colour + (static_cast<size_t>(std::clamp(k, 0, N - 1)) * static_cast<size_t>(W) + static_cast<size_t>(std::clamp(x, 0, W - 1))) * 3u;
+							}
+							else {
+								if (x < 0 || x >= W) continue;
+								rgb = colour + (static_cast<size_t>(k) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+							}
+							if (rgb[0] <= 0.f && rgb[1] <= 0.f && rgb[2] <= 0.f) continue;
+							const std::array<float, 2>& a = corners[static_cast<size_t>(s) * static_cast<size_t>(Wc) + static_cast<size_t>(c)];
+							const std::array<float, 2>& b = corners[static_cast<size_t>(s) * static_cast<size_t>(Wc) + static_cast<size_t>(c) + 1u];
+							if (!wrap) {
+								if (std::max(a[1], b[1]) + pad < y0 || std::min(a[1], b[1]) - pad >= y1) continue;
+								const bool synthetic = k < 0 || k >= N || x < 0 || x >= W;
+								crt::depositPathRotated(energy, synthetic && borderSpread > 0.f ? rotBorderSpot : rotSpot, a[0], a[1], b[0], b[1], rgb, gain, bandY0, bandY1);
+								continue;
+							}
+							const float minY = std::min(a[1], b[1]) + ty;
+							const float maxY = std::max(a[1], b[1]) + ty;
+							if (maxY + pad < y0 || minY - pad >= y1) continue;
+							const float minX = std::min(a[0], b[0]);
+							const float maxX = std::max(a[0], b[0]);
+							const int kxLo = static_cast<int>(std::ceil((-pad - maxX) / fw));
+							const int kxHi = static_cast<int>(std::ceil((fw + pad - minX) / fw)) - 1;
+							for (int kx = kxLo; kx <= kxHi; ++kx) {
+								const float tx = static_cast<float>(kx) * fw;
+								crt::depositPathRotated(energy, rotSpot, a[0] + tx, a[1] + ty, b[0] + tx, b[1] + ty, rgb, gain, bandY0, bandY1);
+							}
+						}
+					}
+				}
+			}
+		});
+		if (params.retrace > 0.f) {
+			const float white[3] = {1.f, 1.f, 1.f};
+			for (int k = 0; k < N; ++k) {
+				const auto& a = corners[static_cast<size_t>(k + extraY) * Wc + extraX + W];
+				const auto& b = corners[static_cast<size_t>((k + 1) % N + extraY) * Wc + extraX];
+				const float level = gain * W * 0.18f * clamp01(params.retrace) * beamLevel(k + 1.0);
+				const int x0 = wrap ? static_cast<int>(std::ceil((-pad - std::max(a[0], b[0])) / fw)) : 0;
+				const int x1 = wrap ? static_cast<int>(std::ceil((fw + pad - std::min(a[0], b[0])) / fw)) - 1 : 0;
+				const int y0 = wrap ? static_cast<int>(std::ceil((-pad - std::max(a[1], b[1])) / fh)) : 0;
+				const int y1 = wrap ? static_cast<int>(std::ceil((fh + pad - std::min(a[1], b[1])) / fh)) - 1 : 0;
+				for (int ky = y0; ky <= y1; ++ky) for (int kx = x0; kx <= x1; ++kx) {
+					const float tx = kx * fw;
+					const float ty = ky * fh;
+					crt::depositPathRotated(energy, rotSpot, a[0] + tx, a[1] + ty, b[0] + tx, b[1] + ty,
+						white, level, 0, height);
+				}
+			}
+		}
+		return;
+	}
+	const crt::BeamSpot spot(std::max(kMinSpotPx, spotFraction * pitch));
+	const crt::BeamSpot borderSpot(borderSpread > 0.f ? std::max(kMinSpotPx, spotFraction * (pitch + borderSpread)) : 0.f);
+	const float pad = static_cast<float>(std::max(spot.reach(), borderSpot.reach())) + 1.f;
 	parallelRanges(height, threads > 1 ? threads * 4 : 1, [&](int bandY0, int bandY1) {
 		const float y0 = static_cast<float>(bandY0);
 		const float y1 = static_cast<float>(bandY1);
@@ -1723,7 +2163,8 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 							if (std::max(a[1], b[1]) + pad < y0 || std::min(a[1], b[1]) - pad >= y1) {
 								continue;
 							}
-							crt::depositPath(energy, spot, a[0], a[1], b[0], b[1], rgb, gain, bandY0, bandY1);
+							const bool synthetic = k < 0 || k >= N || x < 0 || x >= W;
+							crt::depositPath(energy, synthetic && borderSpread > 0.f ? borderSpot : spot, a[0], a[1], b[0], b[1], rgb, gain, bandY0, bandY1);
 							continue;
 						}
 						// A stroke that misses this band at this repeat adds nothing to it. Skipping the call here
@@ -1756,13 +2197,18 @@ void VideoGraphRenderer::renderDeflectionYokeFrame(int busId, const Frame& sourc
 			const auto& a = corners[static_cast<size_t>(k + extraY) * Wc + extraX + W];
 			const auto& b = corners[static_cast<size_t>((k + 1) % N + extraY) * Wc + extraX];
 			const float level = gain * W * 0.18f * clamp01(params.retrace) * beamLevel(k + 1.0);
-			crt::depositPath(energy, spot, a[0], a[1], b[0], b[1], white, level, 0, height);
+			const int x0 = wrap ? static_cast<int>(std::ceil((-pad - std::max(a[0], b[0])) / fw)) : 0;
+			const int x1 = wrap ? static_cast<int>(std::ceil((fw + pad - std::min(a[0], b[0])) / fw)) - 1 : 0;
+			const int y0 = wrap ? static_cast<int>(std::ceil((-pad - std::max(a[1], b[1])) / fh)) : 0;
+			const int y1 = wrap ? static_cast<int>(std::ceil((fh + pad - std::min(a[1], b[1])) / fh)) - 1 : 0;
+			for (int ky = y0; ky <= y1; ++ky) for (int kx = x0; kx <= x1; ++kx) {
+				const float tx = kx * fw;
+				const float ty = ky * fh;
+				crt::depositPath(energy, spot, a[0] + tx, a[1] + ty, b[0] + tx, b[1] + ty,
+					white, level, 0, height);
+			}
 		}
 	}
-	beam_response::finish(bs.energy, energy, params.beam, pitch, retention, wobbleSignal.audioSeconds, bs.lastExposure);
-	bs.hasBeam = true;
-	glow.compute(bs.energy, std::clamp(finiteOr(params.glow, 0.f), 0.f, 2.f));
-	toneMapOutput(bs.energy, kWobbleToneK, out, width, height);
 }
 
 namespace {
@@ -1793,9 +2239,15 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 	const int lines = params.lines < 8 ? 16 : std::min(params.lines, 2048);
 	const int slow = std::clamp(params.slow, 1, 128);
 	BeamState& bs = beam[static_cast<size_t>(busId)];
-	const SignalWindow* captured = bs.capture.read(params.signalSlotId, lines, slow, false, beamWindow);
+	const auto& dcu = params.dcu;
+	const bool dcuActive = dcu.mode != scan_dcu::Off;
+	if (dcuActive && !dcu.capture && !signalRingHasAux(params.signalSlotId))
+		signalRingEnsureAux(params.signalSlotId);
+	const SignalWindow* captured = bs.capture.read(params.signalSlotId, lines, slow, false, beamWindow,
+		true, dcuActive && dcu.capture);
 	const bool haveSignal = captured && captured->valid();
 	const SignalWindow& scanProcessorSignal = haveSignal ? *captured : beamWindow;
+	const bool rolling = haveSignal && !scanProcessorSignal.sampleOffsets.empty();
 	if (!bs.energy.matches(width, height)) {
 		bs.energy.resize(width, height);
 		bs.hasBeam = false;
@@ -1807,6 +2259,7 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 	// Scan space: lines are rows and the sweep runs along columns. ROTATE 90 swaps the output axes at
 	// the end, so the beam stroke and its spot are always drawn across rows.
 	const bool rotate = params.rotate;
+	const bool quarterTurn = rotate && dcuActive;
 	const int SW = rotate ? height : width;
 	const int SH = rotate ? width : height;
 	const float fsw = static_cast<float>(SW);
@@ -1819,7 +2272,7 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 	const float sigma = std::max(kScanProcessorMinSpotPx, std::clamp(params.spot, 0.025f, 1.5f) * pitch);
 	const crt::BeamSpot spot(round ? std::min(3.f, sigma) : sigma,
 		round ? crt::BeamSpot::Shape::Round : crt::BeamSpot::Shape::Row);
-	const float gain = kScanProcessorGain * pitch * std::max(0.f, params.intensity);
+	const float gain = kScanProcessorGain * pitch * (dcuActive ? 1.f : std::max(0.f, params.intensity));
 	const float zi = clamp01(params.zIntensity);
 	const bool colour = params.color;
 	const float lumaGain = std::clamp(params.lumaGain, -1.f, 1.f);
@@ -1871,10 +2324,19 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 	// dimensions and needs neither the WRAP scanline buffers nor their fill.
 	enum Mapping { Original, Wrap, Trace };
 	auto buildRows = [&](auto mode, int kBegin, int kEnd) {
+		using namespace scan_dcu;
 		constexpr bool mapped = decltype(mode)::value != Original;
 		constexpr bool trace = decltype(mode)::value == Trace;
 		scan_surface::Profile profile;
-		if constexpr (mapped) profile.values.resize(P);
+		struct Geometry {
+			float width, height, x, y;
+		};
+		std::vector<Geometry> geometry(mapped && dcuActive ? P : 0);
+		const auto wrapped = [](float u) { return u - std::floor(u); };
+		const int spiralPadding = trace && surface.sweep == scan_surface::Spiral
+			&& (surface.smooth > 0.f || surface.detail != 0.f)
+			? std::max(scan_surface::Profile::smoothRadius(surface, P), scan_surface::Profile::fineRadius(P)) : 0;
+		if constexpr (mapped) profile.values.reserve(P + 2 * spiralPadding);
 		std::vector<float> row(trace ? 0u : static_cast<size_t>(width) * 4u);  // R, G, B, luma per source column
 		std::vector<float> liftRow(!trace && liftPixels ? static_cast<size_t>(width) * 4u : 0u);  // the LIFT IN picture, when patched
 		// Fills one row buffer (R, G, B, luma) for line k from a picture.
@@ -1928,6 +2390,22 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 				if (liftPixels) fillRow(*liftPixels, liftRow, k);
 			}
 			const float L = (static_cast<float>(k) + 0.5f) / static_cast<float>(lines);
+			const int group = dcu.groupAt(k, L);
+			const auto& groupA = dcu.group[group];
+			const auto& groupB = dcu.end[group];
+			const int before = k > 0 ? spiralPadding : 0;
+			const int after = k + 1 < lines ? spiralPadding : 0;
+			if constexpr (mapped) profile.values.resize(P + before + after);
+			if constexpr (trace) {
+				const auto sampleSpiralLift = [&](int turn, int s) {
+					const float r = static_cast<float>(s) / S;
+					float v[4];
+					sampleAt(heightMap, view.path(r, L, turn, lines, 0.f, 0.f), v);
+					return v[3];
+				};
+				for (int i = 0; i < before; ++i) profile.values[i] = sampleSpiralLift(k - 1, S - before + i);
+				for (int i = 0; i < after; ++i) profile.values[before + P + i] = sampleSpiralLift(k + 1, 1 + i);
+			}
 			ScanProcessorPoint* pts = &scanProcessorPoints[static_cast<size_t>(k) * static_cast<size_t>(P)];
 			float lo = std::numeric_limits<float>::max();
 			float hi = -std::numeric_limits<float>::max();
@@ -1935,12 +2413,77 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 				const float r = static_cast<float>(s) / static_cast<float>(S);
 				float v[4];
 				float lift;
+
+				float dx = 0.f;
+				float dy = 0.f;
+				float blank = 0.f;
+				float beamZ = 0.f;
+				bool sampled = !params.requiresSignal || haveSignal;
+				bool readDcu = false;
+				int first = 0, next = 0;
+				float fraction = 0.f;
+				if (haveSignal) {
+					const float sweepTime = mapped && surface.sweep == scan_surface::Alternating && (k & 1) ? 1.f - r : r;
+					const float t = (static_cast<float>(k) + sweepTime) * lineSec;
+					if (rolling) {
+						const bool capturedPoint = scanProcessorSignal.scanSpan(t, first, next, fraction);
+						sampled = capturedPoint || !params.requiresSignal;
+						if (capturedPoint) {
+							readDcu = dcu.capture;
+							dx = scanProcessorSignal.sampleBetween(kScanProcessorDeflectX, first, next, fraction);
+							dy = scanProcessorSignal.sampleBetween(kScanProcessorDeflectY, first, next, fraction);
+							blank = scanProcessorSignal.sampleBetween(kScanProcessorBlank, first, next, fraction);
+							beamZ = scanProcessorSignal.sampleBetween(kScanProcessorZ, first, next, fraction);
+						}
+					}
+					else {
+						dx = scanProcessorSignal.valueAtScanTime(kScanProcessorDeflectX, t);
+						dy = scanProcessorSignal.valueAtScanTime(kScanProcessorDeflectY, t);
+						blank = scanProcessorSignal.valueAtScanTime(kScanProcessorBlank, t);
+						beamZ = scanProcessorSignal.valueAtScanTime(kScanProcessorZ, t);
+						if (dcuActive && dcu.capture) {
+							const double pos = std::clamp(scanProcessorSignal.startFraction
+								+ static_cast<double>(t) * scanProcessorSignal.sampleRate,
+								0.0, static_cast<double>(scanProcessorSignal.length - 1));
+							first = static_cast<int>(pos);
+							next = std::min(first + 1, scanProcessorSignal.length - 1);
+							fraction = static_cast<float>(pos - first);
+							readDcu = true;
+						}
+					}
+				}
+
+				float phase = 0.f;
+				float level = 1.f;
+				Geometry g {hWidth, vHeight, hPos, vPos};
+				if (dcuActive) {
+					auto capturedControl = [&](int channel) {
+						return scanProcessorSignal.sampleBetween(kSignalRingChannels + channel, first, next, fraction);
+					};
+					const float cue = readDcu ? capturedControl(kCue) : dcu.cue;
+					auto mix = [cue](float a, float b) { return a + cue * (b - a); };
+					auto control = [&](int c) {
+						return readDcu ? capturedControl(group * Controls + c) : mix(groupA.value[c], groupB.value[c]);
+					};
+					const float zoom = control(Zoom);
+					g.width = control(Width) * zoom;
+					g.height = control(Height) * zoom;
+					g.x = control(Horizontal) + mix(groupA.centerX, groupB.centerX) * (1.f - g.width);
+					g.y = control(Vertical) + mix(groupA.centerY, groupB.centerY) * (1.f - g.height);
+					phase = mix(groupA.phase, groupB.phase);
+					level = control(Intensity);
+					level *= 1.f - dcu.compensation * (1.f - std::clamp(std::abs(g.width * g.height), 0.05f, 1.f));
+					if constexpr (mapped) geometry[s] = g;
+				}
 				if constexpr (!trace) {
 					// Bilinear source sample at column r x width (pixel centres at x + 0.5).
-					const float fx = std::clamp(r * static_cast<float>(width) - 0.5f, 0.f, static_cast<float>(width - 1));
-					const int i0 = static_cast<int>(fx);
-					const int i1 = std::min(i0 + 1, width - 1);
-					const float fr = fx - static_cast<float>(i0);
+					const float fx = phase != 0.f
+						? wrapped(r + phase) * static_cast<float>(width) - 0.5f
+						: std::clamp(r * static_cast<float>(width) - 0.5f, 0.f, static_cast<float>(width - 1));
+					const int base = fx < 0.f ? -1 : static_cast<int>(fx);
+					const int i0 = base < 0 ? width - 1 : base;
+					const int i1 = phase != 0.f ? (i0 + 1) % width : std::min(i0 + 1, width - 1);
+					const float fr = fx - static_cast<float>(base);
 					const float* a = &row[static_cast<size_t>(i0) * 4u];
 					const float* b = &row[static_cast<size_t>(i1) * 4u];
 					for (int c = 0; c < 4; ++c) {
@@ -1955,46 +2498,44 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 					}
 				}
 
-				float dx = 0.f;
-				float dy = 0.f;
-				float blank = 0.f;
-				float beamZ = 0.f;
-				if (haveSignal) {
-					const float sweepTime = mapped && surface.sweep == scan_surface::Alternating && (k & 1) ? 1.f - r : r;
-					const float t = (static_cast<float>(k) + sweepTime) * lineSec;
-					dx = scanProcessorSignal.valueAtScanTime(kScanProcessorDeflectX, t);
-					dy = scanProcessorSignal.valueAtScanTime(kScanProcessorDeflectY, t);
-					blank = scanProcessorSignal.valueAtScanTime(kScanProcessorBlank, t) > 0.5f ? 1.f : 0.f;
-					beamZ = scanProcessorSignal.valueAtScanTime(kScanProcessorZ, t);
-				}
 
 				ScanProcessorPoint& p = pts[s];
+				p.sampled = sampled;
 				if constexpr (mapped) {
 					const auto uv = view.path(r, L, k, lines, dx, dy);
 					if constexpr (trace) {
-						sampleAt(picture, uv, v);
+						const auto sourceUv = phase != 0.f ? scan_surface::Path {wrapped(uv.u + phase), uv.v} : uv;
+						sampleAt(picture, sourceUv, v);
 						lift = v[3];
 						if (liftPixels) {
 							float value[4];
-							sampleAt(heightMap, uv, value);
+							sampleAt(heightMap, sourceUv, value);
 							lift = value[3];
 						}
 						if (uv.u < 0.f || uv.u > 1.f || uv.v < 0.f || uv.v > 1.f) blank = 1.f;
 					}
-					profile.values[s] = lift;
+					profile.values[before + s] = lift;
 					p.x = uv.u + (surface.sweep == scan_surface::XY ? 0.f : dx);
 					p.y = uv.v + (surface.sweep == scan_surface::XY ? 0.f : dy);
 				}
 				else {
-					const float xn = hPos + hWidth * (r + dx);
-					const float yn = vPos + vHeight * (L + dy) - lumaGain * lift;
+					const float xn = g.x + g.width * (r + dx);
+					const float yn = g.y + g.height * (L + dy) - lumaGain * lift;
 					p.x = xn * fsw;
 					p.y = yn * fsh;
 				}
 				// Z-INTENSITY: 1 + z (2 luma - 1), so a dark picture is dimmer and a bright one brighter.
 				// Beam Z scales the whole beam: 0 leaves it alone, -1 turns it off, +1 doubles it.
 				p.energy = blank > 0.5f ? 0.f : (1.f + zi * (2.f * v[3] - 1.f)) * std::max(0.f, 1.f + beamZ);
-				if (colour) {
+				if (dcuActive) {
+					p.energy *= level;
+					if (dcu.rescan)
+						p.energy *= dcu.pedestal + (1.f - dcu.pedestal) * std::clamp(v[3], 0.f, 1.f);
+				}
+				if (dcuActive && dcu.rescan) {
+					p.r = p.g = p.b = 1.f;
+				}
+				else if (colour) {
 					p.r = v[0];
 					p.g = v[1];
 					p.b = v[2];
@@ -2010,14 +2551,15 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 				}
 			}
 			if constexpr (mapped) {
-				profile.shape(surface);
+				profile.shape(surface, before, after);
 				float* z = scanDepth.data() + static_cast<size_t>(k) * P;
 				for (int s = 0; s <= S; ++s) {
 					auto& p = pts[s];
-					const auto q = view.project({p.x, p.y}, profile.values[s] * lumaGain, hWidth, vHeight, hPos, vPos);
+					const Geometry g = dcuActive ? geometry[s] : Geometry {hWidth, vHeight, hPos, vPos};
+					const auto q = view.project({p.x, p.y}, profile.values[before + s] * lumaGain, g.width, g.height, g.x, g.y);
 					p.x = q.x * fsw;
 					p.y = q.y * fsh;
-					z[s] = q.visible ? q.z : scan_surface::clipped;
+					z[s] = q.visible && p.sampled ? q.z : scan_surface::clipped;
 					if (!q.visible) p.energy = 0.f;
 					lo = std::min(lo, p.y);
 					hi = std::max(hi, p.y);
@@ -2089,6 +2631,7 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 				for (int s = first; s < end; ++s) {
 					const ScanProcessorPoint& a = pts[s];
 					const ScanProcessorPoint& b = pts[s + 1];
+					if (!a.sampled || !b.sampled) continue;
 					const float e = 0.5f * (a.energy + b.energy);
 					if (e <= 0.f) {
 						continue;  // blanked: no energy
@@ -2138,7 +2681,7 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 		else depositBand(std::true_type{}, std::true_type{}, bandY0, bandY1);
 	});
 
-	// Add the rotated scan into the node's energy (transposed: scan row = output column).
+	// Add the rotated scan into the node’s energy. Legacy rotate transposes, DCU rotates clockwise.
 	if (rotate) {
 		// Bands of output rows. Inside a band the columns are the outer loop: a scan row is then read as one short
 		// run (the band's rows are neighbours in it) instead of one float triple from each of `width` scan rows.
@@ -2146,7 +2689,8 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 			for (int X = 0; X < width; ++X) {
 				for (size_t Y = rowBegin; Y < rowEnd; ++Y) {
 					const size_t d = (Y * static_cast<size_t>(width) + static_cast<size_t>(X)) * 3u;
-					const size_t s = (static_cast<size_t>(X) * static_cast<size_t>(SW) + Y) * 3u;
+					const int scanRow = quarterTurn ? width - 1 - X : X;
+					const size_t s = (static_cast<size_t>(scanRow) * static_cast<size_t>(SW) + Y) * 3u;
 					dstAcc[d + 0] += scanAcc[s + 0];
 					dstAcc[d + 1] += scanAcc[s + 1];
 					dstAcc[d + 2] += scanAcc[s + 2];
@@ -2165,7 +2709,7 @@ void VideoGraphRenderer::renderScanProcessorFrame(int busId, const Frame& source
 void VideoGraphRenderer::renderLineFieldFrame(const Frame& source, Frame& out, int width, int height, const LineFieldParams& params) {
 	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 	const float mix = clamp01(params.mix);
-	if (mix <= 0.0001f) {
+	if (mix == 0.f) {
 		out.copyFrom(source);
 		return;
 	}
@@ -2207,6 +2751,39 @@ void VideoGraphRenderer::renderLineFieldFrame(const Frame& source, Frame& out, i
 	const int lineCount = std::clamp(static_cast<int>(8.f + density * 56.f), 4, std::max(4, height));
 	const int sampleStep = std::max(1, width / 128);
 	const int thickness = density > 0.65f ? 1 : 2;
+	// Continuous radius in pixels. Its reference size is a 240-line raster,
+	// so the stroke covers a similar fraction of the picture at larger sizes.
+	const float radius = (1.65f - 0.95f * density) * static_cast<float>(height) / 240.f;
+	auto stroke = [&](float x0, float y0, float x1, float y1, float r, float g, float b) {
+		if (!params.scaledStrokes) {
+			drawLine(out, width, height, x0, y0, x1, y1, r, g, b, 1.f, thickness);
+			return;
+		}
+
+		const float dx = x1 - x0;
+		const float dy = y1 - y0;
+		const float lengthSquared = dx * dx + dy * dy;
+		const float reach = radius + 0.5f;
+		const int top = std::max(0, static_cast<int>(std::ceil(std::min(y0, y1) - reach)));
+		const int bottom = std::min(height - 1, static_cast<int>(std::floor(std::max(y0, y1) + reach)));
+		for (int y = top; y <= bottom; ++y) {
+			const float py = static_cast<float>(y) - y0;
+			// Only the portion of the segment within reach of this row can
+			// contribute. Restrict the scan so steep edges do not fill a box.
+			const float xa = dy != 0.f ? x0 + dx * clamp01((py - reach) / dy) : x0;
+			const float xb = dy != 0.f ? x0 + dx * clamp01((py + reach) / dy) : x1;
+			const int left = std::max(0, static_cast<int>(std::ceil(std::min(xa, xb) - reach)));
+			const int right = std::min(width - 1, static_cast<int>(std::floor(std::max(xa, xb) + reach)));
+			for (int x = left; x <= right; ++x) {
+				const float px = static_cast<float>(x) - x0;
+				const float t = lengthSquared > 0.f ? clamp01((px * dx + py * dy) / lengthSquared) : 0.f;
+				const float nearX = px - dx * t;
+				const float nearY = py - dy * t;
+				const float alpha = clamp01(reach - std::sqrt(nearX * nearX + nearY * nearY));
+				plotLinePixel(out, width, height, x, y, r, g, b, alpha);
+			}
+		}
+	};
 
 	const float sx = std::sin(xTilt);
 	const float cx = std::cos(xTilt);
@@ -2226,29 +2803,42 @@ void VideoGraphRenderer::renderLineFieldFrame(const Frame& source, Frame& out, i
 		float previousG = 0.f;
 		float previousB = 0.f;
 
-		for (int srcX = 0; srcX < width; srcX += sampleStep) {
+		for (int srcX = 0; ; srcX = std::min(srcX + sampleStep, width - 1)) {
 			const size_t srcIndex = (static_cast<size_t>(srcY) * static_cast<size_t>(width) + static_cast<size_t>(srcX)) * 4u;
-			float luma = lumaOf(srcX, srcY);
-			if (params.invert) {
-				luma = 1.f - luma;
-			}
+			const float luma = lumaOf(srcX, srcY);
+			const float heightLuma = params.invert ? 1.f - luma : luma;
+			const float shadeLuma = params.invertHeightOnly ? luma : heightLuma;
 
 			float px = width > 1 ? (static_cast<float>(srcX) / static_cast<float>(width - 1)) * 2.f - 1.f : 0.f;
 			float py = yNorm * 2.f - 1.f;
-			float pz = (luma - 0.5f) * depth;
+			float pz = (heightLuma - 0.5f) * depth;
 
 			const float y1 = py * cx - pz * sx;
 			const float z1 = py * sx + pz * cx;
 			const float x2 = px * cy + z1 * sy;
 			const float z2 = -px * sy + z1 * cy;
-			const float x3 = x2 * cz - y1 * sz;
-			const float y3 = x2 * sz + y1 * cz;
+			float x3;
+			float y3;
+			if (params.rigidZRotation) {
+				const float pixelX = x2 * static_cast<float>(width - 1);
+				const float pixelY = y1 * static_cast<float>(height - 1);
+				x3 = pixelX * cz - pixelY * sz;
+				y3 = pixelX * sz + pixelY * cz;
+			}
+			else {
+				x3 = x2 * cz - y1 * sz;
+				y3 = x2 * sz + y1 * cz;
+			}
 			const float z3 = z2;
 			const float persp = 1.f / std::max(0.18f, 1.f + perspective * (z3 + 0.65f));
-			const float screenX = (x3 * imageScale * persp * 0.5f + 0.5f) * static_cast<float>(width - 1);
-			const float screenY = (y3 * imageScale * persp * 0.5f + 0.5f) * static_cast<float>(height - 1);
+			const float screenX = params.rigidZRotation
+				? (x3 * imageScale * persp + static_cast<float>(width - 1)) * 0.5f
+				: (x3 * imageScale * persp * 0.5f + 0.5f) * static_cast<float>(width - 1);
+			const float screenY = params.rigidZRotation
+				? (y3 * imageScale * persp + static_cast<float>(height - 1)) * 0.5f
+				: (y3 * imageScale * persp * 0.5f + 0.5f) * static_cast<float>(height - 1);
 
-			const float shade = clamp01((0.25f + luma * 0.95f) * gain);
+			const float shade = clamp01((0.25f + shadeLuma * 0.95f) * gain);
 			// A byte picture's line colour is cut to a byte as it always was; a float picture's is not.
 			auto lineColour = [&](size_t i) {
 				const float v = std::clamp((sv(i) * 0.40f + 255.f * 0.60f) * shade, 0.f, 255.f);
@@ -2259,7 +2849,13 @@ void VideoGraphRenderer::renderLineFieldFrame(const Frame& source, Frame& out, i
 			const float b = lineColour(srcIndex + 2);
 
 			if (hasPrevious) {
-				drawLine(out, width, height, previousX, previousY, screenX, screenY, previousR, previousG, previousB, 1.f, thickness);
+				stroke(previousX, previousY, screenX, screenY, previousR, previousG, previousB);
+			}
+			if (srcX == width - 1) {
+				// The segment uses the preceding sample's colour. Give the last sample
+				// its own deposit, also covering a one-column picture with no segment.
+				stroke(screenX, screenY, screenX, screenY, r, g, b);
+				break;
 			}
 			hasPrevious = true;
 			previousX = screenX;
@@ -2270,7 +2866,7 @@ void VideoGraphRenderer::renderLineFieldFrame(const Frame& source, Frame& out, i
 		}
 	}
 
-	if (mix < 0.999f && sf) {
+	if (mix < 1.f && sf) {
 		for (size_t i = 0; i < byteCount; i += 4u) {
 			for (size_t ch = 0; ch < 3u; ++ch) {
 				out.f[i + ch] = std::clamp(sf[i + ch] * (1.f - mix) + out.f[i + ch] * mix, 0.f, 255.f);
@@ -2278,7 +2874,7 @@ void VideoGraphRenderer::renderLineFieldFrame(const Frame& source, Frame& out, i
 			out.f[i + 3] = 255.f;
 		}
 	}
-	else if (mix < 0.999f) {
+	else if (mix < 1.f) {
 		for (size_t i = 0; i < byteCount; i += 4u) {
 			out[i + 0] = static_cast<unsigned char>(std::clamp(source[i + 0] * (1.f - mix) + out[i + 0] * mix, 0.f, 255.f));
 			out[i + 1] = static_cast<unsigned char>(std::clamp(source[i + 1] * (1.f - mix) + out[i + 1] * mix, 0.f, 255.f));
@@ -2587,6 +3183,70 @@ void VideoGraphRenderer::gradientTableF(const float hueIn[4], const float levelI
 	}
 }
 
+void VideoGraphRenderer::renderLayeredColorizerFrame(const Frame* const sources[4], Frame& out, int width, int height, const LayeredColorizerParams& params) {
+	using Layer = ColorizerLayerParams;
+	struct Picture {
+		const float* floats = nullptr;
+		const unsigned char* bytes = nullptr;
+		float tint[3] {};
+	};
+	Picture pictures[4];
+	for (int i = 0; i < 4; ++i) {
+		if (!sources[i]) continue;
+		auto& picture = pictures[i];
+		if (sources[i]->isFloat()) picture.floats = sources[i]->f.data();
+		else picture.bytes = sources[i]->data();
+		const auto& controls = params.layers[i].values;
+		const float grey = controls[Layer::Red] * 0.2126f + controls[Layer::Green] * 0.7152f + controls[Layer::Blue] * 0.0722f;
+		for (int c = 0; c < 3; ++c) picture.tint[c] = grey + (controls[c] - grey) * controls[Layer::Saturation];
+	}
+	SignalWindow levelCV;
+	signalRingReadField(params.levelSignalSlot, levelCV, vclock::kDefaultLines);
+	const double visibleSeconds = static_cast<double>(vclock::kDefaultLines) / vclock::kLineRateHz;
+	const auto count = static_cast<size_t>(width) * height;
+	beginOutput(out, count * 4);
+	withDest<StoreRule::RoundHalfUp>(out, [&](auto dst) {
+		render_pool::parallelSpan(static_cast<size_t>(height), 8u, [&](size_t rowBegin, size_t rowEnd) {
+			for (size_t y = rowBegin; y < rowEnd; ++y) {
+				for (int x = 0; x < width; ++x) {
+					const size_t pixel = y * width + x;
+					const size_t j = pixel * 4;
+					float brightest = -1.f;
+					float rgb[3] {};
+					const float t = visibleSeconds * (pixel + 0.5) / count;
+					for (int i = 0; i < 4; ++i) {
+						const auto& picture = pictures[i];
+						if (!picture.floats && !picture.bytes) continue;
+						const float r = picture.floats ? picture.floats[j] : picture.bytes[j];
+						const float g = picture.floats ? picture.floats[j + 1] : picture.bytes[j + 1];
+						const float b = picture.floats ? picture.floats[j + 2] : picture.bytes[j + 2];
+						const float luma = (r * 0.2126f + g * 0.7152f + b * 0.0722f) / 255.f;
+						const auto& controls = params.layers[i].values;
+						if (luma < controls[Layer::Clip]) continue;
+						const float mod = levelCV.valid() ? levelCV.valueAtScanTime(i, t) : 0.f;
+						const float gain = std::clamp(controls[Layer::Level] + mod, 0.f, 2.f);
+						const float intensity = std::max(0.f, controls[Layer::Pedestal] + gain * luma);
+						const float red = clamp01(picture.tint[0] * intensity);
+						const float green = clamp01(picture.tint[1] * intensity);
+						const float blue = clamp01(picture.tint[2] * intensity);
+						const float score = red * 0.2126f + green * 0.7152f + blue * 0.0722f;
+						if (score <= brightest) continue;
+						brightest = score;
+						rgb[0] = red;
+						rgb[1] = green;
+						rgb[2] = blue;
+					}
+					for (int c = 0; c < 3; ++c) {
+						const float corrected = (rgb[c] - 0.5f) * params.contrast + 0.5f + params.brightness;
+						dst.put(j + c, clamp01(corrected) * 255.f);
+					}
+					dst.put(j + 3, 255.f);
+				}
+			}
+		});
+	});
+}
+
 void VideoGraphRenderer::renderColorizerFrame(const Frame& source, Frame& out, int width, int height, const ColorizerParams& params) {
 	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 	beginOutput(out, byteCount);
@@ -2597,6 +3257,15 @@ void VideoGraphRenderer::renderColorizerFrame(const Frame& source, Frame& out, i
 	// A float picture is coloured by the gradient at the exact luma (the two nearest entries blended) so the output
 	// has no steps; with BANDS the gradient is steps by design and stays a lookup of the nearest entry.
 	const bool smooth = params.bands < 2;
+	const float offset = fract(params.offset);
+	int seamLo = -1;
+	if (smooth && offset > 0.f) {
+		for (int n = 1; n < 256; ++n) {
+			if (n / 255.f + offset <= 1.f) continue;
+			seamLo = n - 1;
+			break;
+		}
+	}
 	withSource(source, [&](auto src) {
 		withDest<StoreRule::Truncate>(out, [&](auto dst) {
 			constexpr bool toFloat = std::is_same<decltype(dst), FloatDest>::value;
@@ -2611,9 +3280,27 @@ void VideoGraphRenderer::renderColorizerFrame(const Frame& source, Frame& out, i
 							const int lo = std::min(static_cast<int>(l), 255);
 							const int hi = std::min(lo + 1, 255);
 							const float t = l - static_cast<float>(lo);
-							dst.put(i, table[lo][0] + (table[hi][0] - table[lo][0]) * t);
-							dst.put(i + 1, table[lo][1] + (table[hi][1] - table[lo][1]) * t);
-							dst.put(i + 2, table[lo][2] + (table[hi][2] - table[lo][2]) * t);
+							if (lo == seamLo && t > 0.f) {
+								// Evaluate the gradient on the sample's own side of the seam.
+								float position = l / 255.f + offset;
+								if (position > 1.f) position -= 1.f;
+								const int stop = std::min(2, static_cast<int>(position * 3.f));
+								const float t = position * 3.f - stop;
+								const float hue = fract(params.hue[stop]);
+								const float delta = fract(fract(params.hue[stop + 1]) - hue + 0.5f) - 0.5f;
+								const float loLevel = clamp01(params.level[stop]);
+								const float hiLevel = clamp01(params.level[stop + 1]);
+								float r, g, b;
+								hsvToRgb255(fract(hue + delta * t), saturation, loLevel + (hiLevel - loLevel) * t, r, g, b);
+								dst.put(i, r);
+								dst.put(i + 1, g);
+								dst.put(i + 2, b);
+							}
+							else {
+								dst.put(i, table[lo][0] + (table[hi][0] - table[lo][0]) * t);
+								dst.put(i + 1, table[lo][1] + (table[hi][1] - table[lo][1]) * t);
+								dst.put(i + 2, table[lo][2] + (table[hi][2] - table[lo][2]) * t);
+							}
 						}
 						else {
 							const int luma = std::clamp(static_cast<int>(std::lround(lumaValue)), 0, 255);
@@ -2741,8 +3428,17 @@ void VideoGraphRenderer::renderFeedbackFrame(const Frame& input, Frame& out, int
 			prev = &feedbackResampled;
 		}
 	}
-	const InverseMap map = makeInverseMap(width, height, p.zoom, p.rotate, p.offsetX, p.offsetY,
+	InverseMap map = makeInverseMap(width, height, p.zoom, p.rotate, p.offsetX, p.offsetY,
 		static_cast<InverseMapEdge>(p.edge));
+	// At exact cardinal turns, residual sine/cosine error can put boundary pixels outside BLACK.
+	if (std::abs(p.rotate) == 0.5f) {
+		map.cosR = -1.f;
+		map.sinR = 0.f;
+	}
+	else if (std::abs(p.rotate) == 0.25f) {
+		map.cosR = 0.f;
+		map.sinR = std::copysign(1.f, p.rotate);
+	}
 	const float c = std::cos(p.hue * 2.f * kPi);
 	const float s = std::sin(p.hue * 2.f * kPi);
 	// Luma-preserving hue rotation: neutral greys stay neutral through every pass.
@@ -3341,71 +4037,37 @@ void VideoGraphRenderer::renderRotatorFrame(const Frame& input, Frame& out, int 
 
 VideoGraphRenderer::Status VideoGraphRenderer::renderVideoMixerNode(const VideoMixerParams& p, int width, int height, int depth, Frame& out) {
 	const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-	if (p.mode == 3) {
-		// ALL reads every patched picture at a non-zero LEVEL (slots 0 to 3), the key (slot 4) and the matte (slot 5).
-		// FADER, the next picture and the pattern are not read.
-		const Frame* picture[4] = {nullptr, nullptr, nullptr, nullptr};
-		for (int i = 0; i < 4; ++i) {
-			if (p.inputBus[i] <= 0 || !(p.level[i] > 0.f)) {
-				continue;
-			}
-			const Frame* slot = nullptr;
-			const Status status = renderNode(p.inputBus[i], width, height, depth + 1, slot);
-			if (status == Status::Cycle || status == Status::Contended) {
-				return status;
-			}
-			if (status == Status::Ok && slot->count() == byteCount) {
-				picture[i] = slot;
-			}
-		}
-		const Frame* keyFrame = nullptr;
-		const Frame* matteFrame = nullptr;
-		if (p.keyOn && p.keyBus > 0) {
-			const Frame* slot = nullptr;
-			const Status status = renderNode(p.keyBus, width, height, depth + 1, slot);
-			if (status == Status::Cycle || status == Status::Contended) {
-				return status;
-			}
-			if (status == Status::Ok && slot->count() == byteCount) {
-				keyFrame = slot;
-			}
-		}
-		if (p.keyOn && p.matteBus > 0) {
-			const Frame* slot = nullptr;
-			const Status status = renderNode(p.matteBus, width, height, depth + 1, slot);
-			if (status == Status::Cycle || status == Status::Contended) {
-				return status;
-			}
-			if (status == Status::Ok && slot->count() == byteCount) {
-				matteFrame = slot;
-			}
-		}
-		renderVideoMixerFrame(nullptr, nullptr, nullptr, keyFrame, matteFrame, out, width, height, p, picture);
-		return Status::Ok;
-	}
+	const bool all = p.mode == 3;
 	const int airIndex = std::clamp(p.onAir, 0, 3);
 	const int nextIndex = std::clamp(p.next, 0, 3);
 	const float fader = clamp01(p.fader);
-	// The pictures this frame reads: 0 live, 1 next, 2 pattern, 3 key, 4 matte. A picture the frame does not
-	// show is not rendered: the fader at an end reads one picture, the pattern only matters mid-wipe, and the key
-	// layer reads nothing while it is off.
-	const int bus[5] = {p.inputBus[airIndex], p.inputBus[nextIndex], p.patternBus, p.keyBus, p.matteBus};
-	const bool needed[5] = {fader < 1.f, fader > 0.f, p.mode == 2 && fader > 0.f && fader < 1.f, p.keyOn, p.keyOn};
-	const Frame* frame[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
-	for (int role = 0; role < 5; ++role) {
-		if (!needed[role] || bus[role] <= 0) {
+	// Roles 0–3 hold either the ALL pictures or live, next and pattern. Read MATTE
+	// before KEY so an independent matte can supply a flat key without reading KEY.
+	constexpr int matte = 4;
+	constexpr int key = 5;
+	int bus[6] = {};
+	if (all) {
+		for (int i = 0; i < 4; ++i) {
+			if (p.level[i] > 0.f) bus[i] = p.inputBus[i];
+		}
+	}
+	else {
+		if (fader < 1.f) bus[0] = p.inputBus[airIndex];
+		if (fader > 0.f) bus[1] = p.inputBus[nextIndex];
+		if (p.mode == 2 && fader > 0.f && fader < 1.f) bus[2] = p.patternBus;
+	}
+	if (p.keyOn) {
+		bus[matte] = p.matteBus;
+		bus[key] = p.keyBus;
+	}
+	const Frame* frame[6] = {};
+	for (int role = 0; role < 6; ++role) {
+		if (bus[role] <= 0 || (role == key && p.keyFill == 1 && frame[matte])) {
 			continue;
 		}
-		// The same bus in two roles (the next picture as its own pattern, one picture as key and matte) renders once.
-		int same = -1;
-		for (int earlier = 0; earlier < role; ++earlier) {
-			if (needed[earlier] && bus[earlier] == bus[role]) {
-				same = earlier;
-				break;
-			}
-		}
-		if (same >= 0) {
-			frame[role] = frame[same];
+		const int* previous = std::find(bus, bus + role, bus[role]);
+		if (previous != bus + role) {
+			frame[role] = frame[previous - bus];
 			continue;
 		}
 		const Frame* slot = nullptr;
@@ -3413,12 +4075,12 @@ VideoGraphRenderer::Status VideoGraphRenderer::renderVideoMixerNode(const VideoM
 		if (status == Status::Cycle || status == Status::Contended) {
 			return status;
 		}
-		// An absent or empty picture reads as black (and an empty matte as "nothing in MATTE").
 		if (status == Status::Ok && slot->count() == byteCount) {
 			frame[role] = slot;
 		}
 	}
-	renderVideoMixerFrame(frame[0], frame[1], frame[2], frame[3], frame[4], out, width, height, p);
+	renderVideoMixerFrame(all ? nullptr : frame[0], all ? nullptr : frame[1], all ? nullptr : frame[2],
+		frame[key], frame[matte], out, width, height, p, all ? frame : nullptr);
 	return Status::Ok;
 }
 
@@ -3433,6 +4095,21 @@ void VideoGraphRenderer::renderVideoMixerFrame(const Frame* onAir, const Frame* 
 	const float soft = std::clamp(p.soft, 0.001f, 1.f);
 	const float black = clamp01(p.black);
 	const float sat = clamp01(p.sat);
+	const bool toFloat = out.isFloat();
+	auto hueColor = [&](float hue, float saturation) {
+		std::array<float, 3> rgb;
+		if (toFloat) {
+			hsvToRgb255(hue, saturation, 1.f, rgb[0], rgb[1], rgb[2]);
+		}
+		else {
+			unsigned char r, g, b;
+			hsvToRgb(hue, saturation, 1.f, r, g, b);
+			rgb = {static_cast<float>(r), static_cast<float>(g), static_cast<float>(b)};
+		}
+		for (float& channel : rgb) channel /= 255.f;
+		return rgb;
+	};
+	const auto flat = hueColor(p.keyHue, 0.9f);
 
 	// Colour is one multiply for each coloured picture: its brightness times a tint, the hue pulled toward white
 	// as SAT falls. Black stays black, white becomes the full tint, and at SAT 0 the tint is white (plain grey).
@@ -3464,12 +4141,11 @@ void VideoGraphRenderer::renderVideoMixerFrame(const Frame* onAir, const Frame* 
 		if (!p.colorOn[index]) {
 			return tint;
 		}
-		unsigned char hr = 0, hg = 0, hb = 0;
-		hsvToRgb(p.hue[index], 1.f, 1.f, hr, hg, hb);
+		const auto hue = hueColor(p.hue[index], 1.f);
 		tint.on = true;
-		tint.r = 1.f + (hr / 255.f - 1.f) * sat;
-		tint.g = 1.f + (hg / 255.f - 1.f) * sat;
-		tint.b = 1.f + (hb / 255.f - 1.f) * sat;
+		tint.r = 1.f + (hue[0] - 1.f) * sat;
+		tint.g = 1.f + (hue[1] - 1.f) * sat;
+		tint.b = 1.f + (hue[2] - 1.f) * sat;
 		return tint;
 	};
 	const Tint airTint = tintOf(airIndex);
@@ -3490,11 +4166,6 @@ void VideoGraphRenderer::renderVideoMixerFrame(const Frame* onAir, const Frame* 
 		const bool keyActive = p.keyOn && matteSource != nullptr && (flatFill || key != nullptr);
 		const float keyThresh = clamp01(p.keyThresh);
 		const float keySoft = std::clamp(p.keySoft, 0.001f, 1.f);
-		unsigned char flatR = 0, flatG = 0, flatB = 0;
-		hsvToRgb(p.keyHue, 0.9f, 1.f, flatR, flatG, flatB);
-		const float flat[3] = {flatR / 255.f, flatG / 255.f, flatB / 255.f};
-		const float black = clamp01(p.black);
-		const bool toFloat = out.isFloat();
 
 		bool has[4] = {false, false, false, false};
 		MixedSource in[4] = {MixedSource{nullptr, nullptr}, MixedSource{nullptr, nullptr}, MixedSource{nullptr, nullptr}, MixedSource{nullptr, nullptr}};
@@ -3601,9 +4272,6 @@ void VideoGraphRenderer::renderVideoMixerFrame(const Frame* onAir, const Frame* 
 	const bool keyActive = p.keyOn && matteSource != nullptr && (flatFill || key != nullptr);
 	const float keyThresh = clamp01(p.keyThresh);
 	const float keySoft = std::clamp(p.keySoft, 0.001f, 1.f);
-	unsigned char flatR = 0, flatG = 0, flatB = 0;
-	hsvToRgb(p.keyHue, 0.9f, 1.f, flatR, flatG, flatB);
-	const float flat[3] = {flatR / 255.f, flatG / 255.f, flatB / 255.f};
 
 	const bool showAir = onAir != nullptr && fader < 1.f;
 	const bool showNext = next != nullptr && fader > 0.f;

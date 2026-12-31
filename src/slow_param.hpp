@@ -9,7 +9,25 @@
 // that means x1, x2, x4 ... x128 fields to a picture. Step 0, the default, is the plain clock.
 struct SlowQuantity : ParamQuantity {
 	std::string getDisplayValueString() override {
-		const int k = vclock::slowFromStep(getValue());
+		return displayFor(vclock::slowFromStep(getValue()));
+	}
+
+	void setDisplayValueString(std::string text) override {
+		const auto first = text.find_first_not_of(" \t\r\n");
+		if (first == std::string::npos) return;
+		text = text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+		for (int step = 0; step < vclock::kSlowSteps; ++step) {
+			const int factor = 1 << step;
+			const std::string digits = std::to_string(factor);
+			if (text == digits || text == "x" + digits || text == "X" + digits || text == displayFor(factor)) {
+				setValue(static_cast<float>(step));
+				return;
+			}
+		}
+	}
+
+private:
+	static std::string displayFor(int k) {
 		const vclock::Clock c(48000.0, 240, k);
 		char text[128];
 		std::snprintf(text, sizeof(text), "x%d (%.1f samples a line at 48 kHz, %.2f s a picture at 240 lines)", k, c.samplesPerLine(), c.fieldSeconds());

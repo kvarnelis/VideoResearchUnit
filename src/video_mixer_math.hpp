@@ -19,13 +19,14 @@ inline float videoMixerTakeSeconds(float knob) {
 // The input the NEXT CV picks: 0 to 10 V in four equal bands, A to D. Below 0 V is A, above 10 V is D.
 inline int videoMixerInputFromVolts(float volts) {
 	if (!(volts > 0.f)) return 0;
-	return std::clamp(static_cast<int>(volts / 2.5f), 0, kVideoMixerInputs - 1);
+	if (volts >= 7.5f) return kVideoMixerInputs - 1;
+	return static_cast<int>(volts / 2.5f);
 }
 
 // SHIFT turns every input's hue together: 10 V is once round the colour wheel, as on the Rotator's ANGLE. The
 // renderer wraps the hue, so the sum may leave 0..1.
 inline float videoMixerShiftedHue(float hue, float shiftVolts) {
-	return hue + shiftVolts * 0.1f;
+	return hue + (std::isfinite(shiftVolts) ? shiftVolts * 0.1f : 0.f);
 }
 
 // The patched input that follows `from` round the four, skipping `skip` and every unpatched one (bit i of
@@ -60,6 +61,7 @@ struct VideoMixerState {
 		bool step = false;       // a NEXT trigger or press this tick
 		int select = -1;         // input the NEXT CV picks, -1 when that jack is empty
 		bool advance = false;    // ADVANCE
+		bool tidyNext = true;    // wait briefly for restored patch sources to publish
 		float takeSeconds = 1.f; // the whole of a take
 		unsigned patched = 0xFu; // bit i set when input i has a picture
 	};
@@ -78,7 +80,7 @@ struct VideoMixerState {
 			const int following = videoMixerFollowing(next, onAir, in.patched);
 			if (following >= 0) next = following;
 		}
-		else if (!taking && mix <= 0.f) {
+		else if (in.tidyNext && !taking && mix <= 0.f) {
 			// At rest, next is a patched input other than the live one whenever there is one, so pulling a cable
 			// out (or a fresh module whose B is empty) never leaves the lever fading toward nothing. Never mid-take.
 			const bool usable = next != onAir && (in.patched & (1u << next)) != 0u;

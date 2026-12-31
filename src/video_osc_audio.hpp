@@ -53,6 +53,7 @@ inline double fadeForStep(double phaseStep) {
 struct Edges {
 	float wave = -1.f;
 	double wrap = 0.0;  // value after the end of the cycle minus the value before it
+	double fall = 0.0;  // duration of the triangle's falling edge, in cycles
 	double mid = 0.0;   // value just after phase 0.5 minus just before it
 
 	void update(float w) {
@@ -60,6 +61,11 @@ struct Edges {
 			return;
 		}
 		wave = w;
+		fall = w >= 1.0 / 3.0 && w < 2.0 / 3.0 ? 1.0 - 1.5 * w : 0.0;
+		if (fall > 0.0) {
+			wrap = mid = 0.0;
+			return;
+		}
 		constexpr double e = 1e-7;
 		wrap = pairWaveValue(e, w, 1e-9) - pairWaveValue(1.0 - e, w, 1e-9);
 		mid = pairWaveValue(0.5 + e, w, 1e-9) - pairWaveValue(0.5 - e, w, 1e-9);
@@ -79,9 +85,19 @@ inline double polyBlep(double t, double dt) {
 	return 0.0;
 }
 
+// Periodic antiderivative of polyBLEP, zero outside the edge neighbourhood.
+inline double integratedBlep(double phase, double dt) {
+	const double distance = std::abs(phase - std::round(phase));
+	const double x = std::max(0.0, 1.0 - distance / dt);
+	return dt * x * x * x / 3.0;
+}
+
 // One sample, in volts, of the wave at `phase` (cycles, 0..1) advancing `phaseStep` cycles a sample. Edges are
 // band-limited with a polynomial step correction, so a square or ramp does not fold back down the spectrum.
 inline float sample(Edges& edges, double phase, double phaseStep, float wave) {
+	if (!std::isfinite(phase) || !std::isfinite(wave) || !(phaseStep > 0.0)) {
+		return 0.f;
+	}
 	const double fade = fadeForStep(phaseStep);
 	if (fade <= 0.0) {
 		return 0.f;
@@ -92,8 +108,18 @@ inline float sample(Edges& edges, double phase, double phaseStep, float wave) {
 		p = 0.0;
 	}
 	double v = pairWaveValue(p, wave, 1e-9);
-	if (edges.wrap != 0.0 || edges.mid != 0.0) {
-		const double dt = std::min(phaseStep, 0.5);
+	if (edges.fall > 0.0 && edges.fall < std::min(0.125, 2.0 * phaseStep)) {
+		// A skewed triangle is an average of shifted ramps across the falling edge.
+		// Average their step corrections over that interval. Fade the correction
+		// out once the fall spans two samples, and confine it to falls occupying
+		// less than an eighth of the cycle so the broad triangle keeps its shape.
+		const double fall = edges.fall;
+		const double blend = std::min({1.0, 2.0 - fall / phaseStep, 2.0 - 16.0 * fall});
+		const double correction = integratedBlep(p + fall, phaseStep) - integratedBlep(p, phaseStep);
+		v -= 0.5 * blend * blend * (3.0 - 2.0 * blend) * correction / (fall * (1.0 - fall));
+	}
+	else if (edges.wrap != 0.0 || edges.mid != 0.0) {
+		const double dt = phaseStep;
 		double mid = p - 0.5;
 		mid -= std::floor(mid);
 		v += 0.5 * edges.wrap * polyBlep(p, dt) + 0.5 * edges.mid * polyBlep(mid, dt);

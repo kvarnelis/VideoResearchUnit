@@ -3,6 +3,18 @@
 #include "panel_items.hpp"
 #include "vector_osc_math.hpp"
 
+namespace {
+struct FineRatioQuantity : ParamQuantity {
+	float getDisplayValue() override {
+		return vector_osc::fineSemitones(getValue());
+	}
+
+	void setDisplayValue(float semitones) override {
+		setValue(std::copysign(std::sqrt(std::abs(semitones)), semitones));
+	}
+};
+}
+
 // VRU-25 Vector Osc: a CV and audio source for Scope Trace's X IN and Y IN. No video bus.
 struct VectorOsc : Module {
 	// Ids are append-only: the CV attenuverters come after LEVEL_PARAM, the newer CV jacks after SYNC_INPUT.
@@ -23,7 +35,7 @@ struct VectorOsc : Module {
 		configParam(FREQ_PARAM, -12.f, 5.f, -2.f, "Frequency of X", " Hz", 2.f, dsp::FREQ_C4);
 		configSwitch(RATIO_PARAM, 0.f, vector_osc::kRatioCount - 1.f, vector_osc::kRatioUnity, "Ratio of Y to X (Y speed : X speed)",
 			std::vector<std::string>(vector_osc::kRatioNames, vector_osc::kRatioNames + vector_osc::kRatioCount));
-		configParam(FINE_PARAM, -1.f, 1.f, 0.f, "Fine ratio: slightly off the chosen ratio so the figure turns slowly", " semitones", 0.f, 1.f);
+		configParam<FineRatioQuantity>(FINE_PARAM, -1.f, 1.f, 0.f, "Fine ratio: slightly off the chosen ratio so the figure turns slowly", " semitones", 0.f, 1.f);
 		configParam(PHASE_PARAM, 0.f, 1.f, .25f, "Phase of Y against X", " degrees", 0.f, 360.f);
 		configParam(VOICES_PARAM, 1.f, 8.f, 3.f, "Voices per side");
 		paramQuantities[VOICES_PARAM]->snapEnabled = true;
@@ -48,6 +60,13 @@ struct VectorOsc : Module {
 		configOutput(X_OUTPUT, "X (+/-5 V)");
 		configOutput(Y_OUTPUT, "Y (+/-5 V)");
 		configOutput(Z_OUTPUT, "Z brightness (0 to 10 V, bright where the trace moves slowly)");
+	}
+	void paramsFromJson(json_t* paramsJ) override {
+		for (int id = RATIO_CV_PARAM; id < PARAMS_LEN; ++id)
+			params[id].setValue(paramQuantities[id]->getDefaultValue());
+		Module::paramsFromJson(paramsJ);
+		engine.reset();
+		syncTrigger.reset();
 	}
 	void onReset(const ResetEvent& e) override {
 		Module::onReset(e);

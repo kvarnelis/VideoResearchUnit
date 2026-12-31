@@ -4,6 +4,7 @@
 #include "beam_response.hpp"
 #include "yoke_drive.hpp"
 #include "scan_surface.hpp"
+#include "scan_dcu.hpp"
 #include "signal_ring.hpp"
 #include "video_clock.hpp"
 #include "video_frame.hpp"
@@ -33,8 +34,16 @@ constexpr double kPairFieldLines = crt::kDefaultLines + crt::kBlankingLines;
 constexpr double kPairMinCycles = 0.25;
 constexpr double kPairMaxCycles = 512.0;
 
+struct PairFieldLatch {
+	int64_t field = -1;
+	double a = 0.0;
+	double b = 0.0;
+	double c = 0.0;
+	bool odd = false;
+};
+
 struct VideoParams {
-	float phase = 0.f;
+	double phase = 0.0;
 	float frequency = 4.f;
 	float hue = 0.f;
 	float feedback = 0.f;
@@ -69,6 +78,9 @@ struct VideoParams {
 	// the ring when `scanInputs` is true.
 	int signalSlotId = 0;
 	bool scanInputs = false;
+	// The ring can still be finishing the previous field's interpolation samples at a boundary.
+	std::array<PairFieldLatch, 2> previousFields {};
+	int64_t currentField = -1;
 	// FM IN (picture as modulation, docs/architecture.md, "Picture as modulation"). fmBusId is the bus whose brightness,
 	// at each pixel, bends oscillator A; 0 means none. fmAmount is -1..1. The renderer draws that bus and hands the
 	// engine its luma; with no luma, or fmAmount 0, the picture is drawn exactly as before.
@@ -126,6 +138,7 @@ struct PairClock {
 	// number, so a field here is the field the scan-time inputs and every other scan module draw. The phases
 	// still free-run. `lastField` is the clock's field at the previous call (-1 before the first).
 	int64_t lastField = -1;
+	std::array<PairFieldLatch, 2> previousFields {};
 	void advanceAt(int64_t frame, double sampleRate, double cyclesA, bool barsA, double cyclesB, bool barsB, double cyclesC, bool barsC) {
 		const double dt = 1.0 / sampleRate;
 		if (!(dt > 0.0 && dt < 1.0)) {
@@ -141,6 +154,13 @@ struct PairClock {
 		const vclock::VideoTime t = vclock::Clock(sampleRate, kPairLines).fromFrame(static_cast<double>(frame));
 		fieldLine = t.fieldPhase * kPairFieldLines;
 		const int64_t crossed = lastField < 0 ? 0 : t.field - lastField;
+		if (crossed == 1) {
+			previousFields[1] = previousFields[0];
+			previousFields[0] = {lastField, latchedA, latchedB, latchedC, fieldOdd};
+		}
+		else if (t.field != lastField) {
+			previousFields = {};
+		}
 		lastField = t.field;
 		if (crossed > 0) {
 			latchedA = wrap(phaseA - fieldLine * cplA);
@@ -223,12 +243,18 @@ struct DeflectionYokeParams {
 	float hSize = 1.f;
 	float vSize = 1.f;
 	int slow = 1;
+	bool hasDriveBank = false;
 	yoke_drive::Params drive;
 	beam_response::Params beam;
 	float compensation = 1.f;  // share of the automatic collapse gain, 0 = raw light
 	float retrace = 0.f;
 	int modBus[2] {};
 	float modAmount[2] {};
+	bool reverseScan = false;
+	bool recoverField = false;
+	bool wideSCoil = false;
+	int64_t phaseResetFrame = -1;
+	float spinAngle = 0.f;   // combined spin and ANGLE CV in turns, positive counterclockwise
 };
 
 // Scan Processor deflection, blank and beam Z are computed at audio rate in the module and stored in its signal
@@ -256,10 +282,12 @@ struct ScanProcessorParams {
 	float persist = 0.35f;   // phosphor persistence, 0..1
 	float glow = 0.25f;      // glow (bloom) amount, 0..2
 	int signalSlotId = 0;    // signal ring holding the ScanProcessorSignalChannel values; 0 = none
+	bool requiresSignal = false; // an audio-rate input is patched
 	int liftBusId = 0;       // LIFT IN: bus whose luma supplies the lift; 0 = the main picture lifts itself
 	int slow = 1;
 	float spot = 0.22f;
 	scan_surface::Params view;
+	scan_dcu::Params dcu;
 	beam_response::Params beam;
 };
 
@@ -273,6 +301,9 @@ struct LineFieldParams {
 	float gain = 1.15f;
 	float mix = 1.f;
 	bool invert = false;
+	bool rigidZRotation = false;
+	bool invertHeightOnly = false;
+	bool scaledStrokes = false;
 };
 
 enum class ScopeTraceMode : int {
@@ -314,8 +345,8 @@ struct KeyerParams {
 };
 
 struct BusMixerParams {
-	int busB = 1;
-	int matteBus = 1;
+	int busB = 0;
+	int matteBus = 0;
 	float mix = 0.5f;
 	int mode = 0;
 	float matteAmount = 0.f;
@@ -334,12 +365,11 @@ struct WaveShaperParams {
 };
 
 struct FreezeFrameParams {
-	int freezeSlotId = 1;
-	int captureCounter = 0;
+	int freezeSlotId = 0;
+	uint64_t freezeGeneration = 0;
+	uint64_t captureCounter = 0;
 	float hold = 0.f;
 	float blend = 1.f;
-	float strobe = 0.f;
-	bool clear = false;
 };
 
 struct ScopeTraceParams {
@@ -366,6 +396,7 @@ struct ScopeTraceParams {
 	// RESET counter. When it changes the node's persistence (the glowing trail) is wiped before the
 	// next window is drawn. Only the change matters, not the value.
 	uint32_t clearSerial = 0;
+	uint64_t captureId = 0;  // unique capture and phosphor owner; 0 for standalone signal ring sources
 };
 
 // Scope Trace beam width. BEAM 0..1 sets the sigma of the round beam spot: 0.5 + 2.5 x BEAM pixels
@@ -450,6 +481,19 @@ struct ColorizerParams {
 	float offset = 0.f;
 };
 
+struct ColorizerLayerParams {
+	enum Control { Red, Green, Blue, Saturation, Level, Pedestal, Clip, Controls };
+	int sourceBusId = 0;
+	float values[Controls] = {1.f, 1.f, 1.f, 1.f, 1.f, 0.f, 0.f};
+};
+
+struct LayeredColorizerParams {
+	ColorizerLayerParams layers[4];
+	float contrast = 1.f;
+	float brightness = 0.f;
+	int levelSignalSlot = 0;
+};
+
 struct RampsParams {
 	int axisA = 0;
 	float freqA = 1.f;
@@ -464,6 +508,9 @@ struct RampsParams {
 	// times 2 x (luma - 0.5) cycles. 0 means none.
 	int modBusId = 0;
 	float modAmount = 0.f;
+	int coordXBus = 0;
+	int coordYBus = 0;
+	uint32_t wantedOutputs = 0;
 };
 
 // Shared by the bus renderer and the small panel preview; controls are sampled per frame.
@@ -568,6 +615,8 @@ struct ShapesParams {
 	float melt = 0.f;
 	float spread = 0.12f;
 	int matte = 0;
+	int coordXBus = 0;
+	int coordYBus = 0;
 };
 
 // Renders on several threads; each pixel depends only on the parameters, so the picture is the same however
@@ -628,6 +677,7 @@ struct VideoMixerParams {
 // ring, in volts (+/-5 V spans the picture, +5 V on Y is the top); an axis without a cable follows the raster.
 // join 0 holds each sample flat across its cell (placed: a dot); join 1 runs a straight join between neighbours.
 struct RasterParams {
+	uint64_t captureId = 0;
 	int slotId = 0;
 	int lines = 240;
 	int xPlaced = 0;

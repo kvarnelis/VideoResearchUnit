@@ -1,7 +1,7 @@
 {
   "plugin": "VideoResearchUnit",
   "model": "VideoProbe",
-  "version": "2.8.3",
+  "version": "2.9.0",
   "params": [
     {
       "id": 0,
@@ -30,6 +30,18 @@
     {
       "id": 6,
       "value": 1
+    },
+    {
+      "id": 7,
+      "value": 0
+    },
+    {
+      "id": 8,
+      "value": 240
+    },
+    {
+      "id": 9,
+      "value": 0
     }
   ],
   "data": {}

@@ -1,11 +1,11 @@
 {
   "plugin": "VideoResearchUnit",
   "model": "DualLfoChaos",
-  "version": "2.8.3",
+  "version": "2.9.0",
   "params": [
     {
       "id": 0,
-      "value": 0.8
+      "value": 0.576513993963
     },
     {
       "id": 1,
@@ -13,7 +13,7 @@
     },
     {
       "id": 2,
-      "value": 0.55
+      "value": 0.527218077927
     },
     {
       "id": 3,

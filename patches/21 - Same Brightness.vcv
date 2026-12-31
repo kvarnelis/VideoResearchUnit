@@ -1,0 +1,393 @@
+{
+  "version": "2.6.6",
+  "zoom": 1.0,
+  "gridOffset": [
+    0,
+    0
+  ],
+  "modules": [
+    {
+      "id": 1,
+      "plugin": "Fundamental",
+      "model": "LFO",
+      "version": "2.6.6",
+      "pos": [
+        0,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0
+        },
+        {
+          "id": 2,
+          "value": -1.7
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "plugin": "Fundamental",
+      "model": "8vert",
+      "version": "2.6.6",
+      "pos": [
+        9,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0.48
+        },
+        {
+          "id": 1,
+          "value": 0.28
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "plugin": "VideoResearchUnit",
+      "model": "Shapes",
+      "version": "2.8.4",
+      "pos": [
+        17,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 5
+        },
+        {
+          "id": 1,
+          "value": 0.12
+        },
+        {
+          "id": 2,
+          "value": 0.56
+        },
+        {
+          "id": 3,
+          "value": 0.37
+        },
+        {
+          "id": 13,
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "plugin": "VideoResearchUnit",
+      "model": "MatrixMixer",
+      "version": "2.8.4",
+      "pos": [
+        33,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0.7152
+        },
+        {
+          "id": 4,
+          "value": -0.2848
+        },
+        {
+          "id": 5,
+          "value": 0
+        },
+        {
+          "id": 7,
+          "value": 1
+        },
+        {
+          "id": 8,
+          "value": 0.7152
+        },
+        {
+          "id": 10,
+          "value": 0
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "plugin": "VideoResearchUnit",
+      "model": "ColorComponents",
+      "version": "2.8.4",
+      "pos": [
+        52,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoOsc",
+      "version": "2.8.4",
+      "pos": [
+        7,
+        1
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 4.1
+        },
+        {
+          "id": 1,
+          "value": 0.02
+        },
+        {
+          "id": 2,
+          "value": 0.22
+        },
+        {
+          "id": 3,
+          "value": 0.24
+        },
+        {
+          "id": 5,
+          "value": 1.15
+        },
+        {
+          "id": 6,
+          "value": 1.05
+        },
+        {
+          "id": 7,
+          "value": 1.35
+        },
+        {
+          "id": 8,
+          "value": 2.3
+        },
+        {
+          "id": 16,
+          "value": 0.36
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "plugin": "VideoResearchUnit",
+      "model": "ChromaKeyer",
+      "version": "2.8.4",
+      "pos": [
+        69,
+        0
+      ],
+      "params": []
+    },
+    {
+      "id": 8,
+      "plugin": "VideoResearchUnit",
+      "model": "Keyer",
+      "version": "2.8.4",
+      "pos": [
+        69,
+        1
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0.7152
+        },
+        {
+          "id": 1,
+          "value": 0.18
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        86,
+        0
+      ],
+      "params": []
+    },
+    {
+      "id": 10,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        117,
+        0
+      ],
+      "params": []
+    },
+    {
+      "id": 11,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        117,
+        1
+      ],
+      "params": []
+    },
+    {
+      "id": 12,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        86,
+        1
+      ],
+      "params": []
+    },
+    {
+      "id": 13,
+      "plugin": "Core",
+      "model": "Notes",
+      "version": "2.6.6",
+      "pos": [
+        149,
+        0
+      ],
+      "params": [],
+      "data": {
+        "text": "SAME BRIGHTNESS\n\nTop left puts a moving grey figure over green. Matrix Mixer and Color Components keep both at the same brightness. Bottom left is a luma Keyer reading that input. Its matte is flat apart from ordinary picture rounding.\n\nTop right uses Chroma Keyer to replace the green with a moving oscillator. Bottom right shows its replacement matte, white where the oscillator comes through. The grey figure stays in the composite."
+      }
+    }
+  ],
+  "cables": [
+    {
+      "id": 1,
+      "outputModuleId": 5,
+      "outputId": 0,
+      "inputModuleId": 9,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 2,
+      "outputModuleId": 7,
+      "outputId": 0,
+      "inputModuleId": 10,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 3,
+      "outputModuleId": 7,
+      "outputId": 1,
+      "inputModuleId": 11,
+      "inputId": 0,
+      "color": "#33a86c"
+    },
+    {
+      "id": 4,
+      "outputModuleId": 8,
+      "outputId": 0,
+      "inputModuleId": 12,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 5,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 2,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 6,
+      "outputModuleId": 1,
+      "outputId": 1,
+      "inputModuleId": 2,
+      "inputId": 1,
+      "color": "#33a86c"
+    },
+    {
+      "id": 7,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 3,
+      "inputId": 4,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 8,
+      "outputModuleId": 2,
+      "outputId": 1,
+      "inputModuleId": 3,
+      "inputId": 5,
+      "color": "#33a86c"
+    },
+    {
+      "id": 9,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 4,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 10,
+      "outputModuleId": 4,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 1,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 11,
+      "outputModuleId": 4,
+      "outputId": 1,
+      "inputModuleId": 5,
+      "inputId": 2,
+      "color": "#33a86c"
+    },
+    {
+      "id": 12,
+      "outputModuleId": 4,
+      "outputId": 2,
+      "inputModuleId": 5,
+      "inputId": 3,
+      "color": "#e64a35"
+    },
+    {
+      "id": 13,
+      "outputModuleId": 5,
+      "outputId": 0,
+      "inputModuleId": 7,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 14,
+      "outputModuleId": 5,
+      "outputId": 0,
+      "inputModuleId": 8,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 15,
+      "outputModuleId": 6,
+      "outputId": 0,
+      "inputModuleId": 7,
+      "inputId": 1,
+      "color": "#3d84c4"
+    }
+  ]
+}

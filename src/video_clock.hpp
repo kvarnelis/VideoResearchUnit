@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 // The video clock: one place that says where a Rack audio sample falls in video time.
 // See docs/architecture.md, "Video clock".
@@ -54,7 +55,7 @@ struct VideoTime {
 	bool visible = true;     // false in the flyback
 };
 
-// Rounding slack, in samples: frames this close to a field or line start count as being on it.
+// Rounding slack for fractional-frame calculations and for detecting ambiguous sample boundaries.
 constexpr double kSnap = 1e-7;
 
 class Clock {
@@ -86,22 +87,22 @@ public:
 	// Audio frame (fractional) to video time.
 	VideoTime fromFrame(double frame) const {
 		VideoTime t;
-		double n = std::floor(frame / samplesField);
-		double inField = frame - n * samplesField;  // in [0, samplesField) up to rounding
-		if (inField < 0.0) {
-			n -= 1.0;
-			inField += samplesField;
+		const FieldPosition position = locateField(frame);
+		t.field = static_cast<int64_t>(position.field);
+		t.fieldPhase = position.samples / samplesField;
+		const double lineF = position.samples / samplesLine;
+		double whole = std::floor(lineF);
+		const double nearest = std::round(lineF);
+		if (std::abs(lineF - nearest) * samplesLine <= frameSlack(frame) + kSnap * samplesLine) {
+			if (hasExactTiming(frame)) {
+				const double sinceLine = samplesSince(frame, t.field, 4 * static_cast<int>(nearest));
+				t.line = static_cast<int>(nearest) - (sinceLine < 0.0);
+				t.linePhase = std::clamp(sinceLine / samplesLine + (sinceLine < 0.0), 0.0, 1.0);
+				t.visible = t.line < lines;
+				return t;
+			}
+			whole = std::floor(lineF + kSnap);
 		}
-		// A frame that is a field start in exact arithmetic (frame 4004 is field 5 at 48 kHz) can land a rounding
-		// error short of it in doubles. Treat anything within kSnap of the next start as that start.
-		if (inField >= samplesField - kSnap) {
-			n += 1.0;
-			inField = std::max(0.0, inField - samplesField);
-		}
-		t.field = static_cast<int64_t>(n);
-		t.fieldPhase = inField / samplesField;
-		const double lineF = inField / samplesLine;
-		double whole = std::floor(lineF + kSnap);
 		t.line = static_cast<int>(std::min(whole, std::ceil(linesInField) - 1.0));
 		t.linePhase = std::clamp(lineF - static_cast<double>(t.line), 0.0, 1.0);
 		t.visible = t.line < lines;
@@ -121,12 +122,67 @@ public:
 	double fieldStartFrame(int64_t field) const { return static_cast<double>(field) * samplesField; }
 	// The field a whole frame belongs to.
 	int64_t fieldOfFrame(int64_t frame) const {
-		return static_cast<int64_t>(std::floor(static_cast<double>(frame) / samplesField));
+		return static_cast<int64_t>(locateField(static_cast<double>(frame)).field);
 	}
 	// Scan time in seconds from the start of a field to a position in samples, and back.
 	double secondsToSamples(double seconds) const { return seconds * rate; }
 
+	// Resolve a sampled pulse end exactly when its floating-point comparison is ambiguous.
+	// The end is either a whole number of quarter-lines from the field top, or 1 ms after a line start.
+	bool beforePulseEnd(double frame, int64_t field, double sinceStart, double width,
+		int endQuarterLine, bool oneMillisecond) const {
+		if (std::abs(sinceStart - width) <= frameSlack(frame) && hasExactTiming(frame)) {
+			return samplesSince(frame, field, endQuarterLine, oneMillisecond) < 0.0;
+		}
+		return sinceStart < width;
+	}
+
 private:
+	struct FieldPosition {
+		double field;
+		double samples;
+	};
+
+	static double frameSlack(double frame) {
+		return kSnap + std::abs(frame) * (4.0 * std::numeric_limits<double>::epsilon());
+	}
+
+	bool hasExactTiming(double frame) const {
+		return frame == std::trunc(frame) && std::abs(frame) < 0x1p53 && rate == std::trunc(rate) && rate < 0x1p31;
+	}
+
+	double samplesSince(double frame, int64_t field, int quarterLine, bool oneMillisecond = false) const {
+		// One quarter-line lasts 1001 * SLOW / 63,000,000 seconds. Compare in those integer
+		// units to distinguish true ties from nearby fractional boundaries, even after days.
+		constexpr int64_t unitsPerSecond = 63000000;
+		const __int128 quarterLines = static_cast<__int128>(field) * (4LL * lines + 90) + quarterLine;
+		const __int128 elapsed = static_cast<__int128>(static_cast<int64_t>(frame)) * unitsPerSecond;
+		const __int128 boundary = (quarterLines * 1001 * slowK + (oneMillisecond ? unitsPerSecond / 1000 : 0))
+			* static_cast<int64_t>(rate);
+		return static_cast<double>(elapsed - boundary) / unitsPerSecond;
+	}
+
+	FieldPosition locateField(double frame) const {
+		const double quotient = frame / samplesField;
+		const double nearest = std::round(quotient);
+		if (std::abs(frame - nearest * samplesField) <= frameSlack(frame)) {
+			if (hasExactTiming(frame)) {
+				const double since = samplesSince(frame, static_cast<int64_t>(nearest), 0);
+				return since < 0.0 ? FieldPosition{nearest - 1.0, samplesField + since} : FieldPosition{nearest, since};
+			}
+		}
+		double n = std::floor(quotient);
+		double inField = frame - n * samplesField;
+		if (inField < 0.0) {
+			n -= 1.0;
+			inField += samplesField;
+		}
+		if (inField >= samplesField - kSnap) {
+			return {n + 1.0, 0.0};
+		}
+		return {n, inField};
+	}
+
 	double rate;
 	int lines;
 	int slowK = 1;

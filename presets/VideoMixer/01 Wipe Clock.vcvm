@@ -1,7 +1,7 @@
 {
   "plugin": "VideoResearchUnit",
   "model": "VideoMixer",
-  "version": "2.8.3",
+  "version": "2.9.0",
   "params": [
     {"id": 0, "value": 0.0},
     {"id": 1, "value": 0.25},
@@ -26,7 +26,13 @@
     {"id": 20, "value": 0.0},
     {"id": 21, "value": 0.33},
     {"id": 22, "value": 1.0},
-    {"id": 23, "value": 0.0}
+    {"id": 23, "value": 0.0},
+    {"id": 24, "value": 0.0},
+    {"id": 25, "value": 1.0},
+    {"id": 26, "value": 1.0},
+    {"id": 27, "value": 1.0},
+    {"id": 28, "value": 1.0},
+    {"id": 29, "value": 0.0}
   ],
   "data": {}
 }

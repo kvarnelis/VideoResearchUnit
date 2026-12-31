@@ -132,25 +132,31 @@ void PreviewVideoEngine::renderOscillator(int width, int height, const VideoPara
 	const float frequency = std::max(0.05f, params.frequency);
 	const float feedback = clamp01(params.feedback);
 	const float shape = clamp01(params.shape);
-	const float angle = params.phase * 0.19f;
+	constexpr double pi = 3.14159265358979323846;
+	const double phase = std::isfinite(params.phase) ? params.phase : 0.0;
+	const double angle = std::fmod(phase * 0.19, 2.0 * pi);
+	const double carrierPhase = std::fmod(phase, 2.0);
+	const double foldPhase = std::fmod(phase * 0.071, 1.0);
+	const double ringPhase = std::fmod(phase * 0.4, 2.0);
 	const float* const fm = activeFm;
 	const float fmAmount = activeFmAmount;
-	const float ca = std::cos(angle);
-	const float sa = std::sin(angle);
+	const double ca = std::cos(angle);
+	const double sa = std::sin(angle);
 
 	for (int y = begin; y < end; ++y) {
 		const float ny = (static_cast<float>(y) / static_cast<float>(std::max(height - 1, 1))) * 2.f - 1.f;
 		for (int x = 0; x < width; ++x) {
 			const float nx = (static_cast<float>(x) / static_cast<float>(std::max(width - 1, 1))) * 2.f - 1.f;
-			const float u = nx * ca - ny * sa;
-			const float v = nx * sa + ny * ca;
+			const double u = nx * ca - ny * sa;
+			const double v = nx * sa + ny * ca;
 			const float radial = std::sqrt(nx * nx + ny * ny);
 
 			// FM IN: the picture offsets the carrier's phase, up to one cycle either way at full amount.
 			const float fmOffset = fm != nullptr ? fmAmount * 4.f * (fm[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] - 0.5f) : 0.f;
-			const float carrier = fm != nullptr ? std::sin((u * frequency + params.phase + fmOffset) * kPi) : std::sin((u * frequency + params.phase) * kPi);
-			const float folded = std::abs(fract(v * frequency * 0.5f + params.phase * 0.071f) * 2.f - 1.f);
-			const float rings = std::sin((radial * frequency * 2.6f - params.phase * 0.4f) * kPi);
+			const float carrier = std::sin((u * frequency + carrierPhase + fmOffset) * pi);
+			const double fold = v * frequency * 0.5 + foldPhase;
+			const float folded = std::abs((fold - std::floor(fold)) * 2.0 - 1.0);
+			const float rings = std::sin((radial * frequency * 2.6 - ringPhase) * pi);
 			const float mixed = carrier * (1.f - shape) + (1.f - folded * 2.f) * shape + rings * 0.25f;
 			const float luma = smoothstep(-0.75f, 0.85f, mixed);
 
@@ -393,14 +399,17 @@ void PreviewVideoEngine::renderPair(int width, int height, const VideoParams& pa
 	const double cyclesB = std::clamp(static_cast<double>(params.cyclesB), kPairMinCycles, kPairMaxCycles);
 	const double cplA = PairClock::cyclesPerLine(cyclesA, params.barsA);
 	const double cplB = PairClock::cyclesPerLine(cyclesB, params.barsB);
-	const double stepB = cplB / width;  // B's phase across one pixel (A's also takes the bend)
+	// ROWS cannot resolve less than one scanline, or less than one output row in a small preview.
+	const double rowFootprint = 1.0 / std::min(height, kPairLines);
+	const double stepA = params.barsA ? 0.0 : cyclesA * rowFootprint;
+	const double stepB = params.barsB ? cplB / width : cyclesB * rowFootprint;
 	// Oscillator C joins only when its LEVEL is above zero; at zero none of C's work is done.
 	const float levelC = clamp01(params.levelC);
 	const bool cOn = levelC > 0.f;
 	const float waveC = clamp01(params.waveC);
 	const double cyclesC = std::clamp(static_cast<double>(params.cyclesC), kPairMinCycles, kPairMaxCycles);
 	const double cplC = PairClock::cyclesPerLine(cyclesC, params.barsC);
-	const double stepC = cplC / width;
+	const double stepC = params.barsC ? cplC / width : cyclesC * rowFootprint;
 
 	// Phase at the start of every scanline, for one oscillator. Locked bars begin every line at zero; locked
 	// rows run on down the field; a free oscillator starts from the phase latched at the top of the field,
@@ -419,9 +428,24 @@ void PreviewVideoEngine::renderPair(int width, int height, const VideoParams& pa
 		const double w = v - std::floor(v);
 		return w >= 0.5 ? w - 1.0 : w;
 	};
+	// Match scan CV and oscillator phase/parity to the same complete field. At a
+	// boundary the ring may need a couple more samples to finish the previous field.
+	bool scanned = params.scanInputs && params.signalSlotId > 0 &&
+		signalRingReadField(params.signalSlotId, scanSignal, kPairLines, false) && scanSignal.valid();
+	PairFieldLatch latch {params.currentField, params.latchedA, params.latchedB, params.latchedC, params.fieldOdd};
+	if (scanned && params.currentField >= 0 && scanSignal.field != latch.field) {
+		scanned = false;
+		for (const auto& previous : params.previousFields) {
+			if (previous.field == scanSignal.field) {
+				latch = previous;
+				scanned = true;
+				break;
+			}
+		}
+	}
 	auto fillLineStarts = [&](double* starts, float lock, bool bars, double cpl, double latched) {
 		const double hold = std::clamp(static_cast<double>(lock), 0.0, 1.0);
-		const double half = bars && params.fieldOdd ? 0.5 : 0.0;
+		const double half = bars && latch.odd ? 0.5 : 0.0;
 		if (hold >= 1.0) {
 			for (int line = 0; line < kPairLines; ++line) {
 				starts[line] = bars ? 0.0 : PairClock::wrap(cpl * line);
@@ -451,16 +475,12 @@ void PreviewVideoEngine::renderPair(int width, int height, const VideoParams& pa
 	std::array<double, kPairLines> startsA {};
 	std::array<double, kPairLines> startsB {};
 	std::array<double, kPairLines> startsC {};
-	fillLineStarts(startsA.data(), params.lockA, params.barsA, cplA, params.latchedA);
-	fillLineStarts(startsB.data(), params.lockB, params.barsB, cplB, params.latchedB);
+	fillLineStarts(startsA.data(), params.lockA, params.barsA, cplA, latch.a);
+	fillLineStarts(startsB.data(), params.lockB, params.barsB, cplB, latch.b);
 	if (cOn) {
-		fillLineStarts(startsC.data(), params.lockC, params.barsC, cplC, params.latchedC);
+		fillLineStarts(startsC.data(), params.lockC, params.barsC, cplC, latch.c);
 	}
 
-	// Scan-time inputs: IN A and IN B push the bars of A and B sideways, and the BEND CV adds to BEND, each
-	// read at the pixel's own scan time. With nothing patched `scanInputs` is false and none of this runs.
-	const bool scanned = params.scanInputs && params.signalSlotId > 0 &&
-		signalRingReadField(params.signalSlotId, scanSignal, kPairLines) && scanSignal.valid();
 	const float lineSeconds = static_cast<float>(vclock::Clock(48000.0, kPairLines).lineSeconds());
 	auto scanValue = [&](int channel, float t) {
 		const float v = scanSignal.valueAtScanTime(channel, t);
@@ -535,7 +555,7 @@ void PreviewVideoEngine::renderPair(int width, int height, const VideoParams& pa
 					phaseA += fmColumn[static_cast<size_t>(x)];
 				}
 			}
-			const float a = oscillator(phaseA, waveA, std::abs(phaseA - phaseBefore));
+			const float a = oscillator(phaseA, waveA, std::max(stepA, std::abs(phaseA - phaseBefore)));
 			phaseBefore = phaseA;
 
 			float level = a;

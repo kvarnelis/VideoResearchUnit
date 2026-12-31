@@ -5,6 +5,10 @@
 #include <atomic>
 #include <cmath>
 
+struct LineFieldCountQuantity : ParamQuantity {
+	float getDisplayValue() override { return std::floor(ParamQuantity::getDisplayValue()); }
+};
+
 struct LineField : Module {
 	enum ParamId {
 		DEPTH_PARAM,
@@ -36,8 +40,9 @@ struct LineField : Module {
 		LIGHTS_LEN
 	};
 
-	std::atomic<int> sourceBus {1};
-	std::atomic<bool> hasSignal {false};
+	std::atomic<bool> rigidZRotation {false};
+	std::atomic<bool> invertHeightOnly {false};
+	std::atomic<bool> scaledStrokes {false};
 	VideoBusOwner videoBus;
 
 	LineField() {
@@ -45,24 +50,32 @@ struct LineField : Module {
 		configParam(DEPTH_PARAM, 0.f, 1.f, 0.55f, "Depth");
 		configParam(X_TILT_PARAM, -1.f, 1.f, 0.28f, "X tilt");
 		configParam(Y_TILT_PARAM, -1.f, 1.f, 0.f, "Y tilt");
-		configParam(Z_SPIN_PARAM, -1.f, 1.f, 0.f, "Z spin");
+		configParam(Z_SPIN_PARAM, -1.f, 1.f, 0.f, "Z rotation angle", "°", 0.f, 180.f)->description =
+			"Sets the angle around the center of the picture. Modulate the Z SPIN jack for motion.";
 		configParam(PERSPECTIVE_PARAM, 0.f, 1.f, 0.35f, "Perspective");
-		configParam(LINES_PARAM, 0.f, 1.f, 0.55f, "Line density");
+		configParam<LineFieldCountQuantity>(LINES_PARAM, 0.f, 1.f, 0.55f, "Line count", " lines", 0.f, 56.f, 8.f)->description =
+			"Shows the knob setting before CV and the raster height limit.";
 		configParam(GAIN_PARAM, 0.f, 2.f, 1.15f, "Line gain");
-		configParam(MIX_PARAM, 0.f, 1.f, 1.f, "Mix");
-		configSwitch(INVERT_PARAM, 0.f, 1.f, 0.f, "Invert height", {"Off", "On"});
+		configParam(MIX_PARAM, 0.f, 1.f, 1.f, "Original to line field mix", "%", 0.f, 100.f)->description =
+			"0% passes the source through and 100% shows only the line field.";
+		configSwitch(INVERT_PARAM, 0.f, 1.f, 0.f, "Invert Z (and shading in legacy mode)", {"Off", "On"})->description =
+			"Reverses height and shading by default. Enable Invert height only from the module menu to preserve shading.";
 		configInput(VIDEO_BUS_INPUT, "Video bus token");
-		configInput(DEPTH_INPUT, "Depth CV");
-		configInput(X_TILT_INPUT, "X tilt CV");
-		configInput(Y_TILT_INPUT, "Y tilt CV");
-		configInput(Z_SPIN_INPUT, "Z spin CV");
-		configInput(LINES_INPUT, "Line density CV");
+		configInput(DEPTH_INPUT, "Depth CV (adds 0.1 per volt)");
+		configInput(X_TILT_INPUT, "X tilt CV (adds 0.1 per volt)");
+		configInput(Y_TILT_INPUT, "Y tilt CV (adds 0.1 per volt)");
+		configInput(Z_SPIN_INPUT, "Z spin CV (adds 0.1 per volt)");
+		configInput(LINES_INPUT, "Line density CV (adds 0.1 per volt)");
 		configOutput(VIDEO_BUS_OUTPUT, "Video bus token");
+		configLight(SIGNAL_LIGHT, "Source active and output bus allocated");
 	}
 
 	void process(const ProcessArgs& args) override {
-		const int inputBusId = inputs[VIDEO_BUS_INPUT].isConnected() ? videoBusIdFromVoltage(inputs[VIDEO_BUS_INPUT].getVoltage()) : 1;
-		const bool active = videoBusIsActive(inputBusId);
+		const bool hasCable = inputs[VIDEO_BUS_INPUT].isConnected();
+		const int inputBusId = hasCable ? videoBusIdFromVoltage(inputs[VIDEO_BUS_INPUT].getVoltage()) : 1;
+		const int outputBusId = videoBus.id();
+		const bool active = outputBusId > 0 && inputBusId != outputBusId && videoBusIsActive(inputBusId);
+		const bool selfPatch = hasCable && outputBusId > 0 && inputBusId == outputBusId;
 
 		LineFieldParams lineField;
 		lineField.depth = clamp(params[DEPTH_PARAM].getValue() + inputs[DEPTH_INPUT].getVoltage() * 0.1f, 0.f, 1.f);
@@ -75,12 +88,15 @@ struct LineField : Module {
 		lineField.mix = clamp(params[MIX_PARAM].getValue(), 0.f, 1.f);
 		lineField.invert = params[INVERT_PARAM].getValue() > 0.5f;
 
-		sourceBus.store(inputBusId, std::memory_order_relaxed);
-		hasSignal.store(active, std::memory_order_relaxed);
+		lineField.rigidZRotation = rigidZRotation.load(std::memory_order_relaxed);
+		lineField.invertHeightOnly = invertHeightOnly.load(std::memory_order_relaxed);
+		lineField.scaledStrokes = scaledStrokes.load(std::memory_order_relaxed);
 
-		const int outputBusId = videoBus.id();
-		if (active && inputBusId != outputBusId) {
+		if (active || selfPatch) {
 			videoBusPublishLineField(outputBusId, inputBusId, lineField);
+		}
+		else if (hasCable && inputBusId > 0) {
+			videoBusPublishWaitingProcessor(outputBusId, inputBusId);
 		}
 		else {
 			videoBusClear(outputBusId);
@@ -93,11 +109,17 @@ struct LineField : Module {
 	json_t* dataToJson() override {
 		json_t* rootJ = json_object();
 		saveVideoBusId(rootJ, videoBus);
+		json_object_set_new(rootJ, "rigidZRotation", json_boolean(rigidZRotation.load(std::memory_order_relaxed)));
+		json_object_set_new(rootJ, "invertHeightOnly", json_boolean(invertHeightOnly.load(std::memory_order_relaxed)));
+		json_object_set_new(rootJ, "scaledStrokes", json_boolean(scaledStrokes.load(std::memory_order_relaxed)));
 		return rootJ;
 	}
 
 	void dataFromJson(json_t* rootJ) override {
 		loadVideoBusId(rootJ, videoBus, "outputBusVoltage");
+		rigidZRotation.store(json_is_true(json_object_get(rootJ, "rigidZRotation")), std::memory_order_relaxed);
+		invertHeightOnly.store(json_is_true(json_object_get(rootJ, "invertHeightOnly")), std::memory_order_relaxed);
+		scaledStrokes.store(json_is_true(json_object_get(rootJ, "scaledStrokes")), std::memory_order_relaxed);
 	}
 };
 
@@ -148,6 +170,21 @@ struct LineFieldWidget : ModuleWidget {
 		addPlatedOutput<PJ301MPort>(this, Vec(W * 0.5f, 114), "BUS", module, LineField::VIDEO_BUS_OUTPUT);
 		addJackLabel(this, Vec(W * 0.5f + GRID_MM, 114), "SIG");
 		addChild(createLightCentered<MediumLight<GreenLight>>(mm2px(Vec(W * 0.5f + GRID_MM, 114)), module, LineField::SIGNAL_LIGHT));
+	}
+
+	void appendContextMenu(Menu* menu) override {
+		auto* lineField = static_cast<LineField*>(module);
+		if (!lineField) return;
+		menu->addChild(new MenuSeparator);
+		auto addOption = [menu](const char* label, std::atomic<bool>& flag) {
+			auto* setting = &flag;
+			menu->addChild(createBoolMenuItem(label, "",
+				[setting] { return setting->load(std::memory_order_relaxed); },
+				[setting](bool enabled) { setting->store(enabled, std::memory_order_relaxed); }));
+		};
+		addOption("Rigid Z rotation", lineField->rigidZRotation);
+		addOption("Invert height only", lineField->invertHeightOnly);
+		addOption("Resolution-scaled strokes", lineField->scaledStrokes);
 	}
 };
 

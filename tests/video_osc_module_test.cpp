@@ -57,6 +57,193 @@ int main() {
 	};
 
 
+	// A saved phase where the old float accumulator stopped must move, survive a
+	// JSON round trip, and continue across the old 1024-cycle reset.
+	for (double start : {256.0, 1023.997}) {
+		V m;
+		json_t* state = json_pack("{s:f}", "phase", start);
+		m.dataFromJson(state);
+		json_decref(state);
+		for (int i = 0; i < 48000; ++i) {
+			args.frame = i;
+			m.process(args);
+		}
+		VideoParams phaseState;
+		check(m.readPublished(phaseState) && std::abs(phaseState.phase - start - 0.4) < 1e-6,
+			"plain oscillator advances 0.4 cycles per second through the old freeze and wrap points");
+		state = m.dataToJson();
+		V restored;
+		restored.dataFromJson(state);
+		check(restored.phase == phaseState.phase, "saved phase keeps its runtime precision");
+		json_decref(state);
+	}
+	{
+		V m;
+		m.params[VideoOsc::FEEDBACK_PARAM].setValue(0.f);
+		m.phase = 1023.999;
+		VideoParams before = published(m);
+		for (int i = 0; i < 240; ++i) m.process(args);
+		VideoParams after = published(m);
+		PreviewVideoEngine engine;
+		const std::vector<unsigned char> a = engine.render(64, 48, before);
+		const auto& b = engine.render(64, 48, after);
+		int total = 0;
+		for (size_t i = 0; i < a.size(); ++i) total += std::abs(a[i] - b[i]);
+		check(after.phase > 1024.0 && total < static_cast<int>(a.size()), "plain picture is continuous across the old phase wrap");
+	}
+
+	{
+		V m;
+		json_t* state = json_pack("{s:f}", "phase", 1e300);
+		m.dataFromJson(state);
+		json_decref(state);
+		check(std::abs(published(m).phase - 0.4 / 48000.0) < 1e-9, "unusable phase data recovers to a moving oscillator");
+	}
+	args.frame = 0;
+
+	{
+		std::array<int, kSignalRingSlotCount> slots;
+		for (int& slot : slots) slot = signalRingAllocate();
+		V m;
+		check(m.signalSlotId == 0, "an oscillator starts without capture if all slots are occupied");
+		signalRingRelease(slots.back());
+		slots.back() = 0;
+		for (int i = 0; i < 48000; ++i) {
+			args.frame = i;
+			m.process(args);
+		}
+		check(m.signalSlotId > 0, "an oscillator recovers capture after a slot is released");
+		for (int slot : slots) signalRingRelease(slot);
+	}
+	args.frame = 0;
+
+	// Apply the parameter and data payloads of each factory preset.
+	{
+		const char* names[] = {"00 Oscillator", "01 SMPTE 75 Percent Bars", "02 EBU 75 Percent Bars",
+			"03 EBU 100 Percent Bars", "04 Grayscale Ramp", "05 Grid", "06 Bars and Rows", "07 Snow",
+			"08 Bent Stripes", "09 Three Wave Weave"};
+		for (const char* name : names) {
+			const int first = videoBusAllocate();
+			V m;
+			const int bus = m.videoBus.id();
+			videoBusRelease(first);
+			const std::string path = std::string("presets/VideoOsc/") + name + ".vcvm";
+			json_t* preset = json_load_file(path.c_str(), 0, nullptr);
+			check(preset != nullptr, "read factory preset");
+			if (!preset) continue;
+			for (auto& param : m.params) param.setValue(-123.f);
+			m.paramsFromJson(json_object_get(preset, "params"));
+			if (auto* data = json_object_get(preset, "data")) m.dataFromJson(data);
+			bool allSet = true;
+			for (auto& param : m.params) allSet = allSet && param.getValue() != -123.f;
+			check(allSet, "factory preset sets all params");
+			check(m.videoBus.id() == bus, "factory preset preserves the assigned output bus");
+			json_decref(preset);
+		}
+		V legacy;
+		json_t* data = json_pack("{s:f,s:f}", "phase", 256.25, "busVoltage", 2.0);
+		legacy.dataFromJson(data);
+		check(legacy.videoBus.id() == 2 && legacy.phase == 256.25, "legacy saved patches still restore routing and phase");
+		json_decref(data);
+	}
+
+	// Isolate each oscillator and measure high-frequency ROWS at preview, field,
+	// and display height. All three should fade to a spatially constant midpoint.
+	{
+		for (int osc = 0; osc < 3; ++osc) {
+			for (int height : {84, 240, 480}) {
+				const float cycles = height == 84 ? 64.f : (height == 240 ? 128.f : 256.f);
+				VideoParams p;
+				p.pattern = VideoOsc::kBarsAndRows;
+				p.barsA = p.barsB = p.barsC = false;
+				p.mix = osc == 1 ? 1 : 0;
+				p.spread = 0;
+				p.shape = 0;
+				p.cyclesA = osc == 1 ? 256.f : cycles;
+				p.cyclesB = cycles;
+				p.cyclesC = cycles;
+				p.levelC = osc == 2 ? 1.f : 0.f;
+				VideoBusOwner source;
+				videoBusPublish(source.id(), p);
+				VideoGraphRenderer r;
+				const auto& pixels = r.renderBus(source.id(), 16, height);
+				bool flat = !pixels.empty();
+				for (size_t i = 4; i < pixels.size(); ++i) flat = flat && pixels[i] == pixels[i % 4];
+				check(flat, "ROWS fades for every oscillator when the vertical sampling would alias");
+			}
+		}
+	}
+
+	// Compare the real render with an explicit reference for the field returned
+	// by the signal ring, including the brief boundary interpolation gap.
+	{
+		V m;
+		m.params[VideoOsc::PATTERN_PARAM].setValue(VideoOsc::kBarsAndRows);
+		m.params[VideoOsc::FEEDBACK_PARAM].setValue(0.f);
+		m.params[VideoOsc::FREQUENCY_PARAM].setValue(knobFor(4.5));
+		m.params[VideoOsc::FREQ_C_PARAM].setValue(knobFor(4.5));
+		m.params[VideoOsc::FREQ_B_PARAM].setValue(knobFor(4.5));
+		m.params[VideoOsc::LEVEL_C_PARAM].setValue(1.f);
+		m.params[VideoOsc::LOCK_A_PARAM].setValue(0.f);
+		m.params[VideoOsc::LOCK_B_PARAM].setValue(0.f);
+		m.params[VideoOsc::LOCK_C_PARAM].setValue(0.f);
+		m.params[VideoOsc::RANGE_A_PARAM].setValue(0.f);
+		m.params[VideoOsc::RANGE_B_PARAM].setValue(1.f);
+		for (int jack : {VideoOsc::IN_A_INPUT, VideoOsc::IN_B_INPUT, VideoOsc::IN_C_INPUT, VideoOsc::BEND_INPUT})
+			m.inputs[jack].channels = 1;
+		for (int i = 0; i <= 4004; ++i) {
+			args.frame = i;
+			for (int jack : {VideoOsc::IN_A_INPUT, VideoOsc::IN_B_INPUT, VideoOsc::IN_C_INPUT, VideoOsc::BEND_INPUT})
+				m.inputs[jack].setVoltage((i % 800) * 0.003f);
+			m.process(args);
+			if (i != 1199 && i != 4004 && i != 1999) continue;
+			VideoParams p;
+			SignalWindow window;
+			check(m.readPublished(p) && signalRingReadField(m.signalSlotId, window, kPairLines), "scan input has a complete field");
+			const auto& latch = p.previousFields[i == 4004 ? 1 : 0];
+			check(latch.field == window.field, "retained latch matches the complete field even at the boundary");
+			p.latchedA = latch.a;
+			p.latchedB = latch.b;
+			p.latchedC = latch.c;
+			p.fieldOdd = latch.odd;
+			p.currentField = window.field;
+			VideoBusOwner reference;
+			videoBusPublish(reference.id(), p);
+			VideoGraphRenderer expected, actual;
+			check(actual.renderBus(m.videoBus.id(), 128, 84) == expected.renderBus(reference.id(), 128, 84),
+				"scan CV, oscillator phases and interlace parity render from one field");
+			p.currentField = window.field + 3;
+			p.previousFields = {};
+			videoBusPublish(reference.id(), p);
+			VideoGraphRenderer fallback, dry;
+			const auto& missing = fallback.renderBus(reference.id(), 128, 84);
+			p.scanInputs = false;
+			videoBusPublish(reference.id(), p);
+			check(missing == dry.renderBus(reference.id(), 128, 84), "missing latch falls back to a picture without scan CV");
+		}
+	}
+	args.frame = 0;
+
+	{
+		constexpr double pi = 3.14159265358979323846;
+		constexpr double step = 9000.0 / 48000.0;
+		constexpr int samples = 4800;
+		oscaudio::Edges edges;
+		double real = 0.0, imag = 0.0;
+		for (int i = 0; i < samples; ++i) {
+			const double v = oscaudio::sample(edges, step * i, step, 0.66f);
+			const double angle = 2.0 * pi * i * 21000.0 / 48000.0;
+			real += v * std::cos(angle);
+			imag += v * std::sin(angle);
+		}
+		check(2.0 * std::hypot(real, imag) / samples < 0.45, "near-ramp SOUND suppresses the folded third harmonic");
+		const double phase = 0.995;
+		const float raw = (pairWaveValue(phase, 0.66f, 1e-9) - 0.5f) * 10.f;
+		check(std::abs(oscaudio::sample(edges, phase, 15.0 / 48000.0, 0.66f) - raw) < 1e-6f,
+			"near-ramp SOUND retains its resolved low-frequency fall");
+	}
+
+
 	// The panel preview must resolve the same FM source as the output bus.
 	{
 		V m;

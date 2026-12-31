@@ -359,7 +359,8 @@ static void threadStress() {
 			rig.nextTick();
 			// Module stores come and go while the renderer may be reading them.
 			const int ring = frameRingAllocateSlot();
-			const int freeze = freezeFrameAllocateSlot();
+			FreezeFrameParams ff;
+			const int freeze = freezeFrameAllocateSlot(ff.freezeGeneration);
 			const int scope = signalRingAllocate();
 			const int ext = videoExternalFrameAllocate();
 			signalRingSetSampleRate(scope, 48000.f);
@@ -368,7 +369,6 @@ static void threadStress() {
 			fb.frameCounter = n;
 			fb.gain = 0.6f;
 			videoBusPublishFeedback(10, 1, fb);
-			FreezeFrameParams ff;
 			ff.freezeSlotId = freeze;
 			ff.captureCounter = n;
 			ff.hold = 0.5f;

@@ -97,13 +97,14 @@ struct VideoOsc : Module {
 		}
 	};
 
-	float phase = 0.f;
+	double phase = 0.0;
 	PairClock pairClock;
 	oscaudio::Edges edgesA;
 	oscaudio::Edges edgesB;
 	oscaudio::Edges edgesC;
 	VideoBusOwner videoBus;
 	int signalSlotId = 0;
+	int sinceSlotRetry = 0;
 
 	VideoOsc() {
 		signalSlotId = signalRingAllocate();
@@ -165,8 +166,12 @@ struct VideoOsc : Module {
 		configOutput(AUDIO_A_OUTPUT, "Sound (A)");
 		configOutput(AUDIO_B_OUTPUT, "Sound (B)");
 		configOutput(AUDIO_C_OUTPUT, "Sound (C)");
+		configLight(FRAME_LIGHT, "Oscillator phase")->description = "Pulses with the plain Oscillator pattern's phase, even when another pattern is selected.";
 
 		paramQuantities[PATTERN_PARAM]->description = "Click to advance one pattern, or drag up or down to browse. Oscillator uses FREQ A and WAVE A for its picture. Select Bars and Rows for all three oscillator rows and turn up LEVEL to bring in C. Snow responds to FB. The fixed cards respond to the output colour controls.";
+		paramQuantities[FEEDBACK_PARAM]->description = "Mixes the previous picture into Oscillator, Bars and Rows, and Snow. Brightness, contrast and saturation affect the picture again on each pass. The fixed cards ignore feedback.";
+		inputInfos[FREQUENCY_INPUT]->description = "Adds 0.4 frequency units per volt in the plain Oscillator picture. Bars and Rows and SOUND A use 0.4 octave per volt.";
+		inputInfos[FREQ_B_INPUT]->description = "Adds 0.4 octave per volt to oscillator B's frequency.";
 		paramQuantities[BEND_PARAM]->description = "In Bars and Rows, B moves A by this many cycles. Try A on BARS and B on ROWS. B still bends A with MIX set to A.";
 		paramQuantities[SPREAD_PARAM]->description = "In Bars and Rows, separates the hues contributed by the oscillators. Start with MIX on A + B and SAT above zero.";
 		paramQuantities[LOCK_A_PARAM]->description = "How firmly oscillator A is held to the television scan. All the way up, its pattern stands still at any frequency. All the way down, it runs free: bars lean and travel, rows roll. In between, each line pulls it part of the way back into step: near a whole number of cycles the pattern catches and stands, further off it tears into slanted bands and slips.";
@@ -180,9 +185,9 @@ struct VideoOsc : Module {
 		outputInfos[AUDIO_A_OUTPUT]->description = soundDescription("A");
 		outputInfos[AUDIO_B_OUTPUT]->description = soundDescription("B");
 		outputInfos[AUDIO_C_OUTPUT]->description = soundDescription("C");
-		paramQuantities[LEVEL_C_PARAM]->description = "How much of oscillator C joins the picture, in Bars and Rows. 0 leaves the picture exactly as A and B draw it. Turned up, C is combined the way MIX combines A and B: on A it fades from A to C, on A + B it averages all three, on A - B it takes C away as well, on A x B it multiplies C in. SPREAD puts C's colour two steps round the colour wheel from A's. C's sound output is always on, whatever this knob says.";
+		paramQuantities[LEVEL_C_PARAM]->description = "How much of oscillator C joins the picture, in Bars and Rows. 0 leaves the picture exactly as A and B draw it. Turned up, C is combined the way MIX combines A and B: on A it fades from A to C, on A + B it averages all three, on A - B it takes C away as well, on A x B it multiplies C in. SPREAD puts C's colour up to two steps round the colour wheel from A's, weighted by C's share of A + B + C, even with MIX set to A. C's sound output is always on, whatever this knob says.";
 		paramQuantities[LOCK_C_PARAM]->description = "How firmly oscillator C is held to the television scan, as LOCK on A and B. All the way up, its pattern stands still; all the way down it runs free.";
-		inputInfos[FREQ_C_INPUT]->description = "0.4 octave per volt on oscillator C's cycles, added to the knob, as the FREQ jacks of A and B.";
+		inputInfos[FREQ_C_INPUT]->description = "Adds 0.4 octave per volt to oscillator C's frequency.";
 		inputInfos[LOCK_C_INPUT]->description = "10 V is the knob's whole range, added to the knob.";
 		inputInfos[IN_C_INPUT]->description = "Audio or CV that pushes the bars of oscillator C sideways, read at each point of the scan. 5 V moves them one cycle of C.";
 		inputInfos[VOCT_C_INPUT]->description = "One volt per octave on oscillator C's frequency: +1 V doubles the number of cycles, -1 V halves it. Unpatched, nothing changes.";
@@ -194,7 +199,7 @@ struct VideoOsc : Module {
 	// The words on the sound jacks' tooltips: pitch, the BARS and ROWS rates, and what happens out of earshot.
 	static std::string soundDescription(const char* name) {
 		return std::string("Oscillator ") + name + " as sound, at its own frequency: the wave on its WAVE knob, 10 V peak to peak, "
-			"with the edges of a square or ramp band-limited. On ROWS the pitch is the number of cycles times 59.94 Hz, so 100 cycles is about 6 kHz. "
+			"with steep edges band-limited. SOUND runs in every PATTERN. On ROWS the pitch is the number of cycles times 59.94 Hz, so 100 cycles is about 6 kHz. "
 			"On BARS it is the number of cycles times the line rate, 15 734 Hz, so only the lowest settings are heard (a quarter cycle is 3.9 kHz). "
 			"Above half the sample rate the output is silent, not folded down to a lower note: it fades out between 0.4 and 0.5 of the sample rate. "
 			"LOCK, BEND and the scan-time inputs shape the picture only; the sound is the free-running wave.";
@@ -220,9 +225,11 @@ struct VideoOsc : Module {
 		const float brightness = clamp(params[BRIGHTNESS_PARAM].getValue(), 0.f, 2.f);
 		const float contrast = clamp(params[CONTRAST_PARAM].getValue(), 0.f, 2.f);
 
-		phase += frequency * args.sampleTime * 0.1f;
-		if (phase >= 1024.f) {
-			phase -= 1024.f;
+		const double step = static_cast<double>(frequency) * args.sampleTime * 0.1;
+		if (std::isfinite(step) && step > 0.0 && step <= 2.4) {
+			// The picture's rotation, fold and ring use different periods, so a shared
+			// phase reset would jump all three. Double precision leaves years of headroom.
+			phase += step;
 		}
 
 		VideoParams out;
@@ -257,6 +264,10 @@ struct VideoOsc : Module {
 
 		// Scan-time inputs: pushed into the ring once per sample (no allocation, no lock). With none of the
 		// three jacks patched the renderer ignores the ring and draws as it did before they existed.
+		if (signalSlotId == 0 && ++sinceSlotRetry >= std::max(args.sampleRate, 1.f)) {
+			sinceSlotRetry = 0;
+			signalSlotId = signalRingTryAllocate();
+		}
 		signalRingSetSampleRate(signalSlotId, args.sampleRate);
 		float samples[kSignalRingChannels] = {};
 		samples[kVideoOscInA] = clamp(inputs[IN_A_INPUT].getVoltage() * 0.2f, -8.f, 8.f);
@@ -271,6 +282,10 @@ struct VideoOsc : Module {
 		out.latchedB = pairClock.latchedB;
 		out.latchedC = pairClock.latchedC;
 		out.fieldOdd = pairClock.fieldOdd;
+		out.currentField = pairClock.lastField;
+		if (out.scanInputs) {
+			out.previousFields = pairClock.previousFields;
+		}
 		out.snowTick = pairClock.fieldCount;
 
 		// Sound outputs: the free-running phase the scan clock already keeps for each oscillator, at the audio sample.
@@ -300,7 +315,7 @@ struct VideoOsc : Module {
 
 		videoBusPublish(videoBus.id(), out);
 		outputs[VIDEO_BUS_OUTPUT].setVoltage(videoBus.voltage());
-		lights[FRAME_LIGHT].setBrightnessSmooth(std::sin(phase * 6.28318530718f) * 0.5f + 0.5f, args.sampleTime);
+		lights[FRAME_LIGHT].setBrightnessSmooth(static_cast<float>(std::sin(PairClock::wrap(phase) * 6.283185307179586) * 0.5 + 0.5), args.sampleTime);
 	}
 
 	json_t* dataToJson() override {
@@ -312,8 +327,11 @@ struct VideoOsc : Module {
 
 	void dataFromJson(json_t* rootJ) override {
 		json_t* phaseJ = json_object_get(rootJ, "phase");
-		if (phaseJ) {
-			phase = json_number_value(phaseJ);
+		if (json_is_number(phaseJ)) {
+			const double saved = json_number_value(phaseJ);
+			// A malformed value far beyond the module's practical running time could
+			// make increments smaller than one representable step again.
+			phase = std::isfinite(saved) && std::abs(saved) <= 1e8 ? saved : 0.0;
 		}
 
 		loadVideoBusId(rootJ, videoBus, "busVoltage");

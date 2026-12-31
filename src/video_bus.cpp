@@ -53,7 +53,20 @@ constexpr Payload payloadFor(VideoBusNodeType type) {
 	case VideoBusNodeType::Rotator: return {offsetof(VideoBusNode, rotator), sizeof(VideoBusNode::rotator)};
 	case VideoBusNodeType::Shapes: return {offsetof(VideoBusNode, shapes), sizeof(VideoBusNode::shapes)};
 	case VideoBusNodeType::VideoMixer: return {offsetof(VideoBusNode, videoMixer), sizeof(VideoBusNode::videoMixer)};
+	case VideoBusNodeType::LayeredColorizer: return {offsetof(VideoBusNode, layeredColorizer), sizeof(VideoBusNode::layeredColorizer)};
 	case VideoBusNodeType::Raster: return {offsetof(VideoBusNode, raster), sizeof(VideoBusNode::raster)};
+	case VideoBusNodeType::OutputTap: return {offsetof(VideoBusNode, outputTap), sizeof(VideoBusNode::outputTap)};
+	case VideoBusNodeType::CoordinateProcessor: return {offsetof(VideoBusNode, coordinate), sizeof(VideoBusNode::coordinate)};
+	case VideoBusNodeType::VideoArithmetic: return {offsetof(VideoBusNode, arithmetic), sizeof(VideoBusNode::arithmetic)};
+	case VideoBusNodeType::ColorComponents: return {offsetof(VideoBusNode, colorComponents), sizeof(VideoBusNode::colorComponents)};
+	case VideoBusNodeType::MatrixMixer: return {offsetof(VideoBusNode, matrixMixer), sizeof(VideoBusNode::matrixMixer)};
+	case VideoBusNodeType::ChromaKeyer: return {offsetof(VideoBusNode, chromaKeyer), sizeof(VideoBusNode::chromaKeyer)};
+	case VideoBusNodeType::BandSeparator: return {offsetof(VideoBusNode, bandSeparator), sizeof(VideoBusNode::bandSeparator)};
+	case VideoBusNodeType::TextureGenerator: return {offsetof(VideoBusNode, texture), sizeof(VideoBusNode::texture)};
+	case VideoBusNodeType::VideoRouter: return {offsetof(VideoBusNode, router), sizeof(VideoBusNode::router)};
+	case VideoBusNodeType::VideoFilter: return {offsetof(VideoBusNode, filter), sizeof(VideoBusNode::filter)};
+	case VideoBusNodeType::VideoLogic: return {offsetof(VideoBusNode, videoLogic), sizeof(VideoBusNode::videoLogic)};
+	case VideoBusNodeType::WaveformSampler: return {offsetof(VideoBusNode, waveformSampler), sizeof(VideoBusNode::waveformSampler)};
 	case VideoBusNodeType::Empty: return {};
 	}
 	return {};
@@ -65,6 +78,8 @@ constexpr Payload payloadFor(VideoBusNodeType type) {
 struct BusSlot {
 	std::atomic<uint32_t> sequence {0};
 	std::atomic<uint64_t> header {0};
+	std::atomic<uint64_t> incarnation {0};
+	std::atomic<uint64_t> tapOwnerIncarnation {0};
 	std::array<std::atomic<uint64_t>, kPayloadWords> words {};
 	// Cheap "is this bus occupied" flag for the audio thread. Written after each commit.
 	std::atomic<bool> occupied {false};
@@ -79,7 +94,7 @@ bool validBusId(int busId) {
 }
 
 template <VideoBusNodeType Type, typename T>
-void commitNode(int busId, int source, const T& params) {
+void commitNode(int busId, int source, const T& params, uint64_t ownerIncarnation = 0) {
 	if (!validBusId(busId)) return;
 	constexpr Payload payload = payloadFor(Type);
 	static_assert(Type == VideoBusNodeType::Empty || (payload.bytes == sizeof(T) && std::is_trivially_copyable_v<T>));
@@ -93,12 +108,31 @@ void commitNode(int busId, int source, const T& params) {
 	const uint32_t sequence = slot.sequence.load(std::memory_order_relaxed);
 	slot.sequence.store(sequence + 1u, std::memory_order_relaxed);
 	std::atomic_thread_fence(std::memory_order_release);
+	if constexpr (Type == VideoBusNodeType::OutputTap) {
+		const uint64_t lastOwner = slot.tapOwnerIncarnation.load(std::memory_order_relaxed);
+		if (slot.header.load(std::memory_order_relaxed) != tag ||
+			slot.words[0].load(std::memory_order_relaxed) != local[0] || lastOwner != ownerIncarnation) {
+			slot.tapOwnerIncarnation.store(ownerIncarnation, std::memory_order_relaxed);
+			slot.incarnation.fetch_add(1, std::memory_order_release);
+		}
+	}
+	if constexpr (Type == VideoBusNodeType::Empty) {
+		Header previous;
+		const uint64_t previousTag = slot.header.load(std::memory_order_relaxed);
+		std::memcpy(&previous, &previousTag, sizeof(previous));
+		if (previous.type == VideoBusNodeType::OutputTap) slot.incarnation.fetch_add(1, std::memory_order_release);
+	}
 	slot.header.store(tag, std::memory_order_relaxed);
 	for (size_t i = 0; i < local.size(); ++i) {
 		slot.words[i].store(local[i], std::memory_order_relaxed);
 	}
 	slot.sequence.store(sequence + 2u, std::memory_order_release);
 	slot.occupied.store(Type != VideoBusNodeType::Empty, std::memory_order_release);
+}
+
+int markClaimed(int id) {
+	if (validBusId(id)) buses[static_cast<size_t>(id - 1)].incarnation.fetch_add(1, std::memory_order_release);
+	return id;
 }
 
 }
@@ -168,6 +202,7 @@ bool videoBusReadNode(int busId, VideoBusNode& node, bool* contended) {
 		}
 		// A racing tag is still a complete atomic word. It can select only a
 		// bounded layout. Interpret the bytes only after validating the sequence.
+		const auto incarnation = slot.incarnation.load(std::memory_order_acquire);
 		const uint64_t tag = slot.header.load(std::memory_order_relaxed);
 		Header header;
 		std::memcpy(&header, &tag, sizeof(header));
@@ -175,12 +210,17 @@ bool videoBusReadNode(int busId, VideoBusNode& node, bool* contended) {
 		for (size_t i = 0; i < payload.words(); ++i) {
 			local[i] = slot.words[i].load(std::memory_order_relaxed);
 		}
+		const uint64_t ownerIncarnation = header.type == VideoBusNodeType::OutputTap
+			? slot.tapOwnerIncarnation.load(std::memory_order_relaxed) : 0;
 		std::atomic_thread_fence(std::memory_order_acquire);
-		if (slot.sequence.load(std::memory_order_relaxed) == before) {
+		if (slot.sequence.load(std::memory_order_relaxed) == before &&
+			slot.incarnation.load(std::memory_order_relaxed) == incarnation) {
 			node = VideoBusNode {};
 			node.type = header.type;
+			node.incarnation = incarnation;
+			node.tapOwnerIncarnation = ownerIncarnation;
 			if (header.type == VideoBusNodeType::ScopeTrace) node.scopeTraceSlotId = header.source;
-			else node.sourceBusId = header.source;
+			else if (header.type != VideoBusNodeType::Empty) node.sourceBusId = header.source;
 			if (payload.bytes) std::memcpy(reinterpret_cast<unsigned char*>(&node) + payload.offset, local, payload.bytes);
 			return node.type != VideoBusNodeType::Empty;
 		}
@@ -202,6 +242,71 @@ bool videoBusRead(int busId, VideoParams& params) {
 	return true;
 }
 
+namespace {
+// Empty nodes encode the processor in disjoint source ranges.
+constexpr int kYokeHintBase = kVideoBusCount;
+constexpr int kProcessorHintBase = 2 * kVideoBusCount;
+int delayedReturnInput(int busId, bool includeActive = false) {
+	if (!validBusId(busId)) return 0;
+	const uint64_t tag = buses[static_cast<size_t>(busId - 1)].header.load(std::memory_order_relaxed);
+	Header header;
+	std::memcpy(&header, &tag, sizeof(header));
+	if (header.type == VideoBusNodeType::Empty) return header.source;
+	if (!includeActive || !validBusId(header.source)) return 0;
+	if (header.type == VideoBusNodeType::FrameDelay) return header.source;
+	if (header.type == VideoBusNodeType::Feedback) return -header.source;
+	if (header.type == VideoBusNodeType::DeflectionYoke) return kYokeHintBase + header.source;
+	if (header.type == VideoBusNodeType::ScanProcessor || header.type == VideoBusNodeType::LineField
+		|| header.type == VideoBusNodeType::ColorLab || header.type == VideoBusNodeType::Colorizer
+		|| header.type == VideoBusNodeType::LayeredColorizer || header.type == VideoBusNodeType::Keyer
+		|| header.type == VideoBusNodeType::WaveShaper || header.type == VideoBusNodeType::FreezeFrame
+		|| header.type == VideoBusNodeType::Rotator || header.type == VideoBusNodeType::VideoMixer
+		|| header.type == VideoBusNodeType::Focus) {
+		return kProcessorHintBase + header.source;
+	}
+	return 0;
+}
+}
+
+void videoBusPublishWaitingFrameDelay(int busId, int sourceBusId) {
+	// Empty to ordinary readers. The source of an empty node is reserved for this routing hint.
+	commitNode<VideoBusNodeType::Empty>(busId, validBusId(sourceBusId) ? sourceBusId : 0, nullptr);
+}
+
+bool videoBusIsWaitingFrameDelay(int busId, int sourceBusId) {
+	return validBusId(sourceBusId) && delayedReturnInput(busId) == sourceBusId;
+}
+
+void videoBusPublishWaitingFeedback(int busId, int sourceBusId) {
+	commitNode<VideoBusNodeType::Empty>(busId, validBusId(sourceBusId) ? -sourceBusId : 0, nullptr);
+}
+
+void videoBusPublishWaitingYoke(int busId, int sourceBusId) {
+	commitNode<VideoBusNodeType::Empty>(busId, validBusId(sourceBusId) ? kYokeHintBase + sourceBusId : 0, nullptr);
+}
+
+void videoBusPublishWaitingProcessor(int busId, int sourceBusId) {
+	commitNode<VideoBusNodeType::Empty>(busId, validBusId(sourceBusId) ? kProcessorHintBase + sourceBusId : 0, nullptr);
+}
+
+bool videoBusIsWaitingDelayedReturn(int returnBusId, int mixerBusId) {
+	if (!validBusId(mixerBusId) || returnBusId == mixerBusId) return false;
+	std::array<bool, kVideoBusCount> visited {};
+	bool hasDelay = false;
+	int bus = returnBusId;
+	for (int hops = 0; hops < kVideoBusCount && validBusId(bus); ++hops) {
+		if (visited[static_cast<size_t>(bus - 1)]) return false;
+		visited[static_cast<size_t>(bus - 1)] = true;
+		// The return is dormant, but an intermediate may already have picked up its input.
+		const int hint = delayedReturnInput(bus, hops != 0);
+		hasDelay = hasDelay || (hint > 0 && hint <= kYokeHintBase);
+		bus = hint > kProcessorHintBase ? hint - kProcessorHintBase
+			: hint > kYokeHintBase ? hint - kYokeHintBase : std::abs(hint);
+		if (bus == mixerBusId) return hasDelay;
+	}
+	return false;
+}
+
 bool videoBusIsActive(int busId) {
 	if (!validBusId(busId)) {
 		return false;
@@ -209,8 +314,12 @@ bool videoBusIsActive(int busId) {
 	return buses[static_cast<size_t>(busId - 1)].occupied.load(std::memory_order_acquire);
 }
 
+uint64_t videoBusIncarnation(int busId) {
+	return validBusId(busId) ? buses[static_cast<size_t>(busId - 1)].incarnation.load(std::memory_order_acquire) : 0;
+}
+
 int videoBusAllocate(int preferredId) {
-	return busIds.claim(preferredId);
+	return markClaimed(busIds.claim(preferredId));
 }
 
 void videoBusRelease(int busId) {
@@ -218,6 +327,7 @@ void videoBusRelease(int busId) {
 		return;
 	}
 	videoBusClear(busId);
+	buses[static_cast<size_t>(busId - 1)].incarnation.fetch_add(1, std::memory_order_release);
 	busIds.release(busId);
 }
 
@@ -232,15 +342,29 @@ int videoBusIdFromVoltage(float voltage) {
 VideoBusOwner::VideoBusOwner() : busId(videoBusAllocate(0)) {}
 
 VideoBusOwner::~VideoBusOwner() {
-	videoBusRelease(busId);
+	videoBusRelease(id());
 }
 
-void VideoBusOwner::claimPreferred(int preferredId) {
-	if (preferredId == busId || !validBusId(preferredId)) {
-		return;
-	}
-	videoBusRelease(busId);
-	busId = videoBusAllocate(preferredId);
+void VideoBusOwner::claimPreferred(int preferredId, VideoOutputTaps* taps) {
+	std::lock_guard<std::mutex> lock(claimMutex);
+	if (preferredId == id() || !validBusId(preferredId)) return;
+	if (taps) taps->clear();
+	videoBusRelease(id());
+	busId.store(videoBusAllocate(preferredId), std::memory_order_relaxed);
+}
+
+void VideoBusOwner::claimIfMissing() {
+	std::lock_guard<std::mutex> lock(claimMutex);
+	if (id() == 0) busId.store(videoBusAllocate(), std::memory_order_relaxed);
+}
+
+void VideoBusOwner::tryClaimIfMissing() {
+	std::unique_lock<std::mutex> lock(claimMutex, std::try_to_lock);
+	if (lock.owns_lock() && id() == 0) busId.store(markClaimed(busIds.tryClaim()), std::memory_order_relaxed);
+}
+
+void videoBusPublishLayeredColorizer(int busId, int singleSourceBusId, const LayeredColorizerParams& params) {
+	commitNode<VideoBusNodeType::LayeredColorizer>(busId, singleSourceBusId, params);
 }
 
 void videoBusPublishColorizer(int busId, int sourceBusId, const ColorizerParams& params) {
@@ -271,10 +395,95 @@ void videoBusPublishShapes(int busId, const ShapesParams& params) {
 	commitNode<VideoBusNodeType::Shapes>(busId, 0, params);
 }
 
-void videoBusPublishVideoMixer(int busId, const VideoMixerParams& params) {
-	commitNode<VideoBusNodeType::VideoMixer>(busId, 0, params);
+void videoBusPublishVideoMixer(int busId, const VideoMixerParams& params, int singleSourceBusId) {
+	commitNode<VideoBusNodeType::VideoMixer>(busId, singleSourceBusId, params);
 }
 
 void videoBusPublishRaster(int busId, const RasterParams& params) {
 	commitNode<VideoBusNodeType::Raster>(busId, 0, params);
+}
+
+void videoBusPublishOutputTap(int busId, int ownerBusId, const OutputTapParams& params) {
+	commitNode<VideoBusNodeType::OutputTap>(busId, ownerBusId, params, videoBusIncarnation(ownerBusId));
+}
+
+void videoBusPublishCoordinate(int busId, const CoordinateParams& params) {
+	commitNode<VideoBusNodeType::CoordinateProcessor>(busId, 0, params);
+}
+
+void videoBusPublishArithmetic(int busId, const VideoArithmeticParams& params) {
+	commitNode<VideoBusNodeType::VideoArithmetic>(busId, 0, params);
+}
+
+void videoBusPublishColorComponents(int busId, const ColorComponentsParams& params) {
+	commitNode<VideoBusNodeType::ColorComponents>(busId, 0, params);
+}
+
+void videoBusPublishMatrixMixer(int busId, const MatrixMixerParams& params) {
+	commitNode<VideoBusNodeType::MatrixMixer>(busId, 0, params);
+}
+
+void videoBusPublishChromaKeyer(int busId, const ChromaKeyerParams& params) {
+	commitNode<VideoBusNodeType::ChromaKeyer>(busId, 0, params);
+}
+
+void videoBusPublishBandSeparator(int busId, const BandSeparatorParams& params) {
+	commitNode<VideoBusNodeType::BandSeparator>(busId, 0, params);
+}
+
+void videoBusPublishTexture(int busId, const TextureParams& params) {
+	commitNode<VideoBusNodeType::TextureGenerator>(busId, 0, params);
+}
+
+void videoBusPublishRouter(int busId, const VideoRouterParams& params) {
+	commitNode<VideoBusNodeType::VideoRouter>(busId, 0, params);
+}
+
+void videoBusPublishVideoLogic(int busId, const VideoLogicParams& params) {
+	commitNode<VideoBusNodeType::VideoLogic>(busId, 0, params);
+}
+
+void videoBusPublishWaveformSampler(int busId, const WaveformSamplerParams& params) {
+	commitNode<VideoBusNodeType::WaveformSampler>(busId, 0, params);
+}
+
+void videoBusPublishFilter(int busId, const VideoFilterParams& params) {
+	commitNode<VideoBusNodeType::VideoFilter>(busId, 0, params);
+}
+
+VideoOutputTaps::~VideoOutputTaps() {
+	for (const Tap& tap : taps) videoBusRelease(tap.id);
+}
+
+float VideoOutputTaps::publish(int index, int ownerBusId, bool connected) {
+	if (index < 1 || index >= kMaxSignalOutputs) return 0.f;
+	Tap& tap = taps[static_cast<size_t>(index - 1)];
+	if (!connected || !validBusId(ownerBusId)) {
+		if (tap.published) videoBusClear(tap.id);
+		tap.published = false;
+		tap.retry = 0;
+		return 0.f;
+	}
+	if (tap.id == 0) {
+		if (tap.retry > 0) {
+			--tap.retry;
+			return 0.f;
+		}
+		tap.id = markClaimed(busIds.tryClaimHighestAboveFirst());
+		if (tap.id == 0) {
+			tap.retry = 255;
+			return 0.f;
+		}
+	}
+	videoBusPublishOutputTap(tap.id, ownerBusId, {index});
+	tap.published = true;
+	return static_cast<float>(tap.id);
+}
+
+void VideoOutputTaps::clear() {
+	for (Tap& tap : taps) {
+		if (tap.published) videoBusClear(tap.id);
+		tap.published = false;
+		tap.retry = 0;
+	}
 }

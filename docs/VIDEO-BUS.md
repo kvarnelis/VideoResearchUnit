@@ -13,6 +13,16 @@ can take your cable. You do not link against VRU. You find it at run time, so yo
 when VRU is absent. The interface is two headers you copy into your plugin: `include/vru_bus.h` and
 `include/vru_bus_client.hpp`. Both ship in the VRU package next to this file, and both are MIT licensed.
 
+A multi-output VRU module may claim additional bus ids when its outputs are patched. These tap ids
+come from the same 64-id pool and carry the same kind of cable token. The API reads each tap as an
+ordinary RGBA picture. Signed outputs from Coordinate Processor, Color Components, Video Arithmetic,
+Matrix Mixer, Chroma Keyer, Video Filter, Band Separator, Video Logic, Waveform Sampler, Texture Generator and Video Router reach the API within the black-to-white range, including
+through the version 2 float read. The signal modules evaluate at the size requested by the reader.
+A patched tap takes an id from 64 down through 2. Unplugging clears its publication and keeps the
+id reserved until the owner is deleted. Signal processors with picture inputs use their documented defaults for open inputs
+even when bus 1 is active. For signed delay and recombination, use the signal modules and Frame Delay
+inside the graph.
+
 ## Quick start
 
 Copy `vru_bus.h` and `vru_bus_client.hpp` into your plugin's source and include the client header. It

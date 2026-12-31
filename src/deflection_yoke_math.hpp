@@ -22,7 +22,7 @@ constexpr float kPi = 3.14159265358979323846f;
 // field folds the corners (scanlines cross, the picture turns over on itself) once depth x amount x
 // kSCoilRadians passes about 0.26 rad; the default DEPTH of 0.5 keeps a full S knob just under that,
 // and driving DEPTH and the knob toward full is where the fold-over lives. At 1.0 rad even a modest
-// setting made a vortex of the picture.
+// setting made a vortex of the picture. The optional Wide range uses 1 radian at full internal drive.
 constexpr float kSCoilRadians = 0.5f;
 
 // ---- Oscillator rates ----

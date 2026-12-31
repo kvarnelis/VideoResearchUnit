@@ -166,6 +166,34 @@ int main() {
 		check(!g.process(.49f, .5f), "and it stays closed inside the margin");
 	}
 
+	{
+		vp::Gate gate;
+		for (float level : {0.f, .02f, .98f, 1.f}) {
+			check(gate.process(1.f, level), "white opens GATE at the ends of LEVEL's range");
+			check(!gate.process(0.f, level), "black closes GATE at the ends of LEVEL's range");
+		}
+		check(gate.process(.995f, .98f), "near-white can open GATE near the upper rail");
+		check(!gate.process(.005f, .02f), "near-black can close GATE near the lower rail");
+	}
+
+	// A 600-line scan covers less than one source pixel per line.
+	{
+		auto image = make([](int, int y, int* c) { c[0] = c[1] = c[2] = y == 0 ? 0 : 255; });
+		an.analyze(image.data(), *frame);
+		const vclock::Clock clock(48000.0, 600);
+		const auto box = vp::readBox(clock, 4, false, true, -5.f, 0.f, 0.f);
+		check(box.x0 == 0.0 && box.x1 == .5 && box.y0 == .4 && box.y1 == .8,
+			"marker uses the clipped manual X range and exact subpixel Y band");
+		check(vp::sample(*frame, box).luma == 0.f, "a scanned band wholly inside black reads black");
+		check(near(vp::sampleScan(*frame, clock, 7, false, true, 0.f, 0.f, 0.f).luma, .5f, 1e-5f),
+			"a scanned band straddling black and white averages their fractional coverage");
+		const int64_t flyback = static_cast<int64_t>(std::ceil(clock.samplesPerLine() * 600));
+		check(vp::sampleScan(*frame, clock, flyback, true, true, 0.f, 0.f, 0.f).luma == 0.f,
+			"clocked Y reads black in flyback");
+		check(vp::sampleScan(*frame, clock, flyback, true, false, 0.f, 0.f, 0.f).luma == 1.f,
+			"patched Y continues to read the picture in flyback");
+	}
+
 	// Smoothing: off is a straight copy; on moves a step gradually, and a longer SMOOTH is slower.
 	{
 		const float dt = 1.f / 48000.f;
@@ -183,6 +211,7 @@ int main() {
 		vp::TripleBuffer tb;
 		const int total = 3000;
 		std::atomic<bool> torn{false}, backwards{false};
+		bool missedFresh = false;
 		std::thread writer([&] {
 			for (int n = 1; n <= total; ++n) {
 				vp::Frame& f = slots[tb.writeIndex()];
@@ -196,8 +225,10 @@ int main() {
 		float last = 0.f;
 		int seen = 0;
 		while (last < total && seen < 200000000) {
-			const vp::Frame& f = slots[tb.readIndex()];
+			bool fresh;
+			const vp::Frame& f = slots[tb.readIndex(fresh)];
 			const float n = f.avg;
+			if ((n != last) != fresh) missedFresh = true;
 			if (n > 0.f) {
 				for (int i = 0; i < vp::kSatSize; i += 97 * 53) if (f.sat[0][i] != static_cast<uint32_t>(n)) torn = true;
 				if (f.sat[0][vp::kSatSize - 1] != static_cast<uint32_t>(n)) torn = true;
@@ -209,6 +240,7 @@ int main() {
 		writer.join();
 		check(!torn, "the reader never sees a half-written picture");
 		check(!backwards, "the reader never sees an older picture after a newer one");
+		check(!missedFresh, "freshness and the slot change come from the same hand-off decision");
 		check(slots[tb.readIndex()].avg == static_cast<float>(total), "the reader ends on the last picture published");
 	}
 

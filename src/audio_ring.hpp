@@ -41,6 +41,9 @@ public:
 
 	// false: the ring was full and the frame was dropped and counted.
 	bool push(float left, float right) {
+		if (rateChanged_.load(std::memory_order_relaxed)) {
+			return false;
+		}
 		const std::uint64_t h = head_.load(std::memory_order_relaxed);
 		const std::uint64_t t = tail_.load(std::memory_order_acquire);
 		if (h - t >= capacity_) {
@@ -53,9 +56,15 @@ public:
 		head_.store(h + 1, std::memory_order_release);
 		return true;
 	}
-	// The producer's sample rate. The consumer compares it with the rate the recording started at.
+	// The take keeps its initial rate. Irreversibly close the ring to new samples on a rate change.
 	void setSampleRate(float rate) {
-		rate_.store(rate, std::memory_order_relaxed);
+		const float initialRate = rate_.load(std::memory_order_relaxed);
+		if (initialRate == 0.f) {
+			rate_.store(rate, std::memory_order_relaxed);
+		}
+		else if (rate != initialRate) {
+			rateChanged_.store(true, std::memory_order_release);
+		}
 	}
 
 	// ---- Consumer side ---------------------------------------------------------------------------
@@ -86,6 +95,12 @@ public:
 	float sampleRate() const {
 		return rate_.load(std::memory_order_relaxed);
 	}
+	bool rateChanged() const {
+		return rateChanged_.load(std::memory_order_acquire);
+	}
+	std::uint64_t capturedFrames() const {
+		return head_.load(std::memory_order_acquire) + dropped();
+	}
 	std::size_t capacity() const {
 		return capacity_;
 	}
@@ -98,6 +113,7 @@ private:
 	alignas(64) std::atomic<std::uint64_t> tail_ {0};
 	alignas(64) std::atomic<std::uint64_t> dropped_ {0};
 	std::atomic<float> rate_ {0.f};
+	std::atomic<bool> rateChanged_ {false};
 };
 
 // Connects the audio callback to one recording at a time. Only the UI thread changes

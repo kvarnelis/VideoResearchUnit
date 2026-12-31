@@ -1,0 +1,24 @@
+{
+  "plugin": "VideoResearchUnit",
+  "model": "BandSeparator",
+  "version": "2.9.0",
+  "params": [
+    {
+      "id": 0,
+      "value": 0.45
+    },
+    {
+      "id": 1,
+      "value": 0.55
+    },
+    {
+      "id": 2,
+      "value": 0.4
+    },
+    {
+      "id": 3,
+      "value": 0.0
+    }
+  ],
+  "data": {}
+}

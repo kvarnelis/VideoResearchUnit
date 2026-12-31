@@ -1,7 +1,7 @@
 {
   "plugin": "VideoResearchUnit",
   "model": "ScopeTrace",
-  "version": "2.8.3",
+  "version": "2.9.0",
   "params": [
     {
       "id": 0,
@@ -93,7 +93,6 @@
     }
   ],
   "data": {
-    "phase": 0.0,
-    "outputBusVoltage": 5.0
+    "phase": 0.0
   }
 }

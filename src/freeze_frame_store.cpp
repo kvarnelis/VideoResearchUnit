@@ -1,155 +1,148 @@
 #include "freeze_frame_store.hpp"
 #include "shared_frame_pool.hpp"
-#include "video_slot_allocator.hpp"
 
 #include <array>
-#include <memory>
+#include <atomic>
 #include <mutex>
 
 namespace {
 struct FreezeSlot {
+	std::atomic<uint64_t> generation {0};
 	std::shared_ptr<const FreezeFrameData> frame;
-	bool active = false;
-	int seenCounter = 0;
 };
 
 std::array<FreezeSlot, kFreezeFrameSlotCount> slots;
+std::atomic<uint64_t> nextGeneration {1};
 std::mutex frameMutex;
-VideoSlotAllocator<kFreezeFrameSlotCount> slotIds;
+
+FreezeSlot* findSlot(int slotId) {
+	return slotId >= 1 && slotId <= kFreezeFrameSlotCount ? &slots[slotId - 1] : nullptr;
+}
+
+uint64_t newGeneration() {
+	// Zero denotes a free slot. A wrap can occur only after 2^64 events.
+	uint64_t generation = nextGeneration.fetch_add(1, std::memory_order_relaxed);
+	if (generation == 0) {
+		generation = nextGeneration.fetch_add(1, std::memory_order_relaxed);
+	}
+	return generation;
+}
 
 const std::shared_ptr<shared_frame_pool::Pool<FreezeFrameData>>& freezePool() {
 	static const auto pool = std::make_shared<shared_frame_pool::Pool<FreezeFrameData>>(4);
 	return pool;
 }
 
-bool validSlotId(int slotId) {
-	return slotId >= 1 && slotId <= kFreezeFrameSlotCount;
+// Called with frameMutex held, before copying and again before publishing.
+bool acceptsCapture(const FreezeSlot& slot, uint64_t generation, uint64_t counter) {
+	return slot.generation.load(std::memory_order_acquire) == generation
+		&& (!slot.frame || slot.frame->generation != generation || slot.frame->captureCounter < counter);
+}
+
+template <typename Pixel, typename OtherPixel>
+bool capture(int slotId, uint64_t generation, uint64_t counter, const std::vector<Pixel>& pixels, int width, int height,
+	std::vector<Pixel> FreezeFrameData::*plane, std::vector<OtherPixel> FreezeFrameData::*other) {
+	FreezeSlot* slot = findSlot(slotId);
+	if (!slot || generation == 0 || counter == 0 || pixels.empty() || width <= 0 || height <= 0) {
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(frameMutex);
+		if (!acceptsCapture(*slot, generation, counter)) {
+			return false;
+		}
+	}
+
+	auto built = shared_frame_pool::Pool<FreezeFrameData>::acquire(freezePool());
+	shared_frame_pool::copyVector(pixels, built.get()->*plane);
+	auto& unused = built.get()->*other;
+	if (!unused.empty()) {
+		std::vector<OtherPixel>().swap(unused);
+	}
+	built->width = width;
+	built->height = height;
+	built->generation = generation;
+	built->captureCounter = counter;
+
+	std::shared_ptr<const FreezeFrameData> displaced;
+	{
+		std::lock_guard<std::mutex> lock(frameMutex);
+		if (!acceptsCapture(*slot, generation, counter)) {
+			return false;
+		}
+		displaced = std::move(slot->frame);
+		slot->frame = std::move(built);
+	}
+	return true;
 }
 }
 
-int freezeFrameAllocateSlot() {
-	return slotIds.claim(0);
+int freezeFrameAllocateSlot(uint64_t& generation) {
+	const uint64_t candidate = newGeneration();
+	for (int i = 0; i < kFreezeFrameSlotCount; ++i) {
+		uint64_t free = 0;
+		if (slots[i].generation.compare_exchange_strong(free, candidate, std::memory_order_acq_rel)) {
+			generation = candidate;
+			return i + 1;
+		}
+	}
+	generation = 0;
+	return 0;
 }
 
 void freezeFrameReleaseSlot(int slotId) {
-	if (!validSlotId(slotId)) {
-		return;
+	if (FreezeSlot* slot = findSlot(slotId)) {
+		std::shared_ptr<const FreezeFrameData> dropped;
+		{
+			std::lock_guard<std::mutex> lock(frameMutex);
+			dropped = std::move(slot->frame);
+			slot->generation.store(0, std::memory_order_release);
+		}
+	}
+}
+
+uint64_t freezeFrameInvalidate(int slotId, uint64_t generation) {
+	FreezeSlot* slot = findSlot(slotId);
+	if (!slot || generation == 0) {
+		return 0;
+	}
+	const uint64_t next = newGeneration();
+	return slot->generation.compare_exchange_strong(generation, next, std::memory_order_acq_rel) ? next : 0;
+}
+
+bool freezeFrameCaptureIfNew(int slotId, uint64_t generation, uint64_t counter, const std::vector<unsigned char>& rgba, int width, int height) {
+	return capture(slotId, generation, counter, rgba, width, height, &FreezeFrameData::rgba, &FreezeFrameData::rgbaF);
+}
+
+bool freezeFrameCaptureFloatIfNew(int slotId, uint64_t generation, uint64_t counter, const std::vector<float>& rgbaF, int width, int height) {
+	return capture(slotId, generation, counter, rgbaF, width, height, &FreezeFrameData::rgbaF, &FreezeFrameData::rgba);
+}
+
+std::shared_ptr<const FreezeFrameData> freezeFrameReadShared(int slotId, uint64_t generation) {
+	FreezeSlot* slot = findSlot(slotId);
+	if (!slot || generation == 0) {
+		return nullptr;
 	}
 	std::shared_ptr<const FreezeFrameData> dropped;
 	{
 		std::lock_guard<std::mutex> lock(frameMutex);
-		dropped = std::move(slots[static_cast<size_t>(slotId - 1)].frame);
-		slots[static_cast<size_t>(slotId - 1)] = FreezeSlot {};
-	}
-	slotIds.release(slotId);
-}
-
-bool freezeFrameCaptureIfNew(int slotId, int captureCounter, const std::vector<unsigned char>& rgba, int width, int height) {
-	if (!validSlotId(slotId) || captureCounter == 0 || rgba.empty() || width <= 0 || height <= 0) {
-		return false;
-	}
-	{
-		std::lock_guard<std::mutex> lock(frameMutex);
-		if (captureCounter == slots[static_cast<size_t>(slotId - 1)].seenCounter) {
-			return false;
+		if (slot->generation.load(std::memory_order_acquire) != generation) {
+			return nullptr;
 		}
-	}
-	std::shared_ptr<FreezeFrameData> built = shared_frame_pool::Pool<FreezeFrameData>::acquire(freezePool());
-	shared_frame_pool::copyVector(rgba, built->rgba);
-	if (!built->rgbaF.empty()) std::vector<float>().swap(built->rgbaF);
-	built->width = width;
-	built->height = height;
-	built->captureCounter = captureCounter;
-
-	std::shared_ptr<const FreezeFrameData> displaced;
-	{
-		std::lock_guard<std::mutex> lock(frameMutex);
-		FreezeSlot& slot = slots[static_cast<size_t>(slotId - 1)];
-		if (captureCounter == slot.seenCounter) {
-			return false;
+		if (slot->frame && slot->frame->generation == generation) {
+			return slot->frame;
 		}
-		slot.seenCounter = captureCounter;
-		displaced = std::move(slot.frame);
-		slot.frame = std::move(built);
-		slot.active = true;
+		dropped = std::move(slot->frame);
 	}
-	return true;
-}
-
-bool freezeFrameCaptureFloatIfNew(int slotId, int captureCounter, const std::vector<float>& rgbaF, int width, int height) {
-	if (!validSlotId(slotId) || captureCounter == 0 || rgbaF.empty() || width <= 0 || height <= 0) {
-		return false;
-	}
-	{
-		std::lock_guard<std::mutex> lock(frameMutex);
-		if (captureCounter == slots[static_cast<size_t>(slotId - 1)].seenCounter) {
-			return false;
-		}
-	}
-	std::shared_ptr<FreezeFrameData> built = shared_frame_pool::Pool<FreezeFrameData>::acquire(freezePool());
-	if (!built->rgba.empty()) std::vector<unsigned char>().swap(built->rgba);
-	shared_frame_pool::copyVector(rgbaF, built->rgbaF);
-	built->width = width;
-	built->height = height;
-	built->captureCounter = captureCounter;
-
-	std::shared_ptr<const FreezeFrameData> displaced;
-	{
-		std::lock_guard<std::mutex> lock(frameMutex);
-		FreezeSlot& slot = slots[static_cast<size_t>(slotId - 1)];
-		if (captureCounter == slot.seenCounter) {
-			return false;
-		}
-		slot.seenCounter = captureCounter;
-		displaced = std::move(slot.frame);
-		slot.frame = std::move(built);
-		slot.active = true;
-	}
-	return true;
-}
-
-bool freezeFrameWouldCapture(int slotId, int captureCounter) {
-	if (!validSlotId(slotId) || captureCounter == 0) {
-		return false;
-	}
-	std::lock_guard<std::mutex> lock(frameMutex);
-	return captureCounter != slots[static_cast<size_t>(slotId - 1)].seenCounter;
-}
-
-void freezeFrameClear(int slotId, int captureCounter) {
-	if (!validSlotId(slotId)) {
-		return;
-	}
-	std::shared_ptr<const FreezeFrameData> dropped;
-	{
-		std::lock_guard<std::mutex> lock(frameMutex);
-		FreezeSlot& slot = slots[static_cast<size_t>(slotId - 1)];
-		slot.active = false;
-		dropped = std::move(slot.frame);
-		slot.seenCounter = captureCounter;
-	}
-}
-
-std::shared_ptr<const FreezeFrameData> freezeFrameReadShared(int slotId) {
-	if (!validSlotId(slotId)) {
-		return nullptr;
-	}
-	std::lock_guard<std::mutex> lock(frameMutex);
-	const FreezeSlot& slot = slots[static_cast<size_t>(slotId - 1)];
-	if (!slot.active || !slot.frame) {
-		return nullptr;
-	}
-	if (slot.frame->rgba.empty() && slot.frame->rgbaF.empty()) {
-		return nullptr;
-	}
-	return slot.frame;
+	return nullptr;
 }
 
 bool freezeFrameRead(int slotId, FreezeFrameData& frame) {
-	std::shared_ptr<const FreezeFrameData> held = freezeFrameReadShared(slotId);
+	FreezeSlot* slot = findSlot(slotId);
+	const auto held = slot ? freezeFrameReadShared(slotId, slot->generation.load(std::memory_order_acquire)) : nullptr;
 	if (!held) {
 		return false;
 	}
 	frame = *held;
-	return !frame.rgba.empty() || !frame.rgbaF.empty();
+	return true;
 }

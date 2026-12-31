@@ -1,6 +1,8 @@
 // Real Rack controls, signal rings, projection and visibility. No live Rack window required.
 #include "../src/ScanProcessor.cpp"
 #include "../src/ScanSync.cpp"
+#include "../src/FrameDelay.cpp"
+#include "../src/BusMixer.cpp"
 #include "video_external_frame.hpp"
 #include "video_graph_renderer.hpp"
 
@@ -54,7 +56,7 @@ void controls() {
 	static_assert(Scan::LUMA_GAIN_PARAM == 0 && Scan::LINES_PARAM == 5 && Scan::GLOW_PARAM == 11);
 	static_assert(Scan::VIDEO_BUS_INPUT == 0 && Scan::Z_INPUT == 8 && Scan::LIFT_INPUT == 9);
 	static_assert(Scan::VIDEO_BUS_OUTPUT == 0 && Scan::VIDEO_BUS_2_OUTPUT == 1 && Scan::OUTPUTS_LEN == 2);
-	static_assert(Scan::COUNT_PARAM == 12 && Scan::H_WIDTH_CV_PARAM == 40 && Scan::PARAMS_LEN == 62);
+	static_assert(Scan::COUNT_PARAM == 12 && Scan::H_WIDTH_CV_PARAM == 40 && Scan::DCU_MODE_PARAM == 62 && Scan::PARAMS_LEN == 103);
 	static_assert(Scan::H_WIDTH_INPUT == 10 && Scan::INPUTS_LEN == 32);
 	Rig r;
 	auto& m = r.scan;
@@ -240,7 +242,9 @@ void panel() {
 	SCAN_PROCESSOR_LAYOUT(CHECK_SCAN_ITEM)
 #undef CHECK_SCAN_ITEM
 	auto once = [](int n) { return n == 1; };
-	check(std::all_of(std::begin(knobs), std::end(knobs), once), "one knob for each stored parameter");
+	check(std::all_of(knobs, knobs + Scan::DCU_MODE_PARAM, once)
+		&& std::all_of(knobs + Scan::DCU_MODE_PARAM, knobs + Scan::PARAMS_LEN, [](int n) { return n == 0; }),
+		"legacy controls stay on the panel and DCU controls live in the menu");
 	check(std::all_of(std::begin(inputs), std::end(inputs), once), "one socket for each input");
 	check(std::all_of(std::begin(outputs), std::end(outputs), once), "one socket for each output");
 }
@@ -310,6 +314,311 @@ void longFields() {
 		check(!capture.read(id, 1050, 1, false, scratch) || !capture.field.valid(), "switching back releases the slow field");
 		signalRingRelease(id);
 	}
+}
+
+void captureCoverage() {
+	videoBusPublishRamps(40, RampsParams {});
+	for (int input : {Scan::BLANK_INPUT, Scan::Z_INPUT, Scan::DEFLECT_X_INPUT}) {
+		for (int slow : {0, 7}) {
+			Rig r;
+			auto& m = r.scan;
+			connect(m, Scan::VIDEO_BUS_INPUT, 40);
+			connect(m, input, input == Scan::BLANK_INPUT ? 10 : input == Scan::Z_INPUT ? -5 : -3);
+			m.params[Scan::SWEEP_PARAM].setValue(input == Scan::DEFLECT_X_INPUT ? scan_surface::XY : scan_surface::Raster);
+			m.params[Scan::LUMA_GAIN_PARAM].setValue(0);
+			m.params[Scan::COUNT_PARAM].setValue(1050);
+			m.params[Scan::SLOW_PARAM].setValue(slow);
+			m.params[Scan::PERSIST_PARAM].setValue(0);
+			m.params[Scan::GLOW_PARAM].setValue(0);
+			VideoGraphRenderer renderer;
+			r.run(512);
+			for (int change = 0; change < 2; ++change) {
+				const Bytes pic = renderer.renderBus(m.videoBus.id(), W, H);
+				if (input == Scan::DEFLECT_X_INPUT) {
+					int centreLight = 0;
+					for (int y = 0; y < H; ++y) centreLight += pic[(y * W + W / 2) * 4 + 1];
+					check(centreLight == 0 && energy(pic) > 0, "partial XY scans draw captured positions without centre burn");
+				}
+				else check(energy(pic) == 0, "muted startup and COUNT/SLOW changes produce no light");
+				connect(m, Scan::COUNT_INPUT, -1);
+				m.params[Scan::SLOW_PARAM].setValue(7 - slow);
+				r.run(32);
+			}
+		}
+	}
+	videoBusClear(40);
+}
+
+void retainedPhase() {
+	for (float rate : {48000.f, 384000.f}) {
+		const int slot = signalRingAllocate();
+		const int count = rate == 48000.f ? 240 : 1050;
+		const int slow = rate == 48000.f ? 2 : 128;
+		const vclock::Clock clock(rate, count, slow);
+		const int boundary = static_cast<int>(std::ceil(clock.samplesPerField()));
+		const int pulse = boundary - 701;
+		BeamCapture capture;
+		SignalWindow scratch;
+		signalRingSetSampleRate(slot, rate);
+		float before = 0;
+		for (int i = 0; i <= boundary + 100; ++i) {
+			const float values[] = {0.f, 0.f, std::max(0.f, 1.f - std::abs(i - pulse) / 16.f), 0.f};
+			signalRingPushAt(slot, values, i);
+			if (i % 4096 == 0 || i == boundary - 10 || i == boundary + 100) {
+				const auto* field = capture.read(slot, count, slow, false, scratch);
+				if (i == boundary - 10) before = field->valueAtScanTime(kScanProcessorBlank, pulse / rate);
+				if (i == boundary + 100) {
+					const float after = field->valueAtScanTime(kScanProcessorBlank, pulse / rate);
+					check(before > 0.5f && before == after, "a retained pulse stays in phase across fractional fields and at a stride");
+				}
+			}
+		}
+		signalRingRelease(slot);
+	}
+}
+
+void traceProfiles() {
+	scan_surface::Params p;
+	p.sweep = scan_surface::Rings;
+	p.trace = true;
+	p.smooth = 1.f;
+	p.detail = 0.7f;
+	scan_surface::Profile ring;
+	for (int i = 0; i <= 640; ++i)
+		ring.values.push_back(0.5f + 0.5f * std::sin(scan_surface::tau * i / 640));
+	auto wrap = ring;
+	ring.shape(p);
+	check(near(ring.values.front(), 0.5f) && ring.values.front() == ring.values.back(),
+		"TRACE rings filter across the seam");
+	p.trace = false;
+	wrap.shape(p);
+	check(wrap.values.front() > wrap.values.back() + 0.1f, "WRAP keeps independent open endpoints");
+
+	p.trace = true;
+	p.sweep = scan_surface::Spiral;
+	const int turn = 128;
+	const int halo = scan_surface::Profile::smoothRadius(p, turn + 1);
+	scan_surface::Profile earlier, later;
+	for (int i = 0; i <= turn + halo; ++i) earlier.values.push_back(i < turn ? 0.2f : 0.8f);
+	for (int i = turn - halo; i <= 2 * turn; ++i) later.values.push_back(i < turn ? 0.2f : 0.8f);
+	earlier.shape(p, 0, halo);
+	later.shape(p, halo, 0);
+	check(near(earlier.values[turn], later.values[halo]), "TRACE spiral turn endpoints share the same filtering neighborhood");
+}
+
+void routingAndSlotRetry() {
+	{
+		Rig r;
+		VideoGraphRenderer renderer;
+		if (r.scan.videoBus.id() == 1) {
+			r.run();
+			check(!videoBusIsActive(1), "open BUS IN resolving to self stays empty");
+		}
+		connect(r.scan, Scan::VIDEO_BUS_INPUT, r.scan.videoBus.voltage());
+		r.run();
+		renderer.renderBus(r.scan.videoBus.id(), W, H);
+		check(renderer.hasCycle(), "an explicit self BUS IN reaches cycle detection");
+	}
+	VideoBusOwner live;
+	videoBusPublishRamps(live.id(), RampsParams {});
+	auto patch = [](rack::engine::Input& port, float v) {
+		port.channels = 1;
+		port.setVoltage(v);
+	};
+	for (bool scanAfterDelay : {false, true}) {
+		for (int order = 0; order < 6; ++order) {
+			Rig r;
+			auto& scan = r.scan;
+			FrameDelay delay;
+			BusMixer mix;
+			patch(mix.inputs[BusMixer::BUS_A_INPUT], scanAfterDelay ? scan.videoBus.voltage() : delay.videoBus.voltage());
+			patch(mix.inputs[BusMixer::BUS_B_INPUT], live.voltage());
+			mix.params[BusMixer::MIX_PARAM].setValue(1);
+			connect(scan, Scan::VIDEO_BUS_INPUT, scanAfterDelay ? delay.videoBus.voltage() : mix.videoBus.voltage());
+			patch(delay.inputs[0], scanAfterDelay ? mix.videoBus.voltage() : scan.videoBus.voltage());
+			rack::engine::Module* modules[] = {&mix, &scan, &delay};
+			for (int i = 0; i < 32; ++i) {
+				for (int k = 0; k < 3; ++k) modules[(order % 3 + k * (order < 3 ? 1 : 2)) % 3]->process(r.args);
+				++r.args.frame;
+			}
+			VideoGraphRenderer renderer;
+			const Bytes expected = renderer.renderBus(live.id(), W, H);
+			const Bytes output = renderer.renderBus(mix.videoBus.id(), W, H);
+			check(videoBusIsActive(scan.videoBus.id()) && videoBusIsActive(delay.videoBus.id())
+				&& !output.empty() && output == expected, "a live B starts either Scan and Frame Delay order");
+		}
+	}
+	{
+		Rig r;
+		BusMixer mix;
+		connect(r.scan, Scan::VIDEO_BUS_INPUT, mix.videoBus.voltage());
+		patch(mix.inputs[BusMixer::BUS_A_INPUT], r.scan.videoBus.voltage());
+		patch(mix.inputs[BusMixer::BUS_B_INPUT], live.voltage());
+		for (int i = 0; i < 16; ++i) {
+			r.run(1);
+			mix.process(r.args);
+		}
+		check(!videoBusIsActive(r.scan.videoBus.id()) && !videoBusIsActive(mix.videoBus.id()),
+			"the delayed-return hint cannot start a Scan-only loop");
+	}
+	std::vector<int> claimed;
+	while (const int id = signalRingAllocate()) claimed.push_back(id);
+	Rig r;
+	check(r.scan.signalSlotId == 0, "constructor observes signal-ring exhaustion");
+	signalRingRelease(claimed.back());
+	claimed.pop_back();
+	r.scan.params[Scan::DCU_MODE_PARAM].setValue(scan_dcu::Single);
+	connect(r.scan, Scan::VIDEO_BUS_INPUT, live.voltage());
+	r.run(48000);
+	check(r.scan.signalSlotId > 0, "audio thread retries allocation after a second");
+	VideoGraphRenderer renderer;
+	renderer.renderBus(r.scan.videoBus.id(), W, H);
+	r.run(2400);
+	SignalWindow capture;
+	check(r.scan.scanProc.dcu.capture && signalRingReadField(r.scan.signalSlotId, capture, 128, true),
+		"render side prepares auxiliary capture after slot retry");
+	for (int id : claimed) signalRingRelease(id);
+}
+
+double rowCentre(const Bytes& f, int row) {
+	double weighted = 0.0;
+	double sum = 0.0;
+	for (int x = 0; x < W; ++x) {
+		const float value = f[(row * W + x) * 4];
+		weighted += (x + 0.5) * value;
+		sum += value;
+	}
+	return weighted / std::max(sum, 1.0);
+}
+
+void dcu() {
+	using namespace scan_dcu;
+	Rig r;
+	ScanSync sync;
+	auto& m = r.scan;
+	const auto set = [&](int id, float value) { m.params[id].setValue(value); };
+	const int src = videoExternalFrameAllocate();
+	VideoBusOwner source;
+	Bytes stripe(W * H * 4, 0);
+	for (int y = 0; y < H; ++y) {
+		for (int x = 0; x < W; ++x) {
+			stripe[(y * W + x) * 4 + 3] = 255;
+			if (x >= 54 && x <= 61)
+				std::fill_n(stripe.data() + (y * W + x) * 4, 3, 255);
+		}
+	}
+	videoExternalFramePublish(src, stripe.data(), W, H, 0.0);
+	videoBusPublishExternalFrame(source.id(), src);
+	connect(m, Scan::VIDEO_BUS_INPUT, source.voltage());
+	set(Scan::LUMA_GAIN_PARAM, 0.f);
+	set(Scan::COUNT_PARAM, 240);
+	set(Scan::PERSIST_PARAM, 0.f);
+	set(Scan::GLOW_PARAM, 0.f);
+	set(Scan::DCU_RESCAN_PARAM, 1.f);
+	set(Scan::DCU_MODE_PARAM, Single);
+	set(Scan::H_WIDTH_PARAM, 0.5f);
+	set(Scan::H_WIDTH_CV_PARAM, 0.125f);
+	sync.params[ScanSync::LINES_PARAM].setValue(240.f);
+	VideoGraphRenderer renderer;
+	const auto read = [&] { return Bytes(renderer.renderBus(m.videoBus.id(), W, H)); };
+	for (int step : {0, 3}) {
+		set(Scan::SLOW_PARAM, step);
+		sync.params[ScanSync::SLOW_PARAM].setValue(step);
+		const vclock::Clock clock(r.args.sampleRate, 240, 1 << step);
+		const int samples = static_cast<int>(std::ceil(clock.samplesPerField()));
+		for (int i = 0; i < 3 * samples; ++i) {
+			sync.process(r.args);
+			connect(m, Scan::H_WIDTH_INPUT, sync.outputs[ScanSync::DOWN_OUTPUT].getVoltage());
+			r.run(1);
+			if (step && i % 512 == 0) read();
+		}
+		const auto tapered = read();
+		check(std::abs(rowCentre(tapered, 18) - 36.4) < 1.5
+			&& std::abs(rowCentre(tapered, 72) - 58.2) < 1.5
+			&& std::abs(rowCentre(tapered, 126) - 79.9) < 1.5,
+			"Scan Sync DOWN modulates WIDTH within complete and rolling captures");
+		check(energy(tapered, 0) == energy(tapered, 1) && energy(tapered, 1) == energy(tapered, 2),
+			"white luma rescan has equal RGB channels");
+	}
+	set(Scan::SLOW_PARAM, 0.f);
+	set(Scan::COUNT_PARAM, 24);
+	set(Scan::H_WIDTH_PARAM, 1.f);
+	m.inputs[Scan::H_WIDTH_INPUT].channels = 0;
+	set(Scan::DCU_MODE_PARAM, Split);
+	set(Scan::DCU_SPLIT_PARAM, 0.35f);
+	set(Scan::DCU_B_WIDTH_PARAM, -1.f);
+	set(Scan::DCU_B_CENTER_X_PARAM, 0.5f);
+	r.run(2400);
+	const auto split = read();
+	check(std::abs(rowCentre(split, 21) - 58) < 1 && std::abs(rowCentre(split, 81) - 134) < 1,
+		"top and bottom select independent widths and pivot about B centre");
+	set(Scan::DCU_MODE_PARAM, Weave);
+	r.run(2400);
+	const auto weave = read();
+	check(std::abs(rowCentre(weave, 3) - 58) < 1 && std::abs(rowCentre(weave, 9) - 134) < 1
+		&& std::abs(rowCentre(weave, 15) - 58) < 1, "alternate original scan lines select A, B, A");
+	set(Scan::ROTATE_PARAM, 1.f);
+	r.run(2400);
+	const auto turned = read();
+	const auto light = [&](int x, int y) { return turned[(y * W + x) * 4]; };
+	check(light(W - 1 - 4, 43) > 100 && light(W - 1 - 12, 100) > 100
+		&& light(4, 43) < 20, "DCU ROTATE is a clockwise turn");
+	set(Scan::ROTATE_PARAM, 0.f);
+	set(Scan::DCU_MODE_PARAM, Single);
+	set(Scan::DCU_A_CENTER_Y_PARAM, 0.5f);
+	set(Scan::DCU_COMPENSATION_PARAM, 1.f);
+	connect(m, Scan::V_HEIGHT_INPUT, -2.5f);
+	r.run(2400);
+	const auto collapsed = read();
+	check(energy(collapsed) > 0 && std::abs(centre(collapsed, 1) - 72) < 1.f,
+		"compensated signed height reaches a visible zero about its fixed pivot");
+
+	set(Scan::DCU_MODE_PARAM, Weave);
+	set(Scan::DCU_CUE_CV_PARAM, 1.f);
+	set(Scan::DCU_CUE_INDEPENDENT_PARAM, 1.f);
+	set(Scan::DCU_A_END_ZOOM_PARAM, -0.5f);
+	set(Scan::DCU_B_END_LEVEL_PARAM, 1.f);
+	connect(m, Scan::ANGLE_INPUT, 10.f);
+	connect(m, Scan::V_HEIGHT_INPUT, -5.f);
+	m.inputs[Scan::V_HEIGHT_INPUT].channels = 2;
+	m.inputs[Scan::V_HEIGHT_INPUT].setVoltage(1.f, 1);
+	r.run(2400);
+	SignalWindow field;
+	check(signalRingReadField(m.signalSlotId, field, 24, true)
+		&& near(field.sampleAt(kSignalRingChannels + Height, 1), -1.f)
+		&& near(field.sampleAt(kSignalRingChannels + Controls + Height, 1), 1.4f)
+		&& near(field.sampleAt(kSignalRingChannels + Zoom, 1), 0.5f)
+		&& near(field.sampleAt(kSignalRingChannels + Controls + Intensity, 1), 1.6f),
+		"poly height crosses zero independently and the common cue uses independent endpoints");
+
+	set(Scan::DCU_INVERT_BLANK_PARAM, 1.f);
+	connect(m, Scan::BLANK_INPUT, 3.f);
+	r.run(2400);
+	check(energy(read()) == 0, "historical blank closes at 3 V");
+	connect(m, Scan::BLANK_INPUT, 10.f);
+	r.run(2400);
+	const auto open = read();
+	set(Scan::DCU_PEDESTAL_PARAM, 0.4f);
+	r.run(2400);
+	check(energy(read()) > energy(open) && energy(open) > 0, "10 V unblanks and the rescan pedestal lifts black");
+	check(m.outputs[Scan::VIDEO_BUS_OUTPUT].getVoltage() == m.outputs[Scan::VIDEO_BUS_2_OUTPUT].getVoltage(),
+		"both output sockets carry one DCU beam field");
+
+	Rig restored;
+	auto* saved = m.paramsToJson();
+	restored.scan.paramsFromJson(saved);
+	json_decref(saved);
+	check(restored.scan.params[Scan::DCU_MODE_PARAM].getValue() == Weave
+		&& restored.scan.params[Scan::DCU_B_END_LEVEL_PARAM].getValue() == 1.f, "Rack stores DCU mode and endpoint parameters");
+	auto* legacy = json_load_file("presets/ScanProcessor/00 Original Scan.vcvm", 0, nullptr);
+	check(legacy != nullptr, "legacy panel preset is present");
+	if (legacy) {
+		restored.scan.paramsFromJson(json_object_get(legacy, "params"));
+		json_decref(legacy);
+	}
+	check(restored.scan.params[Scan::DCU_MODE_PARAM].getValue() == Off
+		&& restored.scan.params[Scan::DCU_B_END_LEVEL_PARAM].getValue() == 0.f, "legacy preset restores original behavior after DCU");
+	videoExternalFrameRelease(src);
 }
 
 void visibility() {
@@ -456,6 +765,11 @@ int main() {
 	panel();
 	alternating();
 	longFields();
+	captureCoverage();
+	retainedPhase();
+	traceProfiles();
+	routingAndSlotRetry();
+	dcu();
 	visibility();
 	pictures();
 	std::printf("scan_processor_module_test: %d checks, %d failures\n", checks, failures);

@@ -1113,6 +1113,37 @@ void testFractionalSides() {
 	saveSheet("shapes_fractional_sides.png", sheet, 3, kSheetW, kSheetH);
 }
 
+void testTinyRoundedOutline() {
+	shapes_math::ShapesControls controls;
+	controls.aspect = 0.5f;
+	controls.matte = 1.f;
+	ShapesParams p = shapes_math::shapesParams(controls);
+	for (float point : {0.f, 0.6f}) {
+		p.point = point;
+		p.round = 0.f;
+		const Frame sharp = render(p, 720, 540);
+		const auto sharpScene = sf::makeScene(p, 720, 540, false);
+		for (float rounding : {1e-7f, 1e-5f}) {
+			p.round = rounding;
+			const Frame rounded = render(p, 720, 540);
+			check(maxDiff(rounded, sharp) <= 2,
+				label("ASPECT 2, POINT %.2f: ROUND %.1e preserves the outline", point, rounding));
+			const auto scene = sf::makeScene(p, 720, 540, false);
+			checkNear(scene.shape.oa.reach, sharpScene.shape.oa.reach,
+				1e-5, "the shared CPU/GPU outline retains the outer corners");
+		}
+	}
+
+	p.size = 1e-7f;
+	p.point = 0.6f;
+	for (float rounding : {0.25f, 0.6f}) {
+		p.round = rounding;
+		const auto tiny = sf::makeScene(p, 720, 540, false);
+		check(tiny.shape.a.invLen2 > 0.f && tiny.shape.a.startY > 0.f, "a tiny rounded star retains its straight runs");
+		check(sf::polylineDistance(tiny.shape.oa, 0.f, 0.f) < 0.f, "a tiny positive size still has an inside");
+	}
+}
+
 void testRoundAndPoint() {
 	std::printf("Shapes ROUND and POINT: corners soften to a circle, sides pull in to a star\n");
 	const double a = 0.4;
@@ -3271,6 +3302,7 @@ int main(int argc, char** argv) {
 	testPolygons();
 	testFractionalSides();
 	testRoundAndPoint();
+	testTinyRoundedOutline();
 	testPlacement();
 	testCvDriven();
 	testRepeat();

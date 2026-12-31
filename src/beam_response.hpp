@@ -105,4 +105,61 @@ inline void finish(crt::EnergyField& history, const crt::EnergyField& light, con
 	});
 }
 
+// Separate spinning-path optical finish so stationary callers use finish() unchanged.
+// Rotated SPOT X blurs along the turned scanline direction (cosSpin, -sinSpin) while keeping
+// screen-relative convergence shift and persistence.
+inline void finishRotated(crt::EnergyField& history, const crt::EnergyField& light, const Params& p,
+		float pitch, float retention, double now, double& last, float cosSpin, float sinSpin) {
+	if (!p.active()) return;
+	const float sigma = std::min(8.f, p.spotX * pitch);
+	const int radius = sigma > 0.01f ? static_cast<int>(std::ceil(2.5f * sigma)) : 0;
+	if (!radius) {
+		finish(history, light, p, pitch, retention, now, last);
+		return;
+	}
+	const Exposure exposure(p, retention, now, last);
+	const int w = history.width(), h = history.height();
+	std::array<float, 41> kernel {};
+	float sum = 0.f;
+	for (int t = -radius; t <= radius; ++t) {
+		kernel[t + radius] = std::exp(-0.5f * t * t / (sigma * sigma));
+		sum += kernel[t + radius];
+	}
+	for (float& v : kernel) v /= sum;
+	float shiftX[3];
+	for (int c = 0; c < 3; ++c) shiftX[c] = -std::clamp(p.offset[c], -0.1f, 0.1f) * w;
+	const float* src = light.data();
+	const size_t rowStride = static_cast<size_t>(w) * 3u;
+	render_pool::parallelSpan(h, 8u, [&](size_t lo, size_t hi) {
+		for (size_t y = lo; y < hi; ++y) {
+			float* dest = history.data() + y * rowStride;
+			const float fy = static_cast<float>(y);
+			for (int x = 0; x < w; ++x) {
+				const float fx = static_cast<float>(x);
+				for (int c = 0; c < 3; ++c) {
+					float v = 0.f;
+					const float sx0 = fx + shiftX[c];
+					for (int t = -radius; t <= radius; ++t) {
+						const float px = sx0 + static_cast<float>(t) * cosSpin;
+						const float py = fy - static_cast<float>(t) * sinSpin;
+						const int ix = static_cast<int>(std::floor(px));
+						const int iy = static_cast<int>(std::floor(py));
+						const float ax = px - static_cast<float>(ix);
+						const float ay = py - static_cast<float>(iy);
+						auto sampleAt = [&](int sx, int sy) -> float {
+							if (sx < 0 || sx >= w || sy < 0 || sy >= h) return 0.f;
+							return src[static_cast<size_t>(sy) * rowStride + static_cast<size_t>(sx) * 3u + c];
+						};
+						const float top = sampleAt(ix, iy) * (1.f - ax) + sampleAt(ix + 1, iy) * ax;
+						const float bot = sampleAt(ix, iy + 1) * (1.f - ax) + sampleAt(ix + 1, iy + 1) * ax;
+						v += kernel[t + radius] * (top + ay * (bot - top));
+					}
+					const int i = 3 * x + c;
+					dest[i] = exposure.keep[c] * dest[i] + exposure.add[c] * v;
+				}
+			}
+		}
+	});
+}
+
 }  // namespace beam_response

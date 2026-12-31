@@ -5,6 +5,7 @@
 #include "display_recorder.hpp"
 #include "display_picture_size.hpp"
 #include "display_select.hpp"
+#include "display_upload.hpp"
 #include "panel_style.hpp"
 #include "video_bus.hpp"
 #include "render_service.hpp"
@@ -67,7 +68,7 @@ constexpr float kCaptureLabelDxMm = rasterlab_panel::R_BUTTON + rasterlab_panel:
 
 // Cue timing, in seconds.
 constexpr double kPictureWaitSeconds = 1.0;   // a press waits this long for a picture to draw, then fails
-constexpr double kShotFlashSeconds = 0.25;    // white blink on the SHOT light: the screenshot was handed over
+constexpr double kShotFlashSeconds = 0.25;    // white blink on the SHOT light: the screenshot was saved
 constexpr double kFailCueSeconds = 1.2;       // red pulses: a screenshot or recording failed
 constexpr double kFailPulseSeconds = 0.4;     // one pulse is on for half of this
 constexpr double kBadgeFailSeconds = 4.0;     // "REC FAILED" stays on the screen this long
@@ -206,17 +207,15 @@ struct Display : Module {
 	std::atomic<int> selectedInput {0}; // audio thread and Input menu; saved in patch JSON
 	dsp::BooleanTrigger selTrigger; // audio thread only
 	std::atomic<int> selectedBus {1};
-	std::atomic<bool> hasSignal {false};
 	// Panel width in HP. Set from the context menu and saved in patch JSON. UI thread only.
 	int panelHp = kDefaultHp;
 
 	// ---- SHOT and REC ---------------------------------------------------------------------------
 	//
-	// Threads. process() runs on the audio thread and only counts button presses. Everything else runs on
-	// the UI thread: uiTick() once per UI frame (from the widget's step()), onFrame() from the screen's
-	// draw() with the picture that was just drawn. The UI thread copies the picture and nothing more. PNG
-	// encoding and writing happen on the ShotWriter's thread, and the recorder paces, converts and
-	// encodes on its own thread, so a press never waits for the disk or the encoder.
+	// process() counts presses on the audio thread. uiTick() handles them on the UI thread, and
+	// onFrame() takes pixels from the render service. In thread mode, an active recorder also gets
+	// frames directly from the render service's thread. The screenshot and recorder workers handle
+	// encoding and writing, so a press never waits for the disk or the encoder.
 	//
 	// No dialog ever opens from a button. The folder picker is in the right-click menu only.
 
@@ -242,7 +241,7 @@ struct Display : Module {
 
 	unsigned handledShotPresses = 0;
 	unsigned handledRecPresses = 0;
-	bool pendingShot = false;      // SHOT pressed; waiting for the next picture the screen draws
+	unsigned pendingShots = 0;     // waiting for the next finished picture
 	double pendingShotAt = 0.0;
 	bool pendingRecStart = false;  // REC pressed; waiting for the first picture
 	double pendingRecAt = 0.0;
@@ -260,7 +259,6 @@ struct Display : Module {
 	double recFailAt = -1e9;
 	float recGlow = 0.f;           // brightness of the REC light, 0 to 1, shared with the screen badge
 	bool badgeFailed = false;
-	double recStartedAt = 0.0;     // nowSeconds() when the recorder's session was created; the REC tooltip's clock
 	std::string recFailureText;    // why the last recording failed; empty once a new one starts or none failed
 	std::string shotStatusText = "Screenshot ready";  // the SHOT tooltip
 	int pictureLines = displayPreferredLines.load();  // "Picture size": most rows of the picture; UI thread only, saved in the patch
@@ -294,7 +292,7 @@ struct Display : Module {
 			recording->requestStop();
 		}
 		for (auto& recording : finishing) {
-			if (recording->waitUntilDone(kCloseWaitMs)) {
+			if (recording->close(kCloseWaitMs)) {
 				reportFinished(*recording);
 			}
 			else {
@@ -305,20 +303,22 @@ struct Display : Module {
 		// shotWriter's destructor writes any screenshots still queued and stops its thread.
 	}
 
-	void process(const ProcessArgs& args) override {
+	void processInputs(const ProcessArgs& args) {
 		int selection = selectedInput.load(std::memory_order_relaxed);
 		if (selTrigger.process(params[SEL_PARAM].getValue() > 0.f)) {
 			selection = displayNextInput(selection);
 			selectedInput.store(selection, std::memory_order_relaxed);
 		}
-		const int inputId = BUS_A_INPUT + selection;
-		const bool connected = inputs[inputId].isConnected();
-		const float inputVoltage = connected ? inputs[inputId].getVoltage() : 0.f;
-		outputs[THRU_OUTPUT].setVoltage(videoThruVoltage(connected, inputVoltage));
-		const int busId = displayInputBusId(selection, connected, inputVoltage);
+		Input& input = inputs[BUS_A_INPUT + selection];
+		Output& thru = outputs[THRU_OUTPUT];
+		const int channels = input.getChannels();
+		thru.setChannels(channels);
+		for (int channel = 0; channel < channels; ++channel) {
+			thru.setVoltage(input.getVoltage(channel), channel);
+		}
+		const int busId = displayInputBusId(selection, channels > 0, channels > 0 ? input.getVoltage() : 0.f);
 		const bool active = videoBusIsActive(busId);
 		selectedBus.store(busId, std::memory_order_relaxed);
-		hasSignal.store(active, std::memory_order_relaxed);
 		for (int i = 0; i < 3; ++i) {
 			lights[SEL_A_LIGHT + i * 2].setBrightnessSmooth(selection == i && active ? 1.f : 0.f, args.sampleTime);
 			lights[SEL_A_LIGHT_RED + i * 2].setBrightnessSmooth(selection == i && !active ? 1.f : 0.f, args.sampleTime);
@@ -337,7 +337,10 @@ struct Display : Module {
 				display_recorder::voltsToSample(inputs[AUDIO_R_INPUT].getVoltageSum()), left, right);
 			audioInput.push(args.sampleRate, left, right);
 		}
+	}
 
+	void process(const ProcessArgs& args) override {
+		processInputs(args);
 		// Presses are counted here, at audio rate, so even a very short click is seen. The UI thread acts on them.
 		if (shotTrigger.process(params[SHOT_PARAM].getValue() > 0.f)) {
 			shotPresses.fetch_add(1u, std::memory_order_relaxed);
@@ -347,8 +350,14 @@ struct Display : Module {
 		}
 	}
 
+	void processBypass(const ProcessArgs& args) override {
+		// Keep monitoring the current inputs for THRU and any take already in progress.
+		processInputs(args);
+	}
+
 	int snapshotBusId() const {
-		return selectedBus.load(std::memory_order_relaxed);
+		const int busId = selectedBus.load(std::memory_order_relaxed);
+		return videoBusIsActive(busId) ? busId : 0;
 	}
 
 	json_t* dataToJson() override {
@@ -388,9 +397,8 @@ struct Display : Module {
 		// Button presses counted by process(). Several in one frame (a stalled UI) are handled in order.
 		const unsigned shots = shotPresses.load(std::memory_order_relaxed);
 		if (shots != handledShotPresses) {
+			queueShots(shots - handledShotPresses, now);
 			handledShotPresses = shots;
-			pendingShot = true;
-			pendingShotAt = now;
 		}
 		const unsigned recs = recPresses.load(std::memory_order_relaxed);
 		while (handledRecPresses != recs) {
@@ -399,8 +407,11 @@ struct Display : Module {
 		}
 
 		// A press that never got a picture: the screen is not being drawn (scrolled away), or the signal is gone.
-		if (pendingShot && now - pendingShotAt > kPictureWaitSeconds) {
-			pendingShot = false;
+		if (snapshotBusId() == 0) {
+			onNoSignal();
+		}
+		if (pendingShots && now - pendingShotAt > kPictureWaitSeconds) {
+			pendingShots = 0;
 			shotFailed(now, "no picture to save (is the Display on screen?)");
 		}
 		if (pendingRecStart && now - pendingRecAt > kPictureWaitSeconds) {
@@ -414,6 +425,9 @@ struct Display : Module {
 		while (shotWriter.pollResult(shot)) {
 			if (shot.ok) {
 				INFO("Display: screenshot saved to %s", shot.path.c_str());
+				shotOkAt = now;
+				shotFailAt = -1e9;
+				shotStatusText = "Screenshot saved";
 			}
 			else {
 				shotFailed(now, shot.error);
@@ -428,8 +442,8 @@ struct Display : Module {
 	// only valid during the call, so this copies what it needs.
 	void onFrame(const unsigned char* rgba, int width, int height) {
 		const double now = nowSeconds();
-		if (pendingShot) {
-			pendingShot = false;
+		while (pendingShots) {
+			--pendingShots;
 			takeShot(now, rgba, width, height);
 		}
 		if (pendingRecStart) {
@@ -444,8 +458,8 @@ struct Display : Module {
 	// Called from draw() when the screen shows no picture (no signal). A press waiting for a picture fails at once.
 	void onNoSignal() {
 		const double now = nowSeconds();
-		if (pendingShot) {
-			pendingShot = false;
+		if (pendingShots) {
+			pendingShots = 0;
 			shotFailed(now, "no picture to save (NO VIDEO)");
 		}
 		if (pendingRecStart) {
@@ -478,13 +492,16 @@ struct Display : Module {
 			shotFailed(now, "earlier screenshots are still being saved");
 			return;
 		}
-		shotOkAt = now;
-		shotStatusText = "Screenshot saved";
+		shotStatusText = "Saving screenshot";
 	}
 
 	void toggleRecording(double now) {
 		if (recordingOn) {
 			stopRecording();
+			return;
+		}
+		if (snapshotBusId() == 0) {
+			recFailed(now, "no picture to record (NO VIDEO)");
 			return;
 		}
 		if (!display_recorder::platformSupportsRecording()) {
@@ -498,10 +515,21 @@ struct Display : Module {
 		pendingRecAt = now;
 	}
 
-	void requestShot() {
-		const double now = nowSeconds();
-		pendingShot = true;
+	void queueShots(unsigned count, double now) {
+		if (snapshotBusId() == 0) {
+			shotFailed(now, "no picture to save (NO VIDEO)");
+			return;
+		}
+		const unsigned capacity = display_capture::ShotWriter::kMaxQueued - pendingShots;
+		pendingShots += std::min(count, capacity);
 		pendingShotAt = now;
+		if (count > capacity) {
+			shotFailed(now, "too many screenshots requested");
+		}
+	}
+
+	void requestShot() {
+		queueShots(1, nowSeconds());
 	}
 
 	void requestToggleRecording() {
@@ -518,7 +546,7 @@ struct Display : Module {
 	}
 
 	double recElapsedSeconds() const {
-		return (recordingOn && session) ? std::max(0.0, nowSeconds() - recStartedAt) : 0.0;
+		return (recordingOn && session) ? session->elapsedSeconds() : 0.0;
 	}
 
 	void startRecording(const unsigned char* rgba, int width, int height) {
@@ -542,7 +570,6 @@ struct Display : Module {
 		session = std::make_shared<display_recorder::Session>(std::move(options), rgba, width, height);
 		recWidth = width;
 		recHeight = height;
-		recStartedAt = nowSeconds();
 	}
 
 	// Second REC press. Returns at once: the worker writes the last frame and closes the file, and
@@ -620,6 +647,7 @@ struct Display : Module {
 	void shotFailed(double now, const std::string& why) {
 		WARN("Display: screenshot failed: %s", why.c_str());
 		shotFailAt = now;
+		shotOkAt = -1e9;
 		shotStatusText = "Screenshot failed: " + why;
 	}
 
@@ -629,7 +657,7 @@ struct Display : Module {
 		recFailureText = why.empty() ? std::string("unknown error") : why;
 	}
 
-	// SHOT light: a white blink when a screenshot was handed to the writer, red pulses when one failed.
+	// SHOT light: a white blink when a screenshot was saved, red pulses when one failed.
 	// REC light: lit the whole time a recording runs (it breathes between 45 % and 100 %, never off),
 	// and a fast red flicker when a recording failed. The lights belong to the UI thread: process() never writes them.
 	void updateLights(double now) {
@@ -814,7 +842,9 @@ struct FullscreenPicture : OpaqueWidget {
 			nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
 			const float textWidth = nvgTextBounds(args.vg, 0.f, 0.f, text.c_str(), nullptr, nullptr);
 			const float width = padding + dotRadius * 2.f + gap + textWidth + padding;
-			lastRecBadgeRect = Rect(Vec(margin, margin), Vec(width, height));
+			if (!failed) {
+				lastRecBadgeRect = Rect(Vec(margin, margin), Vec(width, height));
+			}
 			badgeBottom = margin + height + 8.f;
 			nvgBeginPath(args.vg);
 			nvgRoundedRect(args.vg, margin, margin, width, height, height * 0.5f);
@@ -898,7 +928,7 @@ struct FullscreenPicture : OpaqueWidget {
 		hasMouse = true;
 		OpaqueWidget::onButton(e);
 		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
-			if (lastRecBadgeRect.size.x > 0.f && lastRecBadgeRect.contains(e.pos)) {
+			if (queryHud && queryHud().recording && lastRecBadgeRect.size.x > 0.f && lastRecBadgeRect.contains(e.pos)) {
 				if (onToggleRec) onToggleRec();
 				e.consume(this);
 				return;
@@ -962,6 +992,7 @@ struct DisplayFrameWidget : TransparentWidget {
 	int nvgImage = 0;
 	int imageWidth = 0;
 	int imageHeight = 0;
+	std::vector<unsigned char> opaqueUpload;
 
 	std::shared_ptr<int> lifetime = std::make_shared<int>(0);
 	bool presenting = false;
@@ -1145,7 +1176,7 @@ struct DisplayFrameWidget : TransparentWidget {
 			if (drawFeeds) {
 				module->onNoSignal();
 			}
-			if (!fullscreen) drawLabel(args, "NO VIDEO");
+			drawLabel(args, picture.cycle ? "CYCLE" : "NO VIDEO");
 			if (!fullscreen) drawFrame(args);
 			return;
 		}
@@ -1161,13 +1192,13 @@ struct DisplayFrameWidget : TransparentWidget {
 				if (nvgImage) {
 					nvgDeleteImage(args.vg, nvgImage);
 				}
-				nvgImage = nvgCreateImageRGBA(args.vg, width, height, 0, rgba.data());
+				nvgImage = nvgCreateImageRGBA(args.vg, width, height, 0, display_upload::opaquePixels(rgba, opaqueUpload));
 				imageWidth = width;
 				imageHeight = height;
 			}
 			else if (picture.fresh) {
 				// Thread mode: a picture this widget has already uploaded is not uploaded again.
-				nvgUpdateImage(args.vg, nvgImage, rgba.data());
+				nvgUpdateImage(args.vg, nvgImage, display_upload::opaquePixels(rgba, opaqueUpload));
 			}
 		}
 
@@ -1179,7 +1210,7 @@ struct DisplayFrameWidget : TransparentWidget {
 		}
 
 		// The bus graph loops back on itself (or is too deep). The last good frame is shown.
-		if (picture.cycle && !fullscreen) {
+		if (picture.cycle) {
 			drawLabel(args, "CYCLE");
 		}
 		if (!fullscreen) drawFrame(args);
@@ -1369,7 +1400,7 @@ struct DisplayWidget : ModuleWidget {
 			if (!d) {
 				return std::string("Recording");
 			}
-			return display_capture::recTooltipText(d->recordingOn, nowSeconds() - d->recStartedAt, d->recFailureText);
+			return display_capture::recTooltipText(d->recordingOn, d->recElapsedSeconds(), d->recFailureText);
 		};
 		addChild(recLight);
 		recLabel = createPanelTextAt(Vec(0.f, 0.f), "REC", LABEL_MM, NVG_ALIGN_LEFT);
@@ -1562,7 +1593,13 @@ struct DisplayWidget : ModuleWidget {
 			for (int choice : kHpChoices) {
 				sub->addChild(createCheckMenuItem(std::to_string(choice) + " HP", "",
 					[this, choice]() { return hp == choice; },
-					[this, choice]() { applyPanelHp(choice); }));
+					[this, choice]() {
+						const bool grows = choice > hp;
+						applyPanelHp(choice);
+						if (grows && APP && APP->scene && APP->scene->rack) {
+							APP->scene->rack->setModulePosNearest(this, box.pos);
+						}
+					}));
 			}
 		}));
 	}

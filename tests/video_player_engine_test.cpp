@@ -178,6 +178,8 @@ struct Probe {
 	double ptsOffset = 0.0;
 	// Added to the duration the file reports, as for a file whose video track ends before its audio.
 	double extraDuration = 0.0;
+	double lastFrameDuration = 0.0;
+	bool rejectBadCache = false;
 	int width = 8;
 	int height = 6;
 	// May change between loads.
@@ -251,7 +253,8 @@ public:
 			std::lock_guard<std::mutex> lock(probe_->mutex);
 			probe_->opened.push_back(path);
 		}
-		if (probe_->failOpen.load()) {
+		if (probe_->failOpen.load() ||
+			(probe_->rejectBadCache && readLines(path) == std::vector<std::string>{"bad cache"})) {
 			error_ = "fake open failure";
 			return false;
 		}
@@ -274,6 +277,7 @@ public:
 		out.rgba[1] = static_cast<unsigned char>((index_ >> 8) & 255);
 		out.rgba[3] = 255;
 		out.presentationSeconds = probe_->ptsOffset + static_cast<double>(index_) / probe_->fps;
+		out.durationSeconds = index_ == probe_->frames - 1 ? probe_->lastFrameDuration : 0.0;
 		++index_;
 		return true;
 	}
@@ -634,6 +638,51 @@ void testPlayToEnd() {
 	CHECK(rig.probe.lastShown() == 0);
 	CHECK(rig.engine->snapshot().positionSeconds < 0.001);
 	CHECK(rig.engine->endCount() == 1);
+}
+
+void testHeldLastFrameAndLoop() {
+	currentTest = "held last frame and loop boundary";
+	Rig rig(Setup(), 3, 10.0);
+	rig.probe.lastFrameDuration = 0.4;
+	rig.probe.extraDuration = 1.5;  // container length includes longer audio
+	rig.engine->loadFile(makeMedia("held.mp4"));
+	CHECK(waitState(*rig.engine, TransportState::Ready));
+	rig.engine->setLoop(true);
+	rig.engine->requestPlayToggle();
+	CHECK(waitState(*rig.engine, TransportState::Playing));
+	CHECK(waitFor([&] { return rig.probe.lastShown() == 2 || rig.engine->endCount() > 0; }));
+	sleepMs(180);
+	CHECK(rig.probe.lastShown() == 2);
+	CHECK(rig.engine->endCount() == 0);
+	CHECK(waitFor([&] { return rig.engine->endCount() == 1; }));
+	rig.engine->setLoop(false);
+	CHECK(waitState(*rig.engine, TransportState::Ended));
+	CHECK(near(rig.engine->snapshot().positionSeconds, 0.6, 1e-6));
+	CHECK(rig.engine->endCount() == 2);
+}
+
+void testTransportOrder() {
+	currentTest = "order of queued stop and play";
+	Rig rig(Setup(), 100, 50.0);
+	rig.engine->loadFile(makeMedia("ordered.mp4"));
+	CHECK(waitState(*rig.engine, TransportState::Ready));
+
+	// Keep the worker occupied in one seek so all the following events arrive together.
+	rig.probe.seekSleepMs = 160;
+	rig.engine->requestSeek(0.5);
+	CHECK(waitFor([&] { return rig.probe.seeks.load() == 1; }));
+	rig.engine->requestStop();
+	rig.engine->requestPlayToggle();
+	CHECK(waitState(*rig.engine, TransportState::Playing));
+
+	rig.engine->requestSeek(0.5);
+	CHECK(waitFor([&] { return rig.probe.seeks.load() == 2; }));
+	rig.engine->requestPlayToggle();
+	rig.engine->requestStop();
+	rig.engine->requestPlayToggle();
+	rig.engine->requestPlayToggle();
+	CHECK(waitState(*rig.engine, TransportState::Ready));
+	CHECK(rig.probe.lastShown() == 0);
 }
 
 void testPlayAgainFromEnded() {
@@ -1158,6 +1207,7 @@ void testDecoderProblems() {
 	CHECK(waitState(*middle.engine, TransportState::Error, 4.0));
 	CHECK_TEXT(middle.engine->snapshot().message, msgDecodeFailed(path));
 	CHECK(!middle.engine->isPlaying());
+	CHECK(!middle.engine->hasFrame());
 	middle.engine->requestPlayToggle();
 	sleepMs(80);
 	CHECK(middle.engine->snapshot().state == TransportState::Error);
@@ -1197,6 +1247,13 @@ void testLinkSorting() {
 	sleepMs(80);
 	CHECK_TEXT(rig.engine->snapshot().message, msgUnsupportedUrl());
 	CHECK(rig.engine->snapshot().state == TransportState::Ready);
+
+	rig.engine->loadLink("abc");
+	rig.engine->loadLink("and/or");
+	CHECK(waitFor([&] { return rig.engine->snapshot().message == "Enter a video file path or a YouTube link."; }));
+	CHECK(rig.engine->snapshot().state == TransportState::Ready);
+	CHECK(rig.engine->hasFrame());
+	CHECK_TEXT(rig.engine->settings().filePath, path);
 }
 
 void testYtDlpMissing() {
@@ -1382,6 +1439,34 @@ void testYtDlpFailures() {
 		rig.engine->loadLink(kWatchUrl);
 		CHECK(waitState(*rig.engine, TransportState::Ready, 10.0));
 		CHECK(readLines(logPath()).size() == 1);
+	}
+}
+
+void testCorruptCacheRecovery() {
+	currentTest = "corrupt cache recovery";
+	Setup setup;
+	setup.cacheDir = gRoot + "/cache-corrupt";
+	fs::create_directories(setup.cacheDir);
+	const std::string path = cachePathForId(setup.cacheDir, kId);
+	writeFile(path, "bad cache");
+
+	// A failed recovery leaves the original file available, and the link can be retried.
+	setup.ytDlpDirs = {makeYtDlpDir("corrupt-fail", "corrupt-fail", kBodyFail)};
+	{
+		Rig rig(setup);
+		rig.probe.rejectBadCache = true;
+		rig.engine->loadLink(kWatchUrl);
+		CHECK(waitState(*rig.engine, TransportState::Error));
+		CHECK(readLines(path) == std::vector<std::string>{"bad cache"});
+	}
+	setup.ytDlpDirs = {makeYtDlpDir("corrupt-ok", "corrupt-ok", kBodyOk)};
+	{
+		Rig rig(setup);
+		rig.probe.rejectBadCache = true;
+		rig.engine->loadLink(kWatchUrl);
+		CHECK(waitState(*rig.engine, TransportState::Ready));
+		CHECK(readLines(path) == std::vector<std::string>{"fake video bytes"});
+		CHECK(rig.engine->hasFrame());
 	}
 }
 
@@ -2358,6 +2443,8 @@ int main() {
 	testIdleEngine();
 	testLoadFile();
 	testPlayToEnd();
+	testHeldLastFrameAndLoop();
+	testTransportOrder();
 	testPlayAgainFromEnded();
 	testPauseAndResume();
 	testStopWhilePlaying();
@@ -2379,6 +2466,7 @@ int main() {
 	testYtDlpDownloadAndCache();
 	testYtDlpSearchOrder();
 	testYtDlpFailures();
+	testCorruptCacheRecovery();
 	testYtDlpRefusedDownload();
 	testYtDlpProgressAndButtons();
 	testYtDlpStopsWithEngine();

@@ -46,6 +46,7 @@ struct SessionShared {
 	std::string path;
 	std::string error;
 	SessionStats stats;
+	std::chrono::steady_clock::time_point created = std::chrono::steady_clock::now();
 };
 
 namespace {
@@ -318,7 +319,8 @@ void runSession(SessionShared& s, std::string& chosenPath) {
 		long long now;
 		if (audioOn) {
 			const float producerRate = ring->sampleRate();
-			if (producerRate > 0.f && std::fabs(producerRate - static_cast<float>(audioRate)) > 0.5f) {
+			if (ring->rateChanged() ||
+				(producerRate > 0.f && std::fabs(producerRate - static_cast<float>(audioRate)) > 0.5f)) {
 				rateChanged = true;  // the engine's rate changed: end the recording here, cleanly
 				break;
 			}
@@ -401,7 +403,7 @@ void runSession(SessionShared& s, std::string& chosenPath) {
 		// Never cut sound off: the movie lasts at least as long as the audio, and at least one picture.
 		endSeconds = std::max(static_cast<double>(lastWritten + 1) * period,
 			static_cast<double>(audioWritten) / static_cast<double>(audioRate));
-		stats.stoppedForRateChange = rateChanged;
+		stats.stoppedForRateChange = rateChanged || ring->rateChanged();
 	}
 	publishStats(s, stats);
 	if (!sink->finish(endSeconds)) {
@@ -472,15 +474,20 @@ Session::Session(SessionOptions options, const unsigned char* firstRgba, int wid
 }
 
 Session::~Session() {
-	if (!shared)
-		return;
-	requestStop();
-	if (worker.joinable()) {
-		if (waitUntilDone(kShutdownWaitMs))
-			worker.join();
-		else
-			worker.detach();  // the encoder is stuck; the worker ends on its own and releases its state
+	close(kShutdownWaitMs);
+}
+
+bool Session::close(int timeoutMs) {
+	if (!worker.joinable()) {
+		return waitUntilDone(0);
 	}
+	requestStop();
+	if (waitUntilDone(timeoutMs)) {
+		worker.join();
+		return true;
+	}
+	worker.detach();  // the worker holds all of its own state until the encoder returns
+	return false;
 }
 
 void Session::submit(const unsigned char* rgba, int width, int height) {
@@ -544,6 +551,14 @@ std::string Session::error() const {
 SessionStats Session::stats() const {
 	std::lock_guard<std::mutex> lock(shared->mutex);
 	return shared->stats;
+}
+
+double Session::elapsedSeconds() const {
+	const SessionOptions& options = shared->options;
+	if (options.audio && options.audioSampleRate > 0) {
+		return static_cast<double>(options.audio->capturedFrames()) / options.audioSampleRate;
+	}
+	return std::chrono::duration<double>(Clock::now() - shared->created).count();
 }
 
 int Session::outputWidth() const {

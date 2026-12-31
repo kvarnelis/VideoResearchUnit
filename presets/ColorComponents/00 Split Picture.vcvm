@@ -1,0 +1,16 @@
+{
+  "plugin": "VideoResearchUnit",
+  "model": "ColorComponents",
+  "version": "2.9.0",
+  "params": [
+    {
+      "id": 0,
+      "value": 0.0
+    },
+    {
+      "id": 1,
+      "value": 0.0
+    }
+  ],
+  "data": {}
+}

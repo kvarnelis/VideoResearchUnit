@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
-#include <sstream>
 
 namespace {
 NSString* nsStringFromStd(const std::string& value) {
@@ -151,6 +150,10 @@ private:
 class MacSyphonOutputBridge final : public SyphonOutputBridge {
 public:
 	~MacSyphonOutputBridge() override {
+		stop();
+	}
+
+	void stop() override {
 		@autoreleasepool {
 			if (server) {
 				[server stop];
@@ -158,6 +161,7 @@ public:
 				server = nil;
 			}
 		}
+		serverContext = nullptr;
 	}
 
 	bool isAvailable() const override {
@@ -193,11 +197,7 @@ public:
 
 			GlStateGuard glState;
 			if (!server || serverContext != currentContext) {
-				if (server) {
-					[server stop];
-					[server release];
-					server = nil;
-				}
+				stop();
 
 				server = [[RLSyphonOpenGLServer alloc] initWithName:nsStringFromStd(serverName) context:currentContext options:nil];
 				serverContext = currentContext;
@@ -236,140 +236,292 @@ private:
 	std::string lastErrorText;
 };
 
+
+namespace {
+class ScopedCglContext {
+public:
+	explicit ScopedCglContext(CGLContextObj requested) : previous(CGLGetCurrentContext()) {
+		if (requested && requested != previous) {
+			changed = CGLSetCurrentContext(requested) == kCGLNoError;
+			valid = changed;
+		}
+		else {
+			valid = previous != nullptr;
+		}
+	}
+
+	~ScopedCglContext() {
+		if (changed) {
+			CGLSetCurrentContext(previous);
+		}
+	}
+
+	bool valid = false;
+
+private:
+	CGLContextObj previous = nullptr;
+	bool changed = false;
+};
+
+CGLContextObj createInputContext() {
+	const CGLPixelFormatAttribute attributes[] = {
+		kCGLPFAAccelerated,
+		kCGLPFAOpenGLProfile, static_cast<CGLPixelFormatAttribute>(kCGLOGLPVersion_Legacy),
+		static_cast<CGLPixelFormatAttribute>(0)
+	};
+	CGLPixelFormatObj format = nullptr;
+	GLint count = 0;
+	if (CGLChoosePixelFormat(attributes, &format, &count) != kCGLNoError || !format) {
+		return nullptr;
+	}
+	CGLContextObj context = nullptr;
+	CGLError error = CGLCreateContext(format, nullptr, &context);
+	CGLDestroyPixelFormat(format);
+	return error == kCGLNoError ? context : nullptr;
+}
+
+// The destination supplied to glReadPixels is CPU memory with tightly packed rows.
+class PixelPackGuard {
+public:
+	PixelPackGuard() {
+		glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &buffer);
+		glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+		glGetIntegerv(GL_PACK_ROW_LENGTH, &rowLength);
+		glGetIntegerv(GL_PACK_SKIP_ROWS, &skipRows);
+		glGetIntegerv(GL_PACK_SKIP_PIXELS, &skipPixels);
+		glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+		glPixelStorei(GL_PACK_ALIGNMENT, 1);
+		glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+		glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+		glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+	}
+
+	~PixelPackGuard() {
+		glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(buffer));
+		glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+		glPixelStorei(GL_PACK_ROW_LENGTH, rowLength);
+		glPixelStorei(GL_PACK_SKIP_ROWS, skipRows);
+		glPixelStorei(GL_PACK_SKIP_PIXELS, skipPixels);
+	}
+
+private:
+	GLint buffer = 0;
+	GLint alignment = 4;
+	GLint rowLength = 0;
+	GLint skipRows = 0;
+	GLint skipPixels = 0;
+};
+}
+
 class MacSyphonInputBridge final : public SyphonInputBridge {
 public:
+	explicit MacSyphonInputBridge(bool allowOffscreen) : allowOffscreen(allowOffscreen) {}
+
 	~MacSyphonInputBridge() override {
-		@autoreleasepool {
-			if (currentImage) {
-				[currentImage release];
-				currentImage = nil;
-			}
-			if (client) {
-				[client stop];
-				[client release];
-				client = nil;
-			}
-		}
+		disconnect();
 	}
 
 	bool isAvailable() const override {
 		return true;
 	}
 
-	std::vector<std::string> serverNames() const override {
-		std::vector<std::string> names;
+	std::vector<SyphonServerInfo> servers() const override {
+		std::vector<SyphonServerInfo> descriptions;
 		@autoreleasepool {
-			NSArray* servers = [[RLSyphonServerDirectory sharedDirectory] servers];
-			for (NSDictionary* serverDescription in servers) {
-				names.push_back(displayNameForServer(serverDescription));
+			for (NSDictionary* server in [[RLSyphonServerDirectory sharedDirectory] servers]) {
+				const std::string uuid = stdStringFromNSString(server[RLSyphonServerDescriptionUUIDKey]);
+				if (!uuid.empty()) {
+					descriptions.push_back({displayNameForServer(server), uuid});
+				}
 			}
 		}
-		return names;
+		return descriptions;
 	}
 
 	bool connect(const std::string& serverName) override {
-		@autoreleasepool {
-			NSDictionary* match = nil;
-			NSArray* servers = [[RLSyphonServerDirectory sharedDirectory] servers];
-			for (NSDictionary* serverDescription in servers) {
-				if (!serverName.empty() && displayNameForServer(serverDescription) == serverName) {
-					match = serverDescription;
-					break;
+		std::string uuid;
+		for (const auto& server : servers()) {
+			if (server.name == serverName) {
+				if (!uuid.empty()) {
+					disconnect();
+					lastErrorText = "Multiple Syphon servers share the name: " + serverName;
+					return false;
 				}
+				uuid = server.uuid;
 			}
+		}
+		return connectServer(uuid);
+	}
 
-			if (!match) {
-				lastErrorText = "Syphon server is not running: " + serverName;
-				return false;
+	bool connectServer(const std::string& uuid) override {
+		disconnect();
+		@autoreleasepool {
+			for (NSDictionary* server in [[RLSyphonServerDirectory sharedDirectory] servers]) {
+				if (uuid.empty() || stdStringFromNSString(server[RLSyphonServerDescriptionUUIDKey]) != uuid) {
+					continue;
+				}
+				return connectWithDescription(server);
 			}
+		}
+		lastErrorText = "Syphon server is not running";
+		return false;
+	}
 
-			CGLContextObj currentContext = CGLGetCurrentContext();
-			if (!currentContext) {
-				lastErrorText = "No current CGL context for Syphon input";
-				return false;
+	bool connectServerDescription(const std::vector<unsigned char>& plistData) override {
+		disconnect();
+		if (plistData.empty()) {
+			lastErrorText = "Empty Syphon server description";
+			return false;
+		}
+		@autoreleasepool {
+			@try {
+				NSData* data = [NSData dataWithBytesNoCopy:const_cast<unsigned char*>(plistData.data())
+													length:plistData.size()
+											  freeWhenDone:NO];
+				NSError* error = nil;
+				id object = [NSPropertyListSerialization propertyListWithData:data
+																	  options:NSPropertyListImmutable
+																	   format:nullptr
+																		error:&error];
+				if (![object isKindOfClass:NSDictionary.class]) {
+					lastErrorText = "Invalid Syphon server description";
+					return false;
+				}
+				return connectWithDescription(static_cast<NSDictionary*>(object));
 			}
-
-			if (client) {
-				[client stop];
-				[client release];
-				client = nil;
-			}
-			if (currentImage) {
-				[currentImage release];
-				currentImage = nil;
-			}
-
-			client = [[RLSyphonOpenGLClient alloc] initWithServerDescription:match context:currentContext options:nil newFrameHandler:nil];
-			clientContext = currentContext;
-			selectedServerName = displayNameForServer(match);
-			if (!client || !client.isValid) {
-				lastErrorText = "Could not connect to Syphon input server";
+			@catch (NSException*) {
+				disconnect();
+				lastErrorText = "Invalid Syphon server description";
 				return false;
 			}
 		}
+	}
 
-		lastErrorText.clear();
-		return true;
+	bool connectWithDescription(NSDictionary* server) {
+		CGLContextObj context = CGLGetCurrentContext();
+		if (!context && allowOffscreen) {
+			offscreenContext = createInputContext();
+			context = offscreenContext;
+		}
+		{
+			ScopedCglContext current(context);
+			if (current.valid) {
+				GlStateGuard glState;
+				clientContext = CGLRetainContext(context);
+				client = [[RLSyphonOpenGLClient alloc] initWithServerDescription:server context:context options:nil newFrameHandler:nil];
+			}
+		}
+		if (isConnected()) {
+			lastErrorText.clear();
+			return true;
+		}
+		disconnect();
+		lastErrorText = context ? "Could not connect to Syphon input server" : "No OpenGL context for Syphon input";
+		return false;
+	}
+
+	void disconnect() override {
+		@autoreleasepool {
+			if (clientContext) {
+				{
+					ScopedCglContext current(clientContext);
+					[currentImage release];
+					currentImage = nil;
+					[client stop];
+					[client release];
+					client = nil;
+				}
+				CGLReleaseContext(clientContext);
+				clientContext = nullptr;
+			}
+			if (offscreenContext) {
+				CGLDestroyContext(offscreenContext);
+				offscreenContext = nullptr;
+			}
+		}
+	}
+
+	bool isConnected() const override {
+		return client && client.isValid;
+	}
+
+	bool hasNewFrame() const override {
+		return client && client.hasNewFrame;
 	}
 
 	bool copyLatestTexture(SyphonTextureInfo& texture) override {
+		// Texture consumers must be in the context that owns the returned texture.
+		if (!clientContext || clientContext != CGLGetCurrentContext()) {
+			lastErrorText = "Syphon input texture requires its owning OpenGL context";
+			return false;
+		}
+		if (!isConnected()) {
+			lastErrorText = "Syphon input server disconnected";
+			return false;
+		}
 		@autoreleasepool {
-			CGLContextObj currentContext = CGLGetCurrentContext();
-			if (!currentContext) {
-				lastErrorText = "No current CGL context for Syphon input";
-				return false;
-			}
-
 			GlStateGuard glState;
-			if (!client || clientContext != currentContext || !client.isValid) {
-				if (!connect(selectedServerName)) {
-					return false;
-				}
-			}
-
 			RLSyphonOpenGLImage* image = [client newFrameImage];
 			if (!image) {
 				lastErrorText = "Syphon input has no frame yet";
 				return false;
 			}
-
-			if (currentImage) {
-				[currentImage release];
-			}
+			[currentImage release];
 			currentImage = image;
-
 			texture.textureName = currentImage.textureName;
 			texture.textureTarget = GL_TEXTURE_RECTANGLE_EXT;
 			texture.width = static_cast<int>(currentImage.textureSize.width);
 			texture.height = static_cast<int>(currentImage.textureSize.height);
 			texture.flipped = false;
 		}
-
+		if (!texture.textureName || texture.width <= 0 || texture.height <= 0) {
+			lastErrorText = "Invalid Syphon input texture";
+			return false;
+		}
 		lastErrorText.clear();
-		return texture.textureName != 0 && texture.width > 0 && texture.height > 0;
+		return true;
 	}
 
 	bool copyLatestRgbaFrame(std::vector<unsigned char>& rgba, SyphonFrameInfo& info) override {
+		ScopedCglContext current(clientContext);
 		SyphonTextureInfo texture;
-		if (!copyLatestTexture(texture)) {
+		if (!current.valid || !copyLatestTexture(texture)) {
 			return false;
 		}
 
-		GlStateGuard glState;
-
 		const size_t rowBytes = static_cast<size_t>(texture.width) * 4u;
+		if (static_cast<size_t>(texture.height) > glRows.max_size() / rowBytes) {
+			lastErrorText = "Syphon input frame is too large to address";
+			return false;
+		}
 		const size_t byteCount = rowBytes * static_cast<size_t>(texture.height);
-		std::vector<unsigned char> glRows(byteCount);
-		GLuint readFramebuffer = 0;
-		glGenFramebuffersEXT(1, &readFramebuffer);
-		glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, readFramebuffer);
-		glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, static_cast<GLenum>(texture.textureTarget),
-								  static_cast<GLuint>(texture.textureName), 0);
-		glPixelStorei(GL_PACK_ALIGNMENT, 1);
-		glReadPixels(0, 0, texture.width, texture.height, GL_RGBA, GL_UNSIGNED_BYTE, glRows.data());
-		glDeleteFramebuffersEXT(1, &readFramebuffer);
+		glRows.resize(byteCount);
+		{
+			GlStateGuard glState;
+			PixelPackGuard pixelPack;
+			GLuint readFramebuffer = 0;
+			// Start with a clear error state so a prior widget's error is not
+			// reported as a failed Syphon transfer.
+			while (glGetError() != GL_NO_ERROR) {}
+			glGenFramebuffersEXT(1, &readFramebuffer);
+			glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, readFramebuffer);
+			glFramebufferTexture2DEXT(GL_READ_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, static_cast<GLenum>(texture.textureTarget),
+									  static_cast<GLuint>(texture.textureName), 0);
+			const bool complete = readFramebuffer &&
+				glCheckFramebufferStatusEXT(GL_READ_FRAMEBUFFER_EXT) == GL_FRAMEBUFFER_COMPLETE_EXT;
+			if (complete) {
+				glReadBuffer(GL_COLOR_ATTACHMENT0_EXT);
+				glReadPixels(0, 0, texture.width, texture.height, GL_RGBA, GL_UNSIGNED_BYTE, glRows.data());
+			}
+			glDeleteFramebuffersEXT(1, &readFramebuffer);
+			const GLenum error = glGetError();
+			if (!complete || error != GL_NO_ERROR) {
+				lastErrorText = complete ? "Could not read Syphon input pixels" : "Incomplete Syphon input framebuffer";
+				return false;
+			}
+		}
 
-		// GL rows run bottom-up. VRU frames are top-down, like the CPU renderer's output.
+		// GL rows run bottom-up. VRU frames are top-down.
 		rgba.resize(byteCount);
 		for (int row = 0; row < texture.height; ++row) {
 			std::memcpy(rgba.data() + static_cast<size_t>(row) * rowBytes,
@@ -387,10 +539,12 @@ public:
 	}
 
 private:
+	bool allowOffscreen = false;
 	RLSyphonOpenGLClient* client = nil;
 	RLSyphonOpenGLImage* currentImage = nil;
 	CGLContextObj clientContext = nullptr;
-	std::string selectedServerName;
+	CGLContextObj offscreenContext = nullptr;
+	std::vector<unsigned char> glRows;
 	std::string lastErrorText;
 };
 
@@ -398,8 +552,8 @@ std::unique_ptr<SyphonOutputBridge> createSyphonOutputBridge() {
 	return std::make_unique<MacSyphonOutputBridge>();
 }
 
-std::unique_ptr<SyphonInputBridge> createSyphonInputBridge() {
-	return std::make_unique<MacSyphonInputBridge>();
+std::unique_ptr<SyphonInputBridge> createSyphonInputBridge(bool allowOffscreen) {
+	return std::make_unique<MacSyphonInputBridge>(allowOffscreen);
 }
 
 #endif

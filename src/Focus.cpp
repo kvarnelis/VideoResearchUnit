@@ -49,11 +49,19 @@ struct Focus : Module {
 	}
 
 	void process(const ProcessArgs& args) override {
-		const int inBus = inputs[VIDEO_BUS_INPUT].isConnected() ? videoBusIdFromVoltage(inputs[VIDEO_BUS_INPUT].getVoltage()) : 1;
+		if (videoBus.id() == 0 && args.frame % 256 == 0) {
+			videoBus.tryClaimIfMissing();
+		}
+		auto& input = inputs[VIDEO_BUS_INPUT];
+		const bool hasCable = input.isConnected();
+		const int inBus = hasCable ? videoBusIdFromVoltage(input.getVoltage()) : 1;
 		const int outBus = videoBus.id();
-		const bool active = videoBusIsActive(inBus) && inBus != outBus;
+		const bool active = outBus > 0 && inBus != outBus && videoBusIsActive(inBus);
+		const bool selfPatch = hasCable && outBus > 0 && inBus == outBus;
 		auto cv = [&](int knob, int amount, int input, float perVolt, float lo, float hi) {
-			return rasterlab_cv::modulated(params[knob].getValue(), inputs[input].getVoltage(), params[amount].getValue(), perVolt, lo, hi);
+			const float volts = inputs[input].getVoltage();
+			return rasterlab_cv::modulated(params[knob].getValue(), std::isfinite(volts) ? volts : 0.f,
+				params[amount].getValue(), perVolt, lo, hi);
 		};
 		FocusParams p;
 		p.focus = cv(FOCUS_PARAM, FOCUS_CV_PARAM, FOCUS_INPUT, 0.1f, 0.f, 1.f);
@@ -61,11 +69,23 @@ struct Focus : Module {
 		p.sharp = cv(SHARP_PARAM, SHARP_CV_PARAM, SHARP_INPUT, 0.1f, 0.f, 1.f);
 		p.converge = cv(CONVERGE_PARAM, CONVERGE_CV_PARAM, CONVERGE_INPUT, 0.2f, -1.f, 1.f);
 		p.mix = cv(MIX_PARAM, MIX_CV_PARAM, MIX_INPUT, 0.1f, 0.f, 1.f);
-		if (active) videoBusPublishFocus(outBus, inBus, p);
+		if (active || selfPatch) videoBusPublishFocus(outBus, inBus, p);
+		else if (hasCable && inBus > 0) videoBusPublishWaitingProcessor(outBus, inBus);
 		else videoBusClear(outBus);
 		outputs[VIDEO_BUS_OUTPUT].setVoltage(videoBus.voltage());
 		lights[SIGNAL_LIGHT].setBrightnessSmooth(active ? 1.f : 0.f, args.sampleTime);
 	}
+	void onBypass(const BypassEvent&) override {
+		videoBusClear(videoBus.id());
+		lights[SIGNAL_LIGHT].setBrightness(0.f);
+	}
+	void processBypass(const ProcessArgs&) override {
+		videoBusClear(videoBus.id());
+		auto& input = inputs[VIDEO_BUS_INPUT];
+		outputs[VIDEO_BUS_OUTPUT].setVoltage(input.isConnected() ? input.getVoltage() : 1.f);
+		lights[SIGNAL_LIGHT].setBrightness(0.f);
+	}
+
 	json_t* dataToJson() override {
 		json_t* rootJ = json_object();
 		saveVideoBusId(rootJ, videoBus);

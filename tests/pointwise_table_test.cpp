@@ -70,6 +70,111 @@ Bytes picture(int w, int h) {
 
 constexpr int kStripH = 16;  // 256 x 16 = 4096 pixels: far below the table's size, so the pixel loop draws it
 
+void testBusMixerIdentities() {
+	std::printf("Bus Mixer neutral channels and endpoints\n");
+	Source a(kBusA);
+	Source b(kBusB);
+	Source matte(13);
+	VideoGraphRenderer renderer;
+	// One size uses the pixel loop and the other uses the LUT when no matte is present.
+	for (const int height : {1, 256}) {
+		const int width = 256;
+		Bytes ramp = picture(width, height);
+		Bytes black = picture(width, height);
+		const Bytes white = picture(width, height);
+		for (size_t i = 0; i < ramp.size(); i += 4u) {
+			const auto value = static_cast<unsigned char>((i / 4u) % 256u);
+			ramp[i] = value;
+			ramp[i + 1] = 255 - value;
+			ramp[i + 2] = value / 2;
+			black[i] = black[i + 1] = black[i + 2] = 0;
+		}
+
+		a.publish(ramp, width, height);
+		const auto exact = [&](const BusMixerParams& p, const Bytes& expected) {
+			videoBusPublishBusMixer(kBusOut, kBusA, p);
+			return render(renderer, kBusOut, width, height) == expected;
+		};
+
+		BusMixerParams p;
+		p.busB = kBusB;
+		for (int mode = 0; mode <= 6; ++mode) {
+			p.mode = mode;
+			p.mix = 0.f;
+			b.publish(white, width, height);
+			check(exact(p, ramp), "zero mix returns A exactly in every mode");
+			p.mix = 0.38f;
+			if (mode == 0 || mode == 6) b.publish(ramp, width, height);
+			else if (mode != 2) b.publish(black, width, height);
+			check(exact(p, ramp), "a neutral blend preserves every input channel at partial mix");
+		}
+
+		p.mix = 1.f;
+		b.publish(ramp, width, height);
+		for (int mode = 0; mode <= 6; ++mode) {
+			p.mode = mode;
+			a.publish(mode == 2 ? white : black, width, height);
+			check(exact(p, ramp), "a neutral A preserves B at full mix");
+		}
+
+		// Use matte luma as the factor, including exact black and white endpoints and inversion.
+		p.mode = 6;
+		p.mix = 0.25f;
+		p.matteBus = matte.bus;
+		a.publish(white, width, height);
+		matte.publish(black, width, height);
+		check(exact(p, white), "Matte mode with a black matte ignores MIX and selects A");
+		p.invertMatte = true;
+		check(exact(p, ramp), "inverted black matte selects B exactly");
+		matte.publish(white, width, height);
+		check(exact(p, white), "inverted white matte selects A exactly");
+		p.invertMatte = false;
+		check(exact(p, ramp), "white matte selects B with matte amount at zero in Matte mode");
+
+		p.mode = 0;
+		p.matteAmount = 0.f;
+		videoBusPublishBusMixer(kBusOut, kBusA, p);
+		const auto withoutMatte = render(renderer, kBusOut, width, height);
+		p.mode = 6;
+		p.matteBus = 0;
+		check(exact(p, withoutMatte), "Matte mode without matte matches Mix mode at the same MIX setting");
+		p.mode = 0;
+		p.matteBus = matte.bus;
+		p.matteAmount = 1.f;
+		check(exact(p, ramp), "full matte amount overrides MIX in Mix mode");
+		p.matteAmount = 0.5f;
+		p.mix = 0.f;
+		videoBusPublishBusMixer(kBusOut, kBusA, p);
+		const auto partialMatte = render(renderer, kBusOut, width, height);
+		p.matteBus = 0;
+		p.mix = 0.5f;
+		check(exact(p, partialMatte), "half matte amount interpolates between MIX and matte luma");
+
+		p.mode = 3;
+		p.mix = 1.f;
+		b.publish(black, width, height);
+		a.publish(ramp, width, height);
+		int bus = kBusA;
+		constexpr int firstStage = 20;
+		constexpr int stages = 16;
+		for (int stage = firstStage; stage < firstStage + stages; ++stage) {
+			videoBusPublishBusMixer(stage, bus, p);
+			bus = stage;
+		}
+		check(render(renderer, bus, width, height) == ramp, "16 Screen stages with black preserve every byte");
+		renderer.setFullPrecision(true);
+		VideoGraphRenderer::Frame out;
+		renderer.beginPass();
+		const auto result = renderer.renderBusInPass(bus, width, height, out, true);
+		check(result == VideoGraphRenderer::Status::Ok && out == ramp
+			&& std::equal(out.precise.begin(), out.precise.end(), ramp.begin(), ramp.end()),
+			"16 Screen stages with black preserve every channel in full precision");
+		renderer.setFullPrecision(false);
+		for (int stage = firstStage; stage < firstStage + stages; ++stage) videoBusClear(stage);
+	}
+	videoBusClear(kBusOut);
+}
+
 void testBusMixer() {
 	std::printf("Bus Mixer table against the pixel loop\n");
 	Source a(kBusA);
@@ -295,6 +400,73 @@ void testWaveShaperFloatTable() {
 	videoBusClear(kBusOut);
 }
 
+void testWaveShaperIdentities() {
+	Source source(kBusA);
+	constexpr int width = 256;
+	constexpr int chainLength = 16;
+	constexpr int firstBus = 20;
+	for (int height : {1, 16}) {
+		Bytes input = picture(width, height);
+		for (size_t i = 0; i < input.size(); i += 4) {
+			const auto level = static_cast<unsigned char>(i / 4);
+			input[i] = level;
+			input[i + 1] = 255 - level;
+			input[i + 2] = static_cast<unsigned char>(97 * level);
+			input[i + 3] = 22;
+		}
+		source.publish(input, width, height);
+		for (size_t i = 3; i < input.size(); i += 4) input[i] = 255;
+
+		for (bool precision : {false, true}) {
+			VideoGraphRenderer renderer;
+			renderer.setFullPrecision(precision);
+			auto draw = [&](int bus, VideoFrame& output) {
+				renderer.beginPass();
+				return renderer.renderBusInPass(bus, width, height, output, true) == VideoGraphRenderer::Status::Ok;
+			};
+			for (float mix : {0.f, 0.45f, 1.f}) {
+				WaveShaperParams p;
+				p.mix = mix;
+				if (mix == 0.f) {
+					p.mode = 1;
+					p.drive = 2.3f;
+					p.fold = 0.8f;
+				}
+				for (int i = 0; i < chainLength; ++i) {
+					videoBusPublishWaveShaper(firstBus + i, i == 0 ? kBusA : firstBus + i - 1, p);
+				}
+				VideoFrame output;
+				const bool drawn = draw(firstBus + chainLength - 1, output);
+				const bool matches = precision
+					? output.precise.size() == input.size() && std::equal(input.begin(), input.end(), output.precise.begin())
+					: output.size() == input.size() && std::equal(input.begin(), input.end(), output.begin());
+				check(drawn && matches, "dry and neutral RGB chains exactly preserve RGB and write opaque alpha");
+			}
+			WaveShaperParams luma;
+			luma.mode = 1;
+			videoBusPublishWaveShaper(firstBus, kBusA, luma);
+			videoBusPublishWaveShaper(firstBus + 1, firstBus, WaveShaperParams {});
+			VideoFrame grey, neutral;
+			bool stable = draw(firstBus, grey) && draw(firstBus + 1, neutral) && grey.size() == input.size()
+				&& neutral.size() == input.size()
+				&& (!precision || (grey.precise.size() == input.size() && neutral.precise.size() == input.size()));
+			for (size_t i = 0; stable && i < input.size(); i += 4) {
+				if (precision) {
+					stable = grey.precise[i] == grey.precise[i + 1] && grey.precise[i] == grey.precise[i + 2]
+						&& grey.precise[i + 3] == 255.f;
+				}
+				else {
+					stable = grey[i] == grey[i + 1] && grey[i] == grey[i + 2] && grey[i + 3] == 255;
+				}
+			}
+			check(stable && (precision ? grey.precise == neutral.precise
+				: std::equal(grey.begin(), grey.end(), neutral.begin())),
+				"full Luma yields opaque greyscale and RGB identity preserves it, including fractional levels");
+		}
+	}
+	for (int i = 0; i < chainLength; ++i) videoBusClear(firstBus + i);
+}
+
 // ---- Keyer ----
 
 // 256 x 200 is 51200 pixels: seven spans of 8192 pixels, the last one short. A strip of 256 x 50 is 12800 pixels,
@@ -404,8 +576,10 @@ void testKeyerSpans() {
 
 int main() {
 	testBusMixer();
+	testBusMixerIdentities();
 	testWaveShaper();
 	testWaveShaperFloatTable();
+	testWaveShaperIdentities();
 	testKeyerSpans();
 	std::printf("%d checks, %d failures\n", checks, failures);
 	return failures == 0 ? 0 : 1;

@@ -12,6 +12,7 @@
 #include "scan_visibility.hpp"
 #include "crt_beam.hpp"
 #include "video_frame.hpp"
+#include "signal_frame.hpp"
 
 #include <array>
 #include <atomic>
@@ -41,10 +42,16 @@ public:
 	VideoGraphRenderer() = default;
 
 	// Optional instrumentation for synchronous offline renders. Exclusive time excludes child nodes.
-	using ProfileSink = void (*)(int bus, VideoBusNodeType type, int width, int height, double ms);
+	// A negative sample updates the signal capacity without counting another draw.
+	using ProfileSink = void (*)(int bus, VideoBusNodeType type, int width, int height, double ms, size_t signalBytes);
 	static void setProfileSink(ProfileSink sink);
 
 	enum class Status { Ok, Empty, Cycle, Contended };
+
+	// Like picture roots, signal reads in one pass share a render size. Views are borrowed for that pass.
+	Status renderSignal(int busId, SignalRead read, int width, int height, int depth, SignalView& view);
+	// External signal roots finish the pass's deferred Frame Delay source draws.
+	Status renderSignalInPass(int busId, SignalRead read, int width, int height, SignalView& view);
 
 	// One picture of one root bus. It is beginPass() followed by renderBusInPass(), and the returned frame stays
 	// valid until the next call. It is empty when nothing renders.
@@ -91,11 +98,120 @@ public:
 private:
 	static constexpr int kMaxDepth = 16;
 	Status renderNode(int busId, int width, int height, int depth, const Frame*& result);
+	struct SignalBuffer {
+		SignalFrame frame;
+		uint64_t lastUse = 0;
+
+		size_t bytes() const { return frame.v.capacity() * sizeof(float); }
+		void expire(uint64_t pass);
+	};
+	static constexpr size_t kMaxSignalOperands = 6;
+	struct WaveformCache {
+		std::vector<float> samples;
+		uint64_t owner = 0;
+		uint64_t capture = 0;
+		uint64_t lastUse = 0;
+	};
+	struct LogicState {
+		std::array<uint8_t, video_logic::gridWidth * video_logic::gridHeight> grid{};
+		std::array<video_logic::Lane, video_logic::gridWidth> lanes{};
+		uint64_t lastUse = 0;
+		uint32_t field = 0;
+		uint32_t clear = 0;
+		uint8_t framePhase = 0;
+	};
+	struct SignalStore {
+		uint64_t incarnation = 0;
+		uint64_t pass = 0;
+		uint32_t ready = 0;
+		int subtree = 0;
+		VideoBusNode node;
+		std::array<SignalView, kMaxSignalOperands> operands {};
+		std::array<SignalBuffer, kMaxSignalOutputs> out;
+		std::array<SignalBuffer, kMaxSignalOutputs> outputLuma;
+		SignalBuffer luma, color;
+		SignalBuffer rampsModulation;
+		WaveformCache waveform;
+		std::unique_ptr<LogicState> logic;
+
+		size_t bytes() const;
+		void expire(uint64_t pass);
+	};
+	struct SignalRoute {
+		uint64_t pass = 0;
+		uint64_t busIncarnation = 0;
+		uint64_t ownerIncarnation = 0;
+		int owner = 0;
+		int output = 0;
+	};
+	struct ResolvedSignal {
+		SignalRoute route;
+		SignalStore* store = nullptr;
+	};
+	using SignalBody = Status (VideoGraphRenderer::*)(int owner, SignalStore&, uint32_t mask,
+		int width, int height, int depth);
+	struct SignalOutputs {
+		int count;
+		bool primarySignal;
+		bool stateful;
+		uint32_t (*wanted)(const VideoBusNode&);
+		SignalBody draw;
+	};
+	static thread_local ProfileSink profileSink;
+	static const SignalOutputs* signalOutputs(VideoBusNodeType type);
+	static bool isSignalPrimary(VideoBusNodeType type);
+	bool signalRouteIsCurrent(int busId) const;
+	bool memoIsCurrent(int busId) const;
+	SignalStore& useSignalStore(int busId, uint64_t incarnation);
+	void expireSignalStores();
+	Status renderSignalPicture(int busId, const VideoBusNode* node, int width, int height, int depth, const Frame*& result);
+	Status resolveSignalOutput(int busId, const VideoBusNode* node, int width, int height, int depth,
+		int operandOwner, ResolvedSignal& output);
+	Status evaluateSignalOutput(const SignalRoute& route, const VideoBusNode* snapshot,
+		int width, int height, int depth, ResolvedSignal& output);
+	Status renderSignalOperand(int operandOwner, int busId, SignalRead read,
+		int width, int height, int depth, SignalView& view, bool signedOnly = false);
+	SignalView readResolvedSignal(const ResolvedSignal&, SignalRead, int width, int height);
+	Status renderCoordinateOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	Status renderShapesCoordinates(int owner, const ShapesParams&, int width, int height, int depth, Frame&);
+	int resolveRampsInput(int owner, int busId) const;
+	Status renderRampsPicture(int owner, const VideoBusNode&, int width, int height, int depth, Frame&);
+	Status renderRampsOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	Status renderRampsOperands(int owner, uint64_t incarnation, const RampsParams&, int width, int height, int depth,
+		SignalStore*, std::array<SignalView, 2>&, const float*&);
+	Status renderArithmeticOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	Status renderColorComponentsOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	Status renderMatrixMixerOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	Status renderChromaKeyerOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	Status renderBandSeparatorOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	Status renderTextureOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	Status renderRouterOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	Status renderVideoLogicOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	static void stepVideoLogic(LogicState&, const VideoLogicParams&, const SignalView&, const SignalView&, int, int);
+	Status renderWaveformSamplerOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	Status renderFilterOutputs(int owner, SignalStore&, uint32_t mask, int width, int height, int depth);
+	template <size_t N, size_t M>
+	Status renderOperands(int owner, const std::array<SignalOperand, N>& operands,
+		int width, int height, int depth, std::array<SignalView, M>& views) {
+		static_assert(M >= N);
+		for (size_t i = 0; i < N; ++i) {
+			const Status status = renderSignalOperand(owner, operands[i].busId, operands[i].read,
+				width, height, depth + 1, views[i]);
+			if (status == Status::Cycle || status == Status::Contended) return status;
+		}
+		return Status::Ok;
+	}
+
 	// Picture as modulation: draws the modulation bus at this node's size and fills modLuma (see the definition).
 	Status renderModulation(int ownBusId, int modBusId, float amount, int width, int height, int depth, const float*& luma);
 	Status renderNodeBody(int busId, const VideoBusNode& node, int width, int height, int depth, Frame& out);
 	// Frame Delay: the stored picture `frames` ticks old, resampled to this size, or black when none is that old.
-	void renderFrameDelayLeaf(const FrameDelayParams& params, Frame& out, int width, int height);
+	struct DelayJob;
+	DelayJob& readFrameDelay(int busId, const VideoBusNode&);
+	bool isSignalDelaySource(int busId) const;
+	SignalView readDelaySignal(DelayJob&, SignalRead, int width, int height);
+	const SignalFrame& delaySignalFrame(const DelayJob&, int width, int height);
+	void renderFrameDelayLeaf(const FrameRingFrame* past, Frame& out, int width, int height);
 	// After a root has rendered: draws the source of every Frame Delay the pass met and stores it (once per tick).
 	void drawDelaySources(int width, int height);
 	// Called after all children have rendered. Only one widening buffer is needed per renderer.
@@ -108,8 +224,11 @@ private:
 	bool readScopeWindow(int scopeTraceSlotId, const ScopeTraceParams& params, SignalWindow& out);
 	void depositScopeTrace(crt::EnergyField& energy, int width, int height, const ScopeTraceParams& params, const SignalWindow& window);
 	void renderDeflectionYokeFrame(int busId, const Frame& src, Frame& out, int width, int height, const DeflectionYokeParams& params, const Frame* const mod[2]);
+	void drawDeflectionYokeField(const Frame& source, int width, int height, int lines, int slow,
+		const DeflectionYokeParams& params, const Frame* const mod[2], const SignalWindow& signal, crt::EnergyField& energy);
 	void renderScanProcessorFrame(int busId, const Frame& src, const Frame* liftSrc, Frame& out, int width, int height, const ScanProcessorParams& params);
 	void renderLineFieldFrame(const Frame& src, Frame& out, int width, int height, const LineFieldParams& params);
+	void renderLayeredColorizerFrame(const Frame* const sources[4], Frame& out, int width, int height, const LayeredColorizerParams& params);
 	void renderColorizerFrame(const Frame& src, Frame& out, int width, int height, const ColorizerParams& params);
 	void renderColorLabFrame(const Frame& src, Frame& out, int width, int height, const ColorLabParams& params, const float* modLuma = nullptr);
 	void renderKeyerFrame(const Frame& src, Frame& out, int width, int height, const KeyerParams& params, const float* modLuma = nullptr);
@@ -166,12 +285,17 @@ private:
 		int busId = 0;
 		int sourceBusId = 0;
 		FrameDelayParams params;
+		uint64_t incarnation = 0;
+		std::shared_ptr<const FrameRingFrame> past;
+		uint64_t readPass = 0;
 	};
-	std::array<DelayJob, kVideoBusCount + 1> delayJobs {};
+	static constexpr int kMaxDelayJobs = kVideoBusCount * 4;
+	std::array<unsigned, kVideoBusCount + 1> delayJobIndex {};
+	std::array<DelayJob, kMaxDelayJobs> delayJobs {};
 	int delayJobCount = 0;
 	int delayJobNext = 0;  // jobs before this index have had their source drawn in this pass
 	std::array<uint64_t, kVideoBusCount + 1> delayQueued {};
-	std::shared_ptr<const FrameRingFrame> delayPrev;
+	std::vector<std::shared_ptr<const FrameRingFrame>> retiredDelayFrames;
 	int deepest = 0;  // deepest level the walk has reached since it was last reset in renderNode
 	uint64_t passId = 0;
 
@@ -186,6 +310,18 @@ private:
 		std::vector<std::array<float, 2>> points;
 	};
 	FoldMap foldMap;
+	struct RampsSnapshot {
+		uint64_t pass = 0;
+		uint64_t incarnation = 0;
+		RampsParams params;
+		uint64_t operandsPass = 0;
+		int operandsDepth = 0;
+		std::array<SignalView, 2> views {};
+		bool hasModulation = false;
+		int modBus = 0;
+		uint64_t modIncarnation = 0;
+	};
+	std::array<RampsSnapshot, kVideoBusCount + 1> rampsSnapshots;
 	RampsGeometry rampsGeometry;  // Ramps' ANGLE coordinates at this renderer's picture size (renderRamps)
 	// Bus Mixer's tables for byte pictures with no matte (renderBusMixerFrame): a small LRU cache of 64 KiB
 	// tables keyed by (mode, mix), so multi-mixer graphs do not rebuild a table on every node every frame.
@@ -208,6 +344,7 @@ private:
 	std::shared_ptr<const FreezeFrameData> frozenData;
 	std::vector<unsigned char> frozenBytes;
 	Frame frozenResampled;
+	Frame delayFallbackPicture;
 	std::vector<unsigned char> delayBytes;  // a float picture rounded to bytes when a Frame Delay is over its float budget
 	std::vector<float> frozenResampledF;
 	std::shared_ptr<const FrameRingFrame> feedbackPrev;
@@ -223,7 +360,13 @@ private:
 	std::vector<float> focusPlanes[3];
 	std::vector<float> focusRows;
 	std::vector<float> focusColumn;
+	// Filters borrow these buffers only after their input has finished rendering.
+	std::array<SignalBuffer, 3> filterPlanes;
+	std::vector<float> filterRows;
+	std::vector<float> filterColumns;
+	uint64_t filterWorkspaceUse = 0;
 	std::shared_ptr<const ExternalVideoFrame> externalFrame;
+	Frame externalFitted;
 	// CRT beam state (see crt_beam.hpp). Each beam node on a bus (Scope Trace, DeflectionYoke) has its own
 	// energy field: it decays once per render and takes new beam energy on top, so persistence is a
 	// per-node trail. Kept per renderer, so Display and Syphon Out each have their own trails.
@@ -232,13 +375,18 @@ private:
 		bool hasBeam = false;
 		BeamCapture capture;
 		double lastExposure = -1.0;
+		uint64_t scopeCaptureId = 0;
 		uint32_t scopeClearSerial = 0;  // Scope Trace RESET counter last seen (see ScopeTraceParams)
+		int yokeSlot = 0;
+		int64_t yokeField = -1;
+		int64_t yokeReset = -1;
+		float yokeSampleRate = 0.f;
+		double yokeFieldSeconds = 0.0;
 	};
 	std::array<BeamState, kVideoBusCount + 1> beam;
 	crt::Glow glow;
 	SignalWindow scopeWindow;
-	std::vector<raster_scan::Held> rasterSlow = std::vector<raster_scan::Held>(65);   // slow Raster pictures, painted a slice at a time
-	std::vector<std::vector<unsigned char>> rasterHold = std::vector<std::vector<unsigned char>>(65);   // last good Raster picture per bus
+	std::array<raster_scan::Held, kVideoBusCount + 1> rasterPictures;
 	SignalWindow scopeSpan;  // trigger search span: the newest W + S samples
 	// Scope Trace polyline scratch: the decimated window as screen pixels (trace A, trace B for Dual
 	// Trace, and Z), so a first pass can measure the mean segment length before any stroke is drawn.
@@ -265,6 +413,8 @@ private:
 	std::vector<ScopeStroke> scopeStrokes;
 	std::vector<std::array<float, 2>> scopeStrokeBounds;
 	SignalWindow beamWindow;
+	SignalWindow previousYokeField;
+	SignalWindow recoveredYokeField;
 	crt::EnergyField beamDraw;
 	std::array<std::vector<float>, 2> yokeMap;
 	// DeflectionYoke scratch: scanline colours (lines x width x RGB), beam landing corners per scanline
@@ -285,6 +435,7 @@ private:
 		float x;
 		float y;
 		float energy;
+		bool sampled;
 		float r;
 		float g;
 		float b;
@@ -300,4 +451,12 @@ private:
 	bool readContended = false;  // a bus read gave up because the writer kept interrupting it
 	bool signal = false;
 	bool cycle = false;
+
+	std::array<std::unique_ptr<SignalStore>, kVideoBusCount + 1> signalStores;
+	std::array<SignalRoute, kVideoBusCount + 1> signalRoutes {};
+	std::array<uint64_t, kVideoBusCount + 1> memoIncarnation {};
+	std::array<bool, kVideoBusCount + 1> memoSignal {};
+	std::array<VideoBusNodeType, kVideoBusCount + 1> memoProfileType {};
+	// Already-borrowed planes must survive when a bus is reused before the pass ends.
+	std::vector<std::unique_ptr<SignalStore>> retiredSignalStores;
 };

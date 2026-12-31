@@ -13,22 +13,32 @@ reported as a warning, and its ports and params are not range-checked."""
 import glob, json, os, re, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RACK = os.path.expanduser("~/Library/Application Support/Rack2")
+RACK = os.environ.get("RACK_USER_DIR", os.path.expanduser("~/Library/Application Support/Rack2"))
 APP = "/Applications/VCV Rack 2 Pro.app/Contents/Resources"
 # model: (params, inputs, outputs)
 COUNTS = {
     ("VideoResearchUnit", "ScopeTrace"): (28, 18, 3), ("VideoResearchUnit", "VideoOsc"): (23, 17, 4),
-    ("VideoResearchUnit", "BusMixer"): (4, 5, 1), ("VideoResearchUnit", "Colorizer"): (11, 8, 1),
-    ("VideoResearchUnit", "Display"): (3, 5, 1), ("VideoResearchUnit", "ScanProcessor"): (62, 32, 2),
-    ("VideoResearchUnit", "Shapes"): (14, 10, 1), ("VideoResearchUnit", "Rotator"): (11, 14, 1),
+    ("VideoResearchUnit", "BusMixer"): (4, 5, 1), ("VideoResearchUnit", "Colorizer"): (42, 8, 1),
+    ("VideoResearchUnit", "Display"): (3, 5, 1), ("VideoResearchUnit", "ScanProcessor"): (103, 32, 2),
+    ("VideoResearchUnit", "Shapes"): (14, 12, 1), ("VideoResearchUnit", "Rotator"): (11, 14, 1),
     ("VideoResearchUnit", "Octoscillator"): (29, 3, 24), ("VideoResearchUnit", "Feedback"): (10, 9, 1),
-    ("VideoResearchUnit", "DeflectionYoke"): (60, 39, 1), ("VideoResearchUnit", "DualLfoChaos"): (7, 4, 6),
-    ("VideoResearchUnit", "VideoPlayer"): (5, 4, 2), ("VideoResearchUnit", "Ramps"): (10, 7, 1),
+    ("VideoResearchUnit", "DeflectionYoke"): (61, 41, 1), ("VideoResearchUnit", "DualLfoChaos"): (7, 4, 6),
+    ("VideoResearchUnit", "VideoPlayer"): (5, 4, 2), ("VideoResearchUnit", "Ramps"): (10, 9, 5),
     ("VideoResearchUnit", "VectorOsc"): (17, 10, 3), ("VideoResearchUnit", "VideoProbe"): (10, 3, 8), ("VideoResearchUnit", "Raster"): (3, 6, 1), ("VideoResearchUnit", "FrameDelay"): (2, 2, 1), ("VideoResearchUnit", "ScanSync"): (2, 0, 4), ("VideoResearchUnit", "VideoMixer"): (30, 18, 5),
     ("VideoResearchUnit", "Keyer"): (8, 6, 1), ("VideoResearchUnit", "ColorLab"): (10, 6, 1),
     ("VideoResearchUnit", "Focus"): (10, 6, 1), ("VideoResearchUnit", "FreezeFrame"): (4, 5, 1),
     ("VideoResearchUnit", "WaveShaper"): (8, 5, 1),
-    ("Fundamental", "VCO"): (8, 4, 4), ("Fundamental", "LFO"): (7, 5, 4), ("Fundamental", "VCA"): (2, 6, 2), ("Fundamental", "8vert"): (8, 8, 8),
+    ("VideoResearchUnit", "CoordinateProcessor"): (7, 7, 2), ("VideoResearchUnit", "VideoArithmetic"): (5, 7, 1),
+    ("VideoResearchUnit", "ColorComponents"): (2, 7, 7),
+    ("VideoResearchUnit", "MatrixMixer"): (12, 15, 3),
+    ("VideoResearchUnit", "ChromaKeyer"): (6, 7, 2),
+    ("VideoResearchUnit", "VideoFilter"): (4, 4, 4),
+    ("VideoResearchUnit", "BandSeparator"): (4, 4, 3),
+    ("VideoResearchUnit", "TextureGenerator"): (10, 10, 3),
+    ("VideoResearchUnit", "VideoLogic"): (9, 11, 4),
+    ("VideoResearchUnit", "WaveformSampler"): (10, 11, 2),
+    ("VideoResearchUnit", "VideoRouter"): (8, 12, 2), ("VideoResearchUnit", "Camera"): (3, 1, 1),
+    ("Fundamental", "VCO"): (8, 4, 4), ("Fundamental", "LFO"): (7, 5, 4), ("Fundamental", "VCA"): (2, 6, 2), ("Fundamental", "8vert"): (8, 8, 8), ("Fundamental", "Merge"): (0, 16, 1),
     ("Core", "AudioInterface2"): (0, 2, 2), ("Core", "Notes"): (0, 0, 0),
 }
 CORE_SVG = {"AudioInterface2": "Audio2.svg", "Notes": "Notes.svg"}

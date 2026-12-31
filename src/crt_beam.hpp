@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 // CRT beam layer. Shared by Scope Trace and DeflectionYoke, and meant for the next raster module
@@ -126,10 +128,49 @@ private:
 	float weights_[kPhases + 1][kMaxTaps] {};
 };
 
+// Rotated Row spot used only by the Deflection Yoke's spinning path: Gaussian of sigmaPx across
+// the turned scanline and linear/narrow along it. Keeping this separate leaves BeamSpot and
+// depositPath untouched for every stationary caller.
+class RotatedBeamSpot {
+public:
+	struct Tap {
+		int8_t dx;
+		int8_t dy;
+		float w;
+	};
+
+	static constexpr int kPhases = 16;
+
+	RotatedBeamSpot() = default;
+	RotatedBeamSpot(float sigmaPx, float cosAngle, float sinAngle);
+
+	int reach() const { return reach_; }
+	const Tap* tapsBegin(int phaseX, int phaseY) const {
+		return taps_.data() + offset_[static_cast<size_t>(phaseY * (kPhases + 1) + phaseX)];
+	}
+	const Tap* tapsEnd(int phaseX, int phaseY) const {
+		return taps_.data() + offset_[static_cast<size_t>(phaseY * (kPhases + 1) + phaseX + 1)];
+	}
+	int minDx() const { return minDx_; }
+	int maxDx() const { return maxDx_; }
+	int minDy() const { return minDy_; }
+	int maxDy() const { return maxDy_; }
+
+private:
+	int reach_ = 1;
+	std::vector<Tap> taps_;
+	std::array<uint16_t, (kPhases + 1) * (kPhases + 1) + 1> offset_ {};
+	int minDx_ = 0;
+	int maxDx_ = 0;
+	int minDy_ = 0;
+	int maxDy_ = 0;
+};
+
 // Adds a beam path from (x0, y0) to (x1, y1). The path carries total energy `energy` times rgb,
 // spread evenly along its length and splatted with `spot`. Only rows in [rowLo, rowHi) are written,
 // so callers can split rows across threads with no shared writes. Pixels outside the field are dropped.
 void depositPath(EnergyField& field, const BeamSpot& spot, float x0, float y0, float x1, float y1, const float rgb[3], float energy, int rowLo, int rowHi);
+void depositPathRotated(EnergyField& field, const RotatedBeamSpot& spot, float x0, float y0, float x1, float y1, const float rgb[3], float energy, int rowLo, int rowHi);
 
 // Blur-add glow, as the Scope Trace bloom: energy averaged into a 4x downsample, two box-blur
 // passes per axis (a triangular kernel, so a halo has no hard outer edge), and read back bilinearly

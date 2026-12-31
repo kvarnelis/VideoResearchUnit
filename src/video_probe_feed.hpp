@@ -23,7 +23,10 @@ public:
 private:
 	VideoProbe* module;
 	Analyzer analyzer;
-	void ingest(const unsigned char* rgba);
+	uint64_t request = 0;
+	uint64_t lastStamp = 0;
+	uint64_t updateRequest();
+	void accept(uint64_t stamp, bool ok, const RenderService::Frame& pixels);
 };
 
 } // namespace video_probe

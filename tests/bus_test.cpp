@@ -262,10 +262,9 @@ void saveProof(const std::string& name, const std::vector<Frame>& panels) {
 
 void testFreezeLatch() {
 	std::printf("freeze latch\n");
-	const int slot = freezeFrameAllocateSlot();
-	check(slot != 0, "freeze slot allocated");
-
 	FreezeFrameParams fp;
+	const int slot = freezeFrameAllocateSlot(fp.freezeGeneration);
+	check(slot != 0, "freeze slot allocated");
 	fp.freezeSlotId = slot;
 	fp.hold = 1.f;
 	fp.blend = 1.f;
@@ -324,26 +323,25 @@ void testFreezeLatch() {
 	fp.hold = 1.f;
 
 	// CLEAR empties the slot: live shows, and the cleared capture is not re-taken.
-	fp.clear = true;
-	fp.captureCounter = 2;
+	fp.freezeGeneration = freezeFrameInvalidate(slot, fp.freezeGeneration);
+	fp.captureCounter = 0;
 	videoBusPublishFreezeFrame(2, 1, fp);
 	check(maxDiff(render(r, 2), live3) <= 1, "clear shows live");
-	fp.clear = false;
 	publishOsc(1, 0.92f);
 	const Frame live4 = render(r, 1);
 	check(maxDiff(render(r, 2), live4) <= 1, "after clear, same counter does not re-capture");
 
 	// A new trigger after clear captures again.
-	fp.captureCounter = 3;
+	fp.captureCounter = 1;
 	videoBusPublishFreezeFrame(2, 1, fp);
 	const Frame afterClear = render(r, 2);
 	check(maxDiff(afterClear, live4) <= 1, "new trigger after clear captures");
 
 	// Strobe-style repeated captures: each new counter re-latches.
 	publishOsc(1, 0.05f);
-	fp.captureCounter = 4;
+	fp.captureCounter = 2;
 	videoBusPublishFreezeFrame(2, 1, fp);
-	check(maxDiff(render(r, 2), render(r, 1)) <= 1, "counter 4 captures");
+	check(maxDiff(render(r, 2), render(r, 1)) <= 1, "counter 2 captures in the new generation");
 
 	videoBusClear(2);
 	freezeFrameReleaseSlot(slot);
@@ -669,15 +667,16 @@ void testSlotAllocation() {
 
 	// Freeze slots: 20 distinct live slots, each keeps its own frame.
 	std::vector<int> freezeSlots;
+	uint64_t generations[20] {};
 	for (int i = 0; i < 20; ++i) {
-		freezeSlots.push_back(freezeFrameAllocateSlot());
+		freezeSlots.push_back(freezeFrameAllocateSlot(generations[i]));
 	}
 	std::set<int> uniqueFreeze(freezeSlots.begin(), freezeSlots.end());
 	check(uniqueFreeze.size() == 20 && !uniqueFreeze.count(0), "20 freeze slots are distinct");
 	for (size_t i = 0; i < freezeSlots.size(); ++i) {
 		const unsigned char value = static_cast<unsigned char>(i + 1);
 		const Frame px = {value, value, value, 255};
-		freezeFrameCaptureIfNew(freezeSlots[i], 1, px, 1, 1);
+		freezeFrameCaptureIfNew(freezeSlots[i], generations[i], 1, px, 1, 1);
 	}
 	bool freezeIsolated = true;
 	for (size_t i = 0; i < freezeSlots.size(); ++i) {
@@ -693,7 +692,8 @@ void testSlotAllocation() {
 	check(freezeFrameRead(freezeSlots[4], survivor) && survivor.rgba[0] == 5, "releasing one freeze slot leaves others intact");
 	FreezeFrameData released;
 	check(!freezeFrameRead(freezeSlots[3], released), "released freeze slot is empty");
-	const int reused = freezeFrameAllocateSlot();
+	uint64_t reusedGeneration = 0;
+	const int reused = freezeFrameAllocateSlot(reusedGeneration);
 	check(reused == freezeSlots[3], "released freeze slot id is reused only after release");
 	for (int s : freezeSlots) {
 		if (s != freezeSlots[3]) freezeFrameReleaseSlot(s);
@@ -1209,8 +1209,18 @@ void testPairWave() {
 // The two ends of LOCK draw what the old two-position switch drew. The hashes were taken from the
 // renderer before LOCK became a hold (all sixteen on/off combinations of the four switches, both fields).
 void testPairLockEnds() {
-	std::printf("pair: LOCK ends match the old switch\n");
-	static const uint64_t golden[32] = {4150854057808350755ull,2857654604737306081ull,8900169974183665426ull,3899548724099247939ull,8636053872769710436ull,17809575682901730817ull,16717804881759276728ull,8155107354132404125ull,2878119114808869717ull,3427362313583112997ull,12840796834925465684ull,15103182762046441372ull,3168278770559842650ull,9362158114502207528ull,5321049586408554148ull,7884182825585960355ull,4150854057808350755ull,2410570979791285392ull,7763542326765019982ull,12371470619585315524ull,8636053872769710436ull,17809575682901730817ull,15201549756527176818ull,4688794155700745189ull,2878119114808869717ull,13281144988450694547ull,12840796834925465684ull,8873990478799598214ull,3168278770559842650ull,9362158114502207528ull,5321049586408554148ull,7884182825585960355ull};
+	std::printf("pair: LOCK ends with BARS and ROWS\n");
+	// Keep the old switch goldens for BARS. B's ROWS hashes use the vertical wave footprint.
+	static const uint64_t golden[32] = {
+		12773227164832390099ull, 5122260991108131548ull, 8900169974183665426ull, 3899548724099247939ull,
+		15083731632045326201ull, 15886622171620966839ull, 16717804881759276728ull, 8155107354132404125ull,
+		15790802163423872243ull, 1449886235662998499ull, 12840796834925465684ull, 15103182762046441372ull,
+		16279903997032249293ull, 7032388658668740581ull, 5321049586408554148ull, 7884182825585960355ull,
+		12773227164832390099ull, 5842674341834840634ull, 7763542326765019982ull, 12371470619585315524ull,
+		15083731632045326201ull, 15886622171620966839ull, 15201549756527176818ull, 4688794155700745189ull,
+		15790802163423872243ull, 14412169021978984868ull, 12840796834925465684ull, 8873990478799598214ull,
+		16279903997032249293ull, 7032388658668740581ull, 5321049586408554148ull, 7884182825585960355ull,
+	};
 	int wrong = 0;
 	for (int i = 0; i < 32; ++i) {
 		VideoParams p = pairBase();
@@ -1238,7 +1248,7 @@ void testPairLockEnds() {
 			++wrong;
 		}
 	}
-	check(wrong == 0, "LOCK fully down and fully up draw exactly what the switch drew");
+	check(wrong == 0, "LOCK endpoints match the BARS and ROWS reference pictures");
 }
 
 void testPairClockContinuity() {
@@ -3884,11 +3894,13 @@ void testScopeModesDiffer() {
 		const int slot = signalRingAllocate();
 		signalRingSetSampleRate(slot, 48000.f);
 		double phase = 0.0;
+		double yPhase = 0.0;
 		auto push800 = [&]() {
 			for (int n = 0; n < 800; ++n) {
 				phase = advanceScopeFallbackPhase(phase, 0.35f, 1.f / 48000.f);
 				float x = 0.f, y = 0.f;
-				scopeFallbackSignal(static_cast<int>(mode), phase, x, y);
+				yPhase = advanceScopeFallbackPhase(yPhase, 0.35f, 1.f / 48000.f, kScopeFallbackYRatio);
+				scopeFallbackSignal(static_cast<int>(mode), phase, yPhase, x, y);
 				const float values[kSignalRingChannels] = {x, y, 1.f};
 				signalRingPush(slot, values);
 			}
@@ -6463,12 +6475,13 @@ void testFeedbackControls() {
 	p.ringSlotId = frameRingAllocateSlot();
 	p.mode = 1;
 	p.gain = 1.2f;
-	p.frameCounter = 1;
+	p.frameCounter = -1;
 	Frame red(kW*kH*4, 0);
 	for (size_t i = 0; i < red.size(); i += 4) red[i] = red[i+3] = 255;
 	VideoGraphRenderer r;
 	auto seeded = [&]() {
-		frameRingPush(p.ringSlotId, 0, red, kW, kH);
+		p.frameCounter += 2;
+		frameRingPush(p.ringSlotId, p.frameCounter - 1, red, kW, kH);
 		videoBusPublishFeedback(2, 1, p);
 		return render(r, 2);
 	};
@@ -8100,6 +8113,52 @@ std::string vmDescribe(const VideoMixerParams& p) {
 
 // Many random settings against the independent reading of the maths. The pictures are coloured and busy, so a
 // channel mixed up, a role swapped or a stage out of order shows at once.
+void testVideoMixerKeyDependenciesAndPrecision() {
+	VmRig rig;
+	rig.set(1, vmSolid(255, 255, 255));
+	rig.set(7, vmSolid(255, 255, 255));
+	for (int mode : {0, 3}) {
+		VideoMixerParams p;
+		p.mode = mode;
+		p.inputBus[0] = 1;
+		p.keyOn = true;
+		p.keyFill = 1;
+		p.keyHue = 1.f / 12.f;
+		p.keyBus = VmRig::kOut;
+		p.matteBus = 7;
+		const Frame flat = rig.run(p);
+		check(!rig.r.hasCycle() && !flat.empty() && flat[1] == 140, "a usable matte leaves a cyclic KEY unread with FLAT fill");
+		p.keyFill = 0;
+		rig.run(p);
+		check(rig.r.hasCycle(), "KEY fill still detects a cyclic KEY with its own matte connected");
+		p.keyFill = 1;
+		p.matteBus = 6;
+		rig.run(p);
+		check(rig.r.hasCycle(), "an empty matte falls back to KEY and detects its cycle");
+		p.keyBus = 7;
+		check(rig.run(p) == flat, "a usable KEY supplies the fallback matte");
+
+		rig.r.setFullPrecision(true);
+		auto precise = [&]() {
+			videoBusPublishVideoMixer(VmRig::kOut, p);
+			VideoFrame output;
+			rig.r.beginPass();
+			rig.r.renderBusInPass(VmRig::kOut, kW, kH, output, true);
+			return output.precise;
+		};
+		const auto flatPixels = precise();
+		check(!flatPixels.empty() && std::abs(flatPixels[1] - 140.25f) < 1e-3f, "full-precision flat key retains its fractional hue");
+		p.keyOn = false;
+		p.colorOn[0] = true;
+		p.hue[0] = 1.f / 12.f;
+		const auto huePixels = precise();
+		check(!huePixels.empty() && std::abs(huePixels[1] - 127.5f) < 1e-3f, "full-precision Hue retains its fractional channel");
+		rig.r.setFullPrecision(false);
+		const Frame byteHue = rig.run(p);
+		check(!byteHue.empty() && byteHue[1] == 127, "byte Hue retains its original quantization");
+	}
+}
+
 void testVideoMixerReference() {
 	std::printf("Video Mixer against the reference maths\n");
 	VmRig rig;
@@ -8631,7 +8690,7 @@ void testRotatorNotchSpinReset() {
 	for (int i = 0; i < 1000; ++i) stopped.advance(0.001, 0.f, 0.125f, 0.f, false, false);
 	check(stopped.spin == 0.0, "SPIN at the centre stops");
 	// Notch with no glide: each trigger clicks one step.
-	const float steps[] = {1.f / 16, 1.f / 12, 1.f / 8, 1.f / 6, 1.f / 4};
+	const double steps[] = {1.0 / 16, 1.0 / 12, 1.0 / 8, 1.0 / 6, 1.0 / 4};
 	for (int k = 0; k < 5; ++k) check(rotatorStepTurns(k) == steps[k], "STEP list is 1/16, 1/12, 1/8, 1/6, 1/4");
 	RotatorState n;
 	n.advance(0.001, 0.f, 0.125f, 0.f, true, false);
@@ -8789,7 +8848,7 @@ std::vector<uint64_t> sharedTapHashes() {
 	{
 		publishOsc(1, 0.3f, 1);
 		FreezeFrameParams fz;
-		fz.freezeSlotId = freezeFrameAllocateSlot();
+		fz.freezeSlotId = freezeFrameAllocateSlot(fz.freezeGeneration);
 		fz.hold = 1.f;
 		fz.blend = 1.f;
 		BusMixerParams m;
@@ -8973,7 +9032,7 @@ void testFreezeTwoRenderersPinned() {
 	std::printf("render service characterization: Freeze Frame shared renderers\n");
 	publishOsc(1, 0.3f, 1);
 	FreezeFrameParams fz;
-	fz.freezeSlotId = freezeFrameAllocateSlot();
+	fz.freezeSlotId = freezeFrameAllocateSlot(fz.freezeGeneration);
 	fz.hold = 1.f;
 	fz.blend = 1.f;
 	fz.captureCounter = 1;
@@ -9176,7 +9235,7 @@ std::vector<uint64_t> gateRun(int index, GateEnv& env) {
 	case 4: {
 		publishOsc(1, 0.3f, 1);
 		FreezeFrameParams fz;
-		fz.freezeSlotId = freezeFrameAllocateSlot();
+		fz.freezeSlotId = freezeFrameAllocateSlot(fz.freezeGeneration);
 		fz.hold = 1.f;
 		fz.blend = 1.f;
 		BusMixerParams m;
@@ -9804,6 +9863,38 @@ void testThreadEquivalence() {
 	check(th.serial == 24, "one thread tick per UI frame");
 }
 
+void testThreadInvalidRequest() {
+	gThreadTime = 1000.0;
+	ServiceRig rig;
+	rig.build();
+	RenderService svc;
+	svc.setTimeSource(threadTimeSource);
+	svc.setThreadAutoStart(false);
+	svc.setThreadMode(true);
+	int owner = 0;
+	int other = 0;
+	int delivered = 0;
+	svc.setFrameSink(&owner, [&](const unsigned char*, int, int) { ++delivered; });
+	const auto tick = [&]() {
+		gThreadTime += 1.0 / 60.0;
+		svc.touch(&other, 4, kSvcW, kSvcH);
+		svc.runTickForTest();
+	};
+	svc.touch(&owner, 4, kSvcW, kSvcH);
+	tick();
+	check(delivered == 1, "registered owner receives a picture");
+	svc.touch(&owner, 0, kSvcW, kSvcH);
+	tick();
+	check(delivered == 1, "invalid touch stops delivery even while another owner draws the old bus");
+	svc.touch(&owner, 4, kSvcW, kSvcH);
+	tick();
+	check(delivered == 2, "valid touch resumes delivery without replacing the sink");
+	svc.frame(&owner, 0, kSvcW, kSvcH);
+	tick();
+	check(delivered == 2, "invalid frame request also stops delivery");
+	rig.release();
+}
+
 void testThreadSemantics() {
 	std::printf("render thread: handing frames to consumers\n");
 	gThreadTime = 1000.0;
@@ -10154,6 +10245,7 @@ int main(int argc, char** argv) {
 	testVideoMixerAll();
 	testVideoMixerKey();
 	testVideoMixerGraph();
+	testVideoMixerKeyDependenciesAndPrecision();
 	testVideoMixerReference();
 	testVideoMixerProofs();
 	testRotatorIdentityAndTurns();
@@ -10249,6 +10341,7 @@ int main(int argc, char** argv) {
 	testHiddenProbeAndDisplayFeed();
 	testThreadEquivalence();
 	testThreadSemantics();
+	testThreadInvalidRequest();
 	testThreadStartStop();
 
 	std::printf("\n%d checks, %d failed\n", checks, failures);

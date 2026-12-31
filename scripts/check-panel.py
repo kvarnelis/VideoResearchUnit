@@ -15,8 +15,8 @@ GAP, MARGIN = 0.5, 1.5
 CAP = 0.561          # capital height / NanoVG size (panel_style.hpp)
 EM = 1.255           # NanoVG size / em
 LABEL, NOTE = 3.8, 3.2
-R = {"KNOB": 4.8, "SNAP": 4.8, "SMALL": 3.84, "STEP": 3.84, "MODE": 3.84, "TRIM": 3.03, "SW2": 3.5, "JACK": 4.0, "LIGHT": 4.0}   # label offset radius
-SIZE = {"KNOB": 9.6, "SNAP": 9.6, "SMALL": 7.68, "STEP": 7.68, "MODE": 7.68, "TRIM": 6.06, "JACK": 8.03, "LIGHT": 3.0}
+R = {"KNOB": 4.8, "SNAP": 4.8, "SMALL": 3.84, "STEP": 3.84, "MODE": 3.84, "TRIM": 3.03, "BUTTON": 3.05, "SW2": 3.5, "JACK": 4.0, "LIGHT": 4.0}   # label offset radius
+SIZE = {"KNOB": 9.6, "SNAP": 9.6, "SMALL": 7.68, "STEP": 7.68, "MODE": 7.68, "TRIM": 6.06, "BUTTON": 6.1, "JACK": 8.03, "LIGHT": 3.0}
 GAP_LABEL = 1.4
 H = 128.5
 
@@ -40,7 +40,8 @@ def widest_label(kind, text):
         return text
     return {"x1": "x16", "AUTO": "HI RES", "FRAME": "TIMED",
             "128 L": "1050 L", "0 DEG": "90 DEG", "ROWS": "ZIGZAG",
-            "NORM": "INVERT", "WRAP": "TRACE"}.get(text, text)
+            "NORM": "INVERT", "WRAP": "TRACE", "ADD": "DIFFERENCE",
+            "FROM A": "FROM D", "FROM B": "FROM D", "RGB": "SPECTRUM", "QUANT": "COUNT"}.get(text, text)
 
 if not items:
     sys.exit("no layout items found")
@@ -76,7 +77,8 @@ for kind, x, y, text, ident, extra in items:
     text = widest_label(kind, text)
     name = f"{kind} {text or ident} @({x},{y})"
     if kind in SIZE and kind not in ("JACK", "LIGHT"):
-        add(name, x, y, SIZE[kind], SIZE[kind], "knob"); label_above(name, x, y, text, R[kind])
+        add(name, x, y, SIZE[kind], SIZE[kind], "knob")
+        label_above(name, x, y, text, extra if kind == "MODE" and extra > 0 else R[kind])
     elif kind == "JACK":
         add(name, x, y, SIZE[kind], SIZE[kind], "jack"); label_above(name, x, y, text, R[kind])
     elif kind == "LIGHT":
@@ -84,7 +86,7 @@ for kind, x, y, text, ident, extra in items:
     elif kind == "SW2":
         label, up, down = text.split("|")
         add(name, x, y, 4.74, 6.99, "switch")
-        add_text(name + " name", x, y - R["SW2"] - GAP_LABEL - CAP * LABEL / 2, label, LABEL)
+        add_text(name + " name", x, y - (extra if extra > 0 else R["SW2"]) - GAP_LABEL - CAP * LABEL / 2, label, LABEL)
         add_text(name + " " + up, x + 3.8, y - 2.5, up, NOTE, "l")
         add_text(name + " " + down, x + 3.8, y + 2.5, down, NOTE, "l")
     elif kind == "SW3":

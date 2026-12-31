@@ -33,6 +33,18 @@ public:
 		return claimLowest();
 	}
 
+	// Extra outputs use the high end of the same pool and never claim the legacy default id.
+	int tryClaimHighestAboveFirst() {
+		std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+		if (!lock.owns_lock()) return 0;
+		for (size_t id = N; id > 1; --id) {
+			if (used[id - 1]) continue;
+			used[id - 1] = true;
+			return static_cast<int>(id);
+		}
+		return 0;
+	}
+
 	void release(int id) {
 		if (id < 1 || id > static_cast<int>(N)) {
 			return;

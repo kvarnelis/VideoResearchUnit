@@ -133,6 +133,8 @@ public:
 	void requestStop();
 	// Waits until the worker has ended (Finished or Failed). false on timeout.
 	bool waitUntilDone(int timeoutMs);
+	// Stop and join if possible. On timeout the worker finishes independently.
+	bool close(int timeoutMs);
 
 	SessionState state() const;
 	// Starting or Recording: frames are still being accepted.
@@ -140,6 +142,7 @@ public:
 	std::string path() const;   // "" until the file name is chosen
 	std::string error() const;  // "" unless the state is Failed
 	SessionStats stats() const;
+	double elapsedSeconds() const;
 	int outputWidth() const;
 	int outputHeight() const;
 

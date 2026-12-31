@@ -1,7 +1,7 @@
 {
   "slug": "VideoResearchUnit",
   "name": "Video Research Unit",
-  "version": "2.8.3",
+  "version": "2.9.0",
   "license": "GPL-3.0-or-later",
   "brand": "Video Research Unit",
   "author": "Kazys Varnelis",
@@ -103,7 +103,7 @@
     {
       "slug": "WaveShaper",
       "name": "VRU–11 Wave Shaper",
-      "description": "RGB and luma folding, wrapping, quantizing, and mirroring processor",
+      "description": "RGB and luma folding, mirroring, and quantizing processor",
       "tags": [
         "Visual",
         "Effect"
@@ -112,7 +112,7 @@
     {
       "slug": "Keyer",
       "name": "VRU–12 Keyer",
-      "description": "Luma matte and color key output processor for VRU video buses",
+      "description": "Luma key with matte, colored matte and source fill for VRU video buses",
       "tags": [
         "Visual",
         "Effect"
@@ -175,7 +175,7 @@
     {
       "slug": "OneVoltCvOut",
       "name": "VRU–19 1V CV Out",
-      "description": "Calibrated CV scaler for 0-1V and +/-1V video-synth voltage ranges",
+      "description": "Eight mono CV scalers with 0–1 V, ±1 V, 0–5 V and ±5 V limits, fixed voltage references and mute",
       "tags": [
         "Visual",
         "Utility"
@@ -272,6 +272,99 @@
       "tags": [
         "Visual",
         "Utility"
+      ]
+    },
+    {
+      "slug": "CoordinateProcessor",
+      "name": "VRU–30 Coordinate Processor",
+      "description": "Makes or transforms picture coordinates with mirror, scale, rotation and offset. Sends X and Y as separate signed pictures.",
+      "tags": [
+        "Visual",
+        "Utility"
+      ]
+    },
+    {
+      "slug": "ColorComponents",
+      "name": "VRU–31 Color Components",
+      "description": "Splits and assembles RGB, luma and signed colour differences. Axes encoding pairs the differences with Coordinate Processor.",
+      "tags": [
+        "Visual",
+        "Utility"
+      ]
+    },
+    {
+      "slug": "VideoArithmetic",
+      "name": "VRU–32 Video Arithmetic",
+      "description": "Combines pictures with signed arithmetic, a gain picture, offset, rectification and gamma.",
+      "tags": [
+        "Visual",
+        "Utility"
+      ]
+    },
+    {
+      "slug": "MatrixMixer",
+      "name": "VRU–33 Matrix Mixer",
+      "description": "Makes three signed combinations of three pictures with separately voltage-controlled gains and offsets.",
+      "tags": [
+        "Visual",
+        "Utility"
+      ]
+    },
+    {
+      "slug": "ChromaKeyer",
+      "name": "VRU–34 Chroma Keyer",
+      "description": "Replaces selected foreground colours and sends the replacement weight as a separate matte.",
+      "tags": [
+        "Visual",
+        "Utility"
+      ]
+    },
+    {
+      "slug": "VideoFilter",
+      "name": "VRU–35 Video Filter",
+      "description": "Splits a picture into soft, middle and fine detail and draws a brightness or colour outline",
+      "tags": ["Visual", "Filter"]
+    },
+    {
+      "slug": "BandSeparator",
+      "name": "VRU–36 Band Separator",
+      "description": "Separates dark, middle and light values into complementary pictures or masks.",
+      "tags": [
+        "Visual",
+        "Utility"
+      ]
+    },
+    {
+      "slug": "VideoLogic",
+      "name": "VRU–37 Video Logic",
+      "description": "Quantize, combine and recolor pictures with three bit planes, counters and shift registers.",
+      "tags": ["Visual", "Logic", "Quantizer"]
+    },
+    {
+      "slug": "WaveformSampler",
+      "name": "VRU–38 Waveform Sampler",
+      "description": "Captures audio or CV as a waveform picture and contour.",
+      "tags": ["Visual", "Sample and hold"]
+    },
+    {
+      "slug": "TextureGenerator",
+      "name": "VRU–39 Texture Generator",
+      "description": "Repeatable noise pictures with independent grain width, height, rate and drift",
+      "tags": ["Noise", "Random", "Visual"]
+    },
+    {
+      "slug": "VideoRouter",
+      "name": "VRU–40 Video Router",
+      "description": "Routes four pictures into two independent switches or brightness stacks",
+      "tags": ["Visual", "Switch", "Mixer"]
+    },
+    {
+      "slug": "Camera",
+      "name": "VRU–41 Camera",
+      "description": "Bring a macOS camera into a video bus, with mirror, fit and freeze",
+      "tags": [
+        "Visual",
+        "External"
       ]
     }
   ]

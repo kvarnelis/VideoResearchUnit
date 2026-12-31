@@ -1,0 +1,281 @@
+{
+  "version": "2.6.6",
+  "zoom": 1.0,
+  "gridOffset": [
+    0,
+    0
+  ],
+  "modules": [
+    {
+      "id": 1,
+      "plugin": "VideoResearchUnit",
+      "model": "TextureGenerator",
+      "version": "2.8.4",
+      "pos": [
+        0,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0.6
+        },
+        {
+          "id": 1,
+          "value": 0.54
+        },
+        {
+          "id": 2,
+          "value": 0.58
+        },
+        {
+          "id": 3,
+          "value": 1
+        },
+        {
+          "id": 4,
+          "value": 0.69
+        },
+        {
+          "id": 5,
+          "value": 0.42
+        },
+        {
+          "id": 6,
+          "value": 0.93
+        },
+        {
+          "id": 7,
+          "value": 1.25
+        },
+        {
+          "id": 8,
+          "value": 0
+        },
+        {
+          "id": 9,
+          "value": 41
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "plugin": "VideoResearchUnit",
+      "model": "CoordinateProcessor",
+      "version": "2.8.4",
+      "pos": [
+        16,
+        0
+      ],
+      "params": []
+    },
+    {
+      "id": 3,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoArithmetic",
+      "version": "2.8.4",
+      "pos": [
+        32,
+        0
+      ],
+      "params": [
+        {
+          "id": 1,
+          "value": 0.14
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoArithmetic",
+      "version": "2.8.4",
+      "pos": [
+        46,
+        0
+      ],
+      "params": [
+        {
+          "id": 1,
+          "value": 0.16
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoArithmetic",
+      "version": "2.8.4",
+      "pos": [
+        60,
+        0
+      ],
+      "params": []
+    },
+    {
+      "id": 6,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoArithmetic",
+      "version": "2.8.4",
+      "pos": [
+        74,
+        0
+      ],
+      "params": []
+    },
+    {
+      "id": 7,
+      "plugin": "VideoResearchUnit",
+      "model": "Shapes",
+      "version": "2.8.4",
+      "pos": [
+        88,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 5
+        },
+        {
+          "id": 1,
+          "value": 0.04
+        },
+        {
+          "id": 2,
+          "value": 0.82
+        },
+        {
+          "id": 3,
+          "value": 0.56
+        },
+        {
+          "id": 7,
+          "value": 0.057
+        },
+        {
+          "id": 13,
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        23,
+        1
+      ],
+      "params": []
+    },
+    {
+      "id": 9,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        53,
+        1
+      ],
+      "params": []
+    },
+    {
+      "id": 20,
+      "plugin": "Core",
+      "model": "Notes",
+      "version": "2.6.6",
+      "pos": [
+        102,
+        0
+      ],
+      "params": [],
+      "data": {
+        "text": "THROUGH MOVING WATER\n\nA and B from Texture Generator add two independent signed fields to the raster coordinates. The left Display shows the star through those moving coordinates. The right Display shows the generator in colour.\n\nChange DRIFT X or DRIFT Y to move the water. The first two Video Arithmetic GAIN knobs set how far the star bends."
+      }
+    }
+  ],
+  "cables": [
+    {
+      "id": 1,
+      "outputModuleId": 1,
+      "outputId": 1,
+      "inputModuleId": 3,
+      "inputId": 0,
+      "color": "#26bdaa"
+    },
+    {
+      "id": 2,
+      "outputModuleId": 1,
+      "outputId": 2,
+      "inputModuleId": 4,
+      "inputId": 0,
+      "color": "#56aafd"
+    },
+    {
+      "id": 3,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 0,
+      "color": "#26bdaa"
+    },
+    {
+      "id": 4,
+      "outputModuleId": 2,
+      "outputId": 1,
+      "inputModuleId": 6,
+      "inputId": 0,
+      "color": "#56aafd"
+    },
+    {
+      "id": 5,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 1,
+      "color": "#26bdaa"
+    },
+    {
+      "id": 6,
+      "outputModuleId": 4,
+      "outputId": 0,
+      "inputModuleId": 6,
+      "inputId": 1,
+      "color": "#56aafd"
+    },
+    {
+      "id": 7,
+      "outputModuleId": 5,
+      "outputId": 0,
+      "inputModuleId": 7,
+      "inputId": 10,
+      "color": "#26bdaa"
+    },
+    {
+      "id": 8,
+      "outputModuleId": 6,
+      "outputId": 0,
+      "inputModuleId": 7,
+      "inputId": 11,
+      "color": "#56aafd"
+    },
+    {
+      "id": 9,
+      "outputModuleId": 7,
+      "outputId": 0,
+      "inputModuleId": 8,
+      "inputId": 0,
+      "color": "#e9a544"
+    },
+    {
+      "id": 10,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 9,
+      "inputId": 0,
+      "color": "#f2637c"
+    }
+  ]
+}

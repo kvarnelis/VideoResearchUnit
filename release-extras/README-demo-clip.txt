@@ -1,8 +1,12 @@
-Video Research Unit 2.8.3 demos
+Video Research Unit 2.9.0 demos
 
 Open a numbered patch in VCV Rack 2. The Notes module in each patch suggests
 controls to try. Demos 10 through 16 use VRU and Rack's own Notes module.
 They need no video files or third-party oscillators.
+
+Demos 17 through 27 are new in 2.9.0. They show the new modules, VRU-30 to
+VRU-40, and the Deflection Yoke's SPIN. Each one explains itself in its Notes
+module. Some of them also use free VCV Fundamental modules.
 
 10 - Locked Coils
 Display A shows the bent grid, B the grid and C the shape that pushes it.

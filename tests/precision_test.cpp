@@ -506,8 +506,8 @@ void testFreezeAndDelay() {
 	Bytes results[2];
 	// Freeze Frame: capture the first picture, then read the second through the hold.
 	for (int mode = 0; mode < 2; ++mode) {
-		const int slot = freezeFrameAllocateSlot();
 		FreezeFrameParams ff;
+		const int slot = freezeFrameAllocateSlot(ff.freezeGeneration);
 		ff.freezeSlotId = slot;
 		ff.captureCounter = 1;
 		ff.hold = 1.f;
@@ -753,8 +753,8 @@ void testFreezeStore() {
 	int levels[2] = {0, 0};
 	Bytes held[2];
 	for (int mode = 0; mode < 2; ++mode) {
-		const int slot = freezeFrameAllocateSlot();
 		FreezeFrameParams ff;
+		const int slot = freezeFrameAllocateSlot(ff.freezeGeneration);
 		ff.freezeSlotId = slot;
 		ff.captureCounter = 1;
 		ff.hold = 1.f;
@@ -827,6 +827,62 @@ void testDelayGuard() {
 		check(f.size() == static_cast<size_t>(c.w) * c.h * 4u, "the delay still draws a picture of the right size");
 		frameRingReleaseSlot(slot);
 	}
+	{
+		const int slot = frameRingAllocateSlot();
+		FrameDelayParams d;
+		d.ringSlotId = slot;
+		d.frames = 30;
+		d.frameCounter = 1;
+		videoBusPublishFrameDelay(3, 2, d);
+		VideoGraphRenderer large, small;
+		large.setFullPrecision(true);
+		small.setFullPrecision(true);
+		large.renderBus(3, 800, 800);
+		const auto first = frameRingReadShared(slot, 0);
+		check(first && first->rgbaF.empty() && frameRingByteFallback(slot),
+			"the first renderer stores a byte picture above the nominal precision budget");
+		small.renderBus(3, 64, 64);
+		check(first == frameRingReadShared(slot, 0) && frameRingByteFallback(slot),
+			"a smaller reader on the same tick cannot change the winning picture or its warning");
+		frameRingReleaseSlot(slot);
+	}
+	{
+		const int slot = frameRingAllocateSlot();
+		FrameDelayParams d;
+		d.ringSlotId = slot;
+		d.frames = 9;
+		VideoGraphRenderer r;
+		r.setFullPrecision(true);
+		for (int tick = 1; tick <= 10; ++tick) {
+			d.frameCounter = tick;
+			videoBusPublishFrameDelay(3, 2, d);
+			r.renderBus(3, 1240, 1240);
+		}
+		d.frames = 30;
+		bool sawFallback = false;
+		bool withinBudget = true;
+		for (int tick = 11; tick <= 31; ++tick) {
+			d.frameCounter = tick;
+			videoBusPublishFrameDelay(3, 2, d);
+			r.renderBus(3, 500, 500);
+			sawFallback |= frameRingByteFallback(slot);
+			size_t floatBytes = 0;
+			for (int age = 0; age < frameRingCount(slot); ++age) {
+				floatBytes += frameRingReadShared(slot, age)->rgbaF.capacity() * sizeof(float);
+			}
+			withinBudget &= floatBytes <= kFrameDelayFloatBudgetBytes;
+		}
+		check(withinBudget && sawFallback && frameRingCount(slot) == 31,
+			"growing FRAMES with mixed sizes keeps existing pictures while limiting aggregate float history");
+		d.frameCounter = 32;
+		videoBusPublishFrameDelay(3, 2, d);
+		r.renderBus(3, 500, 500);
+		const auto latest = frameRingReadShared(slot, 0);
+		check(latest && !latest->rgbaF.empty() && !frameRingByteFallback(slot),
+			"new pictures use floats again when eviction frees enough budget");
+		frameRingReleaseSlot(slot);
+	}
+
 	clearBuses();
 }
 
@@ -1036,7 +1092,7 @@ void testPinned() {
 		uint64_t pinned;
 	} graphs[] = {
 		{"ramps and two gains, on", 3, 7886856344498600291ull},
-		{"colorizer, shaper, keyer, mixer, on", 33, 9815054913535482756ull},
+		{"colorizer, shaper, keyer, mixer, on", 33, 4689220253022969754ull},
 		{"shapes and oscillator through the video mixer, on", 6, 5989471659653783265ull},
 	};
 	for (const auto& g : graphs) {
@@ -1133,7 +1189,8 @@ void testPinnedSpatial() {
 		Bytes (*make)();
 		uint64_t pinned;
 	} pictures[] = {
-		{"rotator, focus, line field, yoke chain, on", renderSpatialChain, 2077890795361136342ull},
+		// Line Field deposits the final source sample in its own colour.
+		{"rotator, focus, line field, yoke chain, on", renderSpatialChain, 7431297356014295065ull},
 		{"scope trace through two gains, on", renderBeamChain, 7310387028945889410ull},
 		{"feedback, eight ticks, on", renderFeedbackRun, 17009853618987073673ull},
 	};

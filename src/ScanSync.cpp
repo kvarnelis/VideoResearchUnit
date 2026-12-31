@@ -41,13 +41,18 @@ struct ScanSync : Module {
 		lines->slowId = SLOW_PARAM;
 		lines->description = "Match the visible lines and SLOW of the module you are driving. The picture rate follows both controls.";
 		configSlow(this, SLOW_PARAM);
-		configOutput(TOP_OUTPUT, "Top of picture: a 10 V, 1 ms pulse on the first sample at or after the top of each picture");
+		configOutput(TOP_OUTPUT, "Top of picture: a 10 V pulse starting on the first sample at or after the top of each picture, 1 ms or half a picture if shorter");
 		configOutput(DOWN_OUTPUT, "Down the picture: a ramp from 0 V at the top to 10 V at the bottom, once per picture; "
 			"it stays at 10 V while the beam is off between pictures");
 		configOutput(LINE_OUTPUT, "Start of each line: a 10 V pulse, 1 ms or half a line if that is shorter. "
-			"At SLOW x1 a line is only about three samples long, so this is coarse; SLOW makes the line longer");
+			"At x1 and 48 kHz a line is about three samples long. Includes flyback. Adjacent pulses can merge at the picture boundary");
 		configOutput(ACROSS_OUTPUT, "Across each line: a ramp from 0 V at the left to 10 V at the right, once per line. "
 			"At SLOW x1 a line is only about three samples long, so this is a ramp of three steps; SLOW gives it more");
+	}
+
+	void paramsFromJson(json_t* rootJ) override {
+		params[SLOW_PARAM].setValue(getParamQuantity(SLOW_PARAM)->getDefaultValue());
+		Module::paramsFromJson(rootJ);
 	}
 
 	void process(const ProcessArgs& args) override {

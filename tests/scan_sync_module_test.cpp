@@ -9,6 +9,7 @@
 #include "video_external_frame.hpp"
 #include "video_graph_renderer.hpp"
 
+#include <array>
 #include <cstdio>
 #include <vector>
 
@@ -184,6 +185,75 @@ int main() {
 		}
 		std::printf("  p120 %d\n", p120);
 		check(p120 >= 109 && p120 <= 111, "LINES 120 gives about 110 pictures a second");
+	}
+
+	{
+		ScanSync sync;
+		auto* slow = sync.getParamQuantity(ScanSync::SLOW_PARAM);
+		for (int step = 0; step < vclock::kSlowSteps; ++step) {
+			const std::string factor = std::to_string(1 << step);
+			slow->setValue(0.f);
+			slow->setDisplayValueString(factor);
+			check(slow->getValue() == step, "SLOW accepts a bare factor");
+			const std::string display = slow->getDisplayValueString();
+			slow->setValue(0.f);
+			slow->setDisplayValueString(" x" + factor + " ");
+			check(slow->getValue() == step, "SLOW accepts an x-prefixed factor");
+			slow->setValue(0.f);
+			slow->setDisplayValueString(display);
+			check(slow->getValue() == step, "SLOW accepts its own display text");
+		}
+		for (const char* invalid : {"0", "x0", "3", "x32foo", "129", "nan"}) {
+			slow->setDisplayValueString(invalid);
+			check(slow->getValue() == 7.f, "Invalid SLOW input preserves the current value");
+		}
+		json_t* saved = sync.paramsToJson();
+		json_t* legacy = json_pack("[{s:i,s:i}]", "id", ScanSync::LINES_PARAM, "value", 656);
+		sync.paramsFromJson(legacy);
+		check(sync.params[ScanSync::LINES_PARAM].getValue() == 656.f && slow->getValue() == 0.f, "LINES-only preset resets SLOW to x1");
+		sync.paramsFromJson(saved);
+		check(slow->getValue() == 7.f, "Full preset reloads its saved SLOW step");
+		json_decref(saved);
+		json_decref(legacy);
+	}
+
+	{
+		ScanSync sync;
+		for (const int rate : {44100, 48000, 96000, 192000}) {
+			for (const int lines : {8, 240, 656, 666, 1050}) {
+				for (int step = 0; step < vclock::kSlowSteps; ++step) {
+					sync.params[ScanSync::LINES_PARAM].setValue(static_cast<float>(lines));
+					sync.params[ScanSync::SLOW_PARAM].setValue(static_cast<float>(step));
+					constexpr int64_t denominator = 31500000;
+					const int64_t lineLength = 2LL * 1001 * rate * (1 << step);
+					const int64_t fieldLength = lineLength * (2 * lines + 45) / 2;
+					const int64_t millisecond = rate * (denominator / 1000);
+					const int64_t topLength = std::min(millisecond, fieldLength / 2);
+					const int64_t lineHigh = std::min(millisecond, lineLength / 2);
+					const int64_t lastField = (86400LL * rate * denominator) / fieldLength;
+					// The exact-duration denominator is also a field index at which the start is an integer frame.
+					for (const int64_t field : std::array<int64_t, 5>{0, 1, lastField - 3, lastField, denominator}) {
+						const __int128 start = static_cast<__int128>(field) * fieldLength;
+						for (const int64_t offset : std::array<int64_t, 5>{0, topLength, lineHigh, lineLength, lineLength + lineHigh}) {
+							const int64_t edge = static_cast<int64_t>((start + offset + denominator - 1) / denominator);
+							for (int64_t frame = std::max<int64_t>(0, edge - 1); frame <= edge + 1; ++frame) {
+								const __int128 time = static_cast<__int128>(frame) * denominator;
+								const int64_t fieldPhase = static_cast<int64_t>(time % fieldLength);
+								const int64_t linePhase = fieldPhase % lineLength;
+								sync.process({static_cast<float>(rate), 1.f / rate, frame});
+								check(sync.clock.fieldOfFrame(frame) == time / fieldLength, "Whole sample belongs to its exact field");
+								check(sync.outputs[ScanSync::TOP_OUTPUT].getVoltage() == (fieldPhase < topLength ? 10.f : 0.f), "TOP follows exact sampled pulse bounds");
+								check(sync.outputs[ScanSync::LINE_OUTPUT].getVoltage() == (linePhase < lineHigh ? 10.f : 0.f), "LINE follows exact sampled pulse bounds");
+								const double down = 10.0 * std::min(1.0, static_cast<double>(fieldPhase) / (lines * lineLength));
+								const double across = 10.0 * static_cast<double>(linePhase) / lineLength;
+								check(std::abs(sync.outputs[ScanSync::DOWN_OUTPUT].getVoltage() - down) < 1e-4, "DOWN matches exact sampled phase");
+								check(std::abs(sync.outputs[ScanSync::ACROSS_OUTPUT].getVoltage() - across) < 1e-4, "ACROSS matches exact sampled phase");
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
 	// The point of the module: ordinary Rack signals driven by its ramp draw a steady picture.

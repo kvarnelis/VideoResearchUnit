@@ -75,6 +75,8 @@ def source_range(mods, cables, mod_id, out_id, depth=0):
         lo, hi = (0.0, 10.0) if unipolar else (-5.0, 5.0)
         return lo, hi, "LFO " + ("0..10 V" if unipolar else "+-5 V")
     if model == "DualLfoChaos":
+        if out_id == 5:
+            return 0.0, 10.0, "Dual LFO Chaos CLK 0..10 V"
         depth_ = {0: param(m, 1, 1.0), 1: param(m, 3, 1.0)}.get(out_id, 1.0)
         bip = param(m, 6, 1.0) > 0.5
         a = 5.0 * depth_

@@ -1,0 +1,448 @@
+{
+  "version": "2.6.6",
+  "zoom": 1.0,
+  "gridOffset": [
+    0,
+    0
+  ],
+  "modules": [
+    {
+      "id": 1,
+      "plugin": "VideoResearchUnit",
+      "model": "Ramps",
+      "version": "2.8.4",
+      "pos": [
+        0,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 2
+        },
+        {
+          "id": 1,
+          "value": 0.245
+        },
+        {
+          "id": 2,
+          "value": 0.07
+        },
+        {
+          "id": 3,
+          "value": 0.67
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "plugin": "Fundamental",
+      "model": "LFO",
+      "version": "2.6.4",
+      "pos": [
+        14,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0
+        },
+        {
+          "id": 2,
+          "value": -2.8
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "plugin": "VideoResearchUnit",
+      "model": "CoordinateProcessor",
+      "version": "2.8.4",
+      "pos": [
+        24,
+        0
+      ],
+      "params": [
+        {
+          "id": 2,
+          "value": 1.25
+        },
+        {
+          "id": 3,
+          "value": 1.05
+        },
+        {
+          "id": 4,
+          "value": 0.07
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "plugin": "VideoResearchUnit",
+      "model": "Shapes",
+      "version": "2.8.4",
+      "pos": [
+        40,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 5.0
+        },
+        {
+          "id": 1,
+          "value": 0.27
+        },
+        {
+          "id": 2,
+          "value": 0.38
+        },
+        {
+          "id": 3,
+          "value": 0.33
+        },
+        {
+          "id": 4,
+          "value": 0.055
+        },
+        {
+          "id": 5,
+          "value": -0.08
+        },
+        {
+          "id": 7,
+          "value": 0.05
+        },
+        {
+          "id": 9,
+          "value": 3
+        },
+        {
+          "id": 10,
+          "value": 0.56
+        },
+        {
+          "id": 11,
+          "value": 0.21
+        },
+        {
+          "id": 12,
+          "value": 0.62
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        56,
+        0
+      ],
+      "params": []
+    },
+    {
+      "id": 6,
+      "plugin": "VideoResearchUnit",
+      "model": "Ramps",
+      "version": "2.8.4",
+      "pos": [
+        0,
+        1
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0
+        },
+        {
+          "id": 1,
+          "value": 0.36
+        },
+        {
+          "id": 2,
+          "value": 0.13
+        },
+        {
+          "id": 3,
+          "value": 0.63
+        },
+        {
+          "id": 4,
+          "value": 3
+        },
+        {
+          "id": 5,
+          "value": 0.3333333333333333
+        },
+        {
+          "id": 6,
+          "value": 0.25
+        },
+        {
+          "id": 7,
+          "value": 0.72
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoArithmetic",
+      "version": "2.8.4",
+      "pos": [
+        14,
+        1
+      ],
+      "params": [
+        {
+          "id": 1,
+          "value": 0.72
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "plugin": "VideoResearchUnit",
+      "model": "FrameDelay",
+      "version": "2.8.4",
+      "pos": [
+        28,
+        1
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 10
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoArithmetic",
+      "version": "2.8.4",
+      "pos": [
+        35,
+        1
+      ],
+      "params": [
+        {
+          "id": 1,
+          "value": 0.52
+        },
+        {
+          "id": 3,
+          "value": 2
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        56,
+        1
+      ],
+      "params": []
+    },
+    {
+      "id": 11,
+      "plugin": "Core",
+      "model": "Notes",
+      "version": "2.6.6",
+      "pos": [
+        87,
+        0
+      ],
+      "params": [],
+      "data": {
+        "text": "CONTOURS IN A SIGNED LOOP\n\nTop Display: Ramps sends a radial waveform to X IN on Coordinate Processor. The LFO turns that field as Shapes draws from X OUT and Y OUT. Switch to B for Shapes without the coordinate field.\n\nBottom Display: Ramps DIFF feeds the delayed sum. FULL on the last Video Arithmetic shows both signs. Select B to see the delayed signal as a clipped picture, or C to see the current difference. Change FRAMES to change how far back the contours trail."
+      }
+    },
+    {
+      "id": 12,
+      "plugin": "VideoResearchUnit",
+      "model": "Shapes",
+      "version": "2.8.4",
+      "pos": [
+        40,
+        2
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 5.0
+        },
+        {
+          "id": 1,
+          "value": 0.27
+        },
+        {
+          "id": 2,
+          "value": 0.38
+        },
+        {
+          "id": 3,
+          "value": 0.33
+        },
+        {
+          "id": 4,
+          "value": 0.055
+        },
+        {
+          "id": 5,
+          "value": -0.08
+        },
+        {
+          "id": 7,
+          "value": 0.05
+        },
+        {
+          "id": 9,
+          "value": 3
+        },
+        {
+          "id": 10,
+          "value": 0.56
+        },
+        {
+          "id": 11,
+          "value": 0.21
+        },
+        {
+          "id": 12,
+          "value": 0.62
+        }
+      ]
+    }
+  ],
+  "cables": [
+    {
+      "id": 1,
+      "outputModuleId": 1,
+      "outputId": 1,
+      "inputModuleId": 3,
+      "inputId": 0,
+      "color": "#e64a35"
+    },
+    {
+      "id": 2,
+      "outputModuleId": 2,
+      "outputId": 0,
+      "inputModuleId": 3,
+      "inputId": 4,
+      "color": "#33a86c"
+    },
+    {
+      "id": 3,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 4,
+      "inputId": 10,
+      "color": "#efa123"
+    },
+    {
+      "id": 4,
+      "outputModuleId": 3,
+      "outputId": 1,
+      "inputModuleId": 4,
+      "inputId": 11,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 5,
+      "outputModuleId": 4,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 0,
+      "color": "#a565c8"
+    },
+    {
+      "id": 6,
+      "outputModuleId": 12,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 1,
+      "color": "#e64a35"
+    },
+    {
+      "id": 7,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 6,
+      "inputId": 7,
+      "color": "#33a86c"
+    },
+    {
+      "id": 8,
+      "outputModuleId": 3,
+      "outputId": 1,
+      "inputModuleId": 6,
+      "inputId": 8,
+      "color": "#efa123"
+    },
+    {
+      "id": 9,
+      "outputModuleId": 6,
+      "outputId": 4,
+      "inputModuleId": 7,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 10,
+      "outputModuleId": 8,
+      "outputId": 0,
+      "inputModuleId": 7,
+      "inputId": 1,
+      "color": "#a565c8"
+    },
+    {
+      "id": 11,
+      "outputModuleId": 7,
+      "outputId": 0,
+      "inputModuleId": 8,
+      "inputId": 0,
+      "color": "#e64a35"
+    },
+    {
+      "id": 12,
+      "outputModuleId": 8,
+      "outputId": 0,
+      "inputModuleId": 9,
+      "inputId": 0,
+      "color": "#33a86c"
+    },
+    {
+      "id": 13,
+      "outputModuleId": 9,
+      "outputId": 0,
+      "inputModuleId": 10,
+      "inputId": 0,
+      "color": "#efa123"
+    },
+    {
+      "id": 14,
+      "outputModuleId": 8,
+      "outputId": 0,
+      "inputModuleId": 10,
+      "inputId": 1,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 15,
+      "outputModuleId": 6,
+      "outputId": 4,
+      "inputModuleId": 10,
+      "inputId": 2,
+      "color": "#a565c8"
+    }
+  ]
+}

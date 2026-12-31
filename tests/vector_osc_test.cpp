@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <cstring>
 
-static const unsigned long long GOLDEN = 8081521012212322312ull;
+static const unsigned long long GOLDEN = 14180224592757544971ull;
 
 namespace v = vector_osc;
 static int checks = 0, failures = 0;
@@ -52,6 +52,46 @@ int main() {
 			worst = std::max({worst, std::abs(oa.x - ob.x), std::abs(oa.y - ob.y)});
 		}
 		check(worst < 1e-4f, "DETUNE 0 with 8 voices equals 1 voice");
+	}
+
+	// Voice-count changes and returning from detune use the live lead phase.
+	{
+		v::Engine e;
+		v::Settings s;
+		s.freq = 261.6256f / 4.f;
+		s.phase = .25f;
+		for (int i = 0; i < 367; ++i) e.process(s, dt);
+		s.voices = 2;
+		const v::Output added = e.process(s, dt);
+		check(std::abs(std::hypot(added.x, added.y) - 5.f) < 1e-5f, "enabling a voice in unison preserves the circle");
+		s.detune = .45f;
+		for (int i = 0; i < 1500; ++i) e.process(s, dt);
+		auto lead = e;
+		s.detune = 0.f;
+		s.voices = 8;
+		const v::Output joined = e.process(s, dt);
+		s.voices = 1;
+		const v::Output solo = lead.process(s, dt);
+		check(joined.x == solo.x && joined.y == solo.y, "returning to unison uses the live lead phase");
+	}
+
+	// Rational ratios remain aligned as the phases wrap independently over a minute.
+	{
+		v::Settings s;
+		s.freq = 261.6256f * 16.f;
+		for (int index : {1, 8}) {
+			v::Engine e;
+			s.ratio = v::kRatios[index];
+			const int numerator = index == 1 ? 1 : 3;
+			const int denominator = index == 1 ? 3 : 2;
+			for (int i = 0; i < 48000 * 60; ++i) e.process(s, dt);
+			const double drift = denominator * e.phaseY[0] - numerator * e.phaseX[0];
+			check(std::abs(std::remainder(drift, 1.0)) < 1e-7, "unclipped rational ratios hold their relationship");
+		}
+		v::Engine e;
+		s.ratio = 9.0;
+		e.process(s, dt);
+		check(e.phaseX[0] < .45 && e.phaseY[0] == .45, "Y caps independently at 45% of the sample rate");
 	}
 
 	// Detune really opens the figure: with detune the figure leaves the single circle.
@@ -129,8 +169,7 @@ int main() {
 		check(maxStep < .02f, "turning WAVE changes the shape continuously");
 	}
 
-	// Golden: every WAVE value the knob had before the V R U shape (0 to 1) gives exactly the samples it gave
-	// before. The hash was taken from the engine at main dc61b13, before the letters were added.
+	// Pin the normal wave range after the move to double phase increments and exact-zero unison.
 	{
 		uint64_t h = 1469598103934665603ull;
 		auto mix = [&](float f) {
@@ -148,7 +187,7 @@ int main() {
 				for (int i = 0; i < 300; ++i) { const v::Output o = e.process(s, dt); mix(o.x); mix(o.y); mix(o.z); }
 			}
 		std::printf("golden hash %llu\n", static_cast<unsigned long long>(h));
-		check(h == GOLDEN, "WAVE values 0 to 1 are bit-identical to the engine before the V R U shape");
+		check(h == GOLDEN, "WAVE values 0 to 1 match the oscillator sample fixture");
 	}
 
 	// The letters V R U (WAVE past 1): one closed loop, no DC, in range, repeatable, and different from the square.
@@ -194,6 +233,16 @@ int main() {
 		v::Output o;
 		for (int i = 0; i < 9600; ++i) o = e.process(s, dt);
 		check(o.z > 6.f && o.z < 7.4f, "Z on a plain circle is about 6.7 V");
+		auto silent = e;
+		s.level = 0.f;
+		const v::Output muted = silent.process(s, dt);
+		s.level = 1.f;
+		check(muted.x == 0.f && muted.y == 0.f && muted.z == e.process(s, dt).z, "Z is measured before LEVEL");
+		e.reset();
+		check(e.process(s, dt).z == 10.f, "reset restarts Z at 10 V");
+		for (int i = 0; i < 96; ++i) o = e.process(s, dt);
+		const float expected = 20.f / 3.f + (10.f - 20.f / 3.f) * std::exp(-1.f);
+		check(std::abs(o.z - expected) < .002f, "circle brightness follows the 2 ms time constant");
 		v::Engine e2;
 		s.ratio = 9.f; s.wave = 0.f;
 		float zmin = 10.f;

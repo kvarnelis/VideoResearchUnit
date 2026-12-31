@@ -1,9 +1,13 @@
 #include "plugin.hpp"
-#include "panel_style.hpp"
+#include "panel_items.hpp"
+#include "ramps_layout.hpp"
+#include "render_service.hpp"
 #include "video_bus.hpp"
 #include "video_engine.hpp"
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
 // FREQ knobs are 0..1 and map to 0.25..16 cycles; the tooltip shows the cycles.
 struct RampsFrequencyQuantity : ParamQuantity {
@@ -15,9 +19,10 @@ struct Ramps : Module {
 	enum ParamId { AXIS_A_PARAM, FREQ_A_PARAM, PHASE_A_PARAM, WAVE_A_PARAM,
 		AXIS_B_PARAM, FREQ_B_PARAM, PHASE_B_PARAM, WAVE_B_PARAM, MIX_PARAM, MOD_AMOUNT_PARAM, PARAMS_LEN };
 	enum InputId { FREQ_A_INPUT, PHASE_A_INPUT, WAVE_A_INPUT,
-		FREQ_B_INPUT, PHASE_B_INPUT, WAVE_B_INPUT, MOD_INPUT, INPUTS_LEN };
-	enum OutputId { VIDEO_BUS_OUTPUT, OUTPUTS_LEN };
+		FREQ_B_INPUT, PHASE_B_INPUT, WAVE_B_INPUT, MOD_INPUT, COORD_X_INPUT, COORD_Y_INPUT, INPUTS_LEN };
+	enum OutputId { VIDEO_BUS_OUTPUT, A_OUTPUT, B_OUTPUT, SUM_OUTPUT, DIFF_OUTPUT, OUTPUTS_LEN };
 	VideoBusOwner videoBus;
+	VideoOutputTaps taps;
 
 	Ramps() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, 0);
@@ -32,24 +37,43 @@ struct Ramps : Module {
 			configInput(layer * 3 + 1, "Phase" + name + " CV");
 			configInput(layer * 3 + 2, "Wave" + name + " CV");
 		}
-		configSwitch(MIX_PARAM, 0.f, 3.f, 0.f, "Mix", {"A", "A + B", "A - B", "A x B"});
+		configSwitch(MIX_PARAM, 0.f, 3.f, 0.f, "Mix", {"A", "Average (A + B)", "Centered difference (A - B)", "A x B"});
+		paramQuantities[MIX_PARAM]->description = "Average is (A + B) / 2. Centered difference is 0.5 + (A - B) / 2, so equal levels give mid grey.";
 		configParam(MOD_AMOUNT_PARAM, -1.f, 1.f, 0.f, "Mod amount");
-		paramQuantities[MOD_AMOUNT_PARAM]->description = "How far the MOD IN picture shifts layer A's phase. 0 is none. At full, a black pixel shifts A one cycle one way and a white pixel one cycle the other way; mid grey shifts nothing.";
+		paramQuantities[MOD_AMOUNT_PARAM]->description = "How far the MOD IN picture shifts layer A's phase. 0 is none. At full, a black pixel shifts A one cycle one way and a white pixel one cycle the other way; mid grey shifts nothing. The wave repeats every cycle, so pure black and pure white return to the original phase at full amount.";
 		configInput(MOD_INPUT, "Mod In (video bus)");
 		inputInfos[MOD_INPUT]->description = "A second picture. Its brightness, at each pixel, shifts the phase of layer A at that pixel, so one picture bends another's ramps. Unpatched, or with AMT at zero, nothing changes.";
+		configInput(COORD_X_INPUT, "X picture coordinate")->description = "Luma sets position from left to right. Open jack uses the raster X position.";
+		configInput(COORD_Y_INPUT, "Y picture coordinate")->description = "Luma sets position from top to bottom. Open jack uses the raster Y position.";
 		configOutput(VIDEO_BUS_OUTPUT, "Video bus token");
+		configOutput(A_OUTPUT, "Layer A signal")->description = "Layer A before MIX, including MOD IN.";
+		configOutput(B_OUTPUT, "Layer B signal")->description = "Layer B before MIX.";
+		configOutput(SUM_OUTPUT, "A + B signal")->description = "Unscaled sum, from 0 to 2. Ordinary picture readers clip above white.";
+		configOutput(DIFF_OUTPUT, "A − B signal")->description = "Unscaled difference, from −1 to 1. Ordinary picture readers clip below black.";
 	}
 
-	void process(const ProcessArgs&) override {
+	void process(const ProcessArgs& args) override {
+		if (videoBus.id() == 0 && args.frame % 256 == 0) videoBus.tryClaimIfMissing();
+		auto isFinite = [](float v) {
+			uint32_t bits;
+			std::memcpy(&bits, &v, sizeof(bits));
+			return (bits & 0x7f800000u) != 0x7f800000u;
+		};
 		RampsParams p;
 		for (int layer = 0; layer < 2; ++layer) {
 			const int base = layer * 4;
 			const int cv = layer * 3;
 			const int axis = static_cast<int>(clamp(std::round(params[base].getValue()), 0.f, 3.f));
-			const float freq = 0.25f * std::exp2(6.f * clamp(params[base + 1].getValue() + inputs[cv].getVoltage() * 0.1f, 0.f, 1.f));
+			float freq = 0.25f * std::exp2(6.f * clamp(params[base + 1].getValue() + inputs[cv].getVoltage() * 0.1f, 0.f, 1.f));
 			float phase = params[base + 2].getValue() + inputs[cv + 1].getVoltage() * 0.1f;
 			phase -= std::floor(phase);
-			const float wave = clamp(params[base + 3].getValue() + inputs[cv + 2].getVoltage() * 0.1f, 0.f, 1.f);
+			float wave = clamp(params[base + 3].getValue() + inputs[cv + 2].getVoltage() * 0.1f, 0.f, 1.f);
+			if (!isFinite(freq)) freq = 0.25f * std::exp2(6.f * clamp(params[base + 1].getValue(), 0.f, 1.f));
+			if (!isFinite(phase)) {
+				phase = params[base + 2].getValue();
+				phase -= std::floor(phase);
+			}
+			if (!isFinite(wave)) wave = clamp(params[base + 3].getValue(), 0.f, 1.f);
 			if (layer == 0) { p.axisA = axis; p.freqA = freq; p.phaseA = phase; p.waveA = wave; }
 			else { p.axisB = axis; p.freqB = freq; p.phaseB = phase; p.waveB = wave; }
 		}
@@ -62,61 +86,82 @@ struct Ramps : Module {
 				p.modAmount = clamp(params[MOD_AMOUNT_PARAM].getValue(), -1.f, 1.f);
 			}
 		}
+		p.coordXBus = inputs[COORD_X_INPUT].isConnected() ? videoBusIdFromVoltage(inputs[COORD_X_INPUT].getVoltage()) : 0;
+		p.coordYBus = inputs[COORD_Y_INPUT].isConnected() ? videoBusIdFromVoltage(inputs[COORD_Y_INPUT].getVoltage()) : 0;
+		for (int output = A_OUTPUT; output < OUTPUTS_LEN; ++output) {
+			if (outputs[output].isConnected()) p.wantedOutputs |= 1u << output;
+		}
 		videoBusPublishRamps(videoBus.id(), p);
+		for (int output = A_OUTPUT; output < OUTPUTS_LEN; ++output) {
+			outputs[output].setVoltage(taps.publish(output, videoBus.id(), p.wantedOutputs & (1u << output)));
+		}
 		outputs[VIDEO_BUS_OUTPUT].setVoltage(videoBus.voltage());
 	}
 
-	// The bus already provides a race-free snapshot for the preview. False when the read lost its race with the audio
-	// thread (the writer kept interrupting) or the bus holds something else: `params` is then not touched, so the
-	// preview keeps its last picture instead of drawing a default one for a frame (a blink).
-	bool snapshot(RampsParams& params) const {
-		VideoBusNode node;
-		if (!videoBusReadNode(videoBus.id(), node) || node.type != VideoBusNodeType::Ramps) {
-			return false;
-		}
-		params = node.ramps;
-		return true;
-	}
 	json_t* dataToJson() override {
 		json_t* rootJ = json_object();
 		saveVideoBusId(rootJ, videoBus);
 		return rootJ;
 	}
-	void dataFromJson(json_t* rootJ) override { loadVideoBusId(rootJ, videoBus, "outputBusVoltage"); }
+	void clearOutputs() {
+		taps.clear();
+		videoBusClear(videoBus.id());
+		for (int output = VIDEO_BUS_OUTPUT; output < OUTPUTS_LEN; ++output) outputs[output].setVoltage(0.f);
+	}
+	void onBypass(const BypassEvent&) override {
+		clearOutputs();
+	}
+	void processBypass(const ProcessArgs&) override {
+		clearOutputs();
+	}
+	void dataFromJson(json_t* rootJ) override {
+		loadVideoBusId(rootJ, videoBus, "outputBusVoltage", &taps);
+	}
 };
 
 struct RampsPreviewWidget : TransparentWidget {
 	Ramps* module = nullptr;
-	std::vector<unsigned char> rgba;
+	static constexpr int imageWidth = 128;
+	static constexpr int imageHeight = 96;
+	std::vector<unsigned char> defaults;
+	std::shared_ptr<const VideoFrame> lastPicture;
 	int nvgImage = 0;
-	RampsParams params;
-	bool haveParams = false;
 
-	void step() override {
-		// A module that is not in a rack (library, browser) draws the defaults. A real module keeps the last good
-		// parameters when a read fails, and draws the defaults only before it has had one.
-		if (!module) {
-			renderRamps(rgba, 128, 84, RampsParams{});
-		}
-		else {
-			RampsParams fresh;
-			if (module->snapshot(fresh)) {
-				params = fresh;
-				haveParams = true;
-			}
-			if (haveParams || rgba.empty()) {
-				renderRamps(rgba, 128, 84, haveParams ? params : RampsParams{});
-			}
-		}
-		TransparentWidget::step();
+	~RampsPreviewWidget() override {
+		if (module) renderService().forget(this);
 	}
+
+	const unsigned char* picture() {
+		if (module) {
+			auto frame = renderService().frame(this, module->videoBus.id(), imageWidth, imageHeight);
+			if (frame.signal) lastPicture = std::move(frame.hold);
+			if (lastPicture) return lastPicture->data();
+		}
+		// Keep the defaults in the browser and while a live module waits for its first frame.
+		if (defaults.empty()) renderRamps(defaults, imageWidth, imageHeight, RampsParams{});
+		return defaults.data();
+	}
+
+	Rect imageBox() const {
+		const float scale = std::min(box.size.x / imageWidth, box.size.y / imageHeight);
+		const Vec size(imageWidth * scale, imageHeight * scale);
+		return Rect((box.size - size) * 0.5f, size);
+	}
+
 	void draw(const DrawArgs& args) override {
-		if (rgba.empty()) return;
-		if (!nvgImage) nvgImage = nvgCreateImageRGBA(args.vg, 128, 84, 0, rgba.data());
-		else nvgUpdateImage(args.vg, nvgImage, rgba.data());
+		const auto* pixels = picture();
+		if (!nvgImage) nvgImage = nvgCreateImageRGBA(args.vg, imageWidth, imageHeight, 0, pixels);
+		else nvgUpdateImage(args.vg, nvgImage, pixels);
+
 		nvgBeginPath(args.vg);
 		nvgRoundedRect(args.vg, 0.f, 0.f, box.size.x, box.size.y, 3.f);
-		nvgFillPaint(args.vg, nvgImagePattern(args.vg, 0.f, 0.f, box.size.x, box.size.y, 0.f, nvgImage, 1.f));
+		nvgFillColor(args.vg, nvgRGB(6, 8, 12));
+		nvgFill(args.vg);
+
+		const Rect image = imageBox();
+		nvgBeginPath(args.vg);
+		nvgRoundedRect(args.vg, image.pos.x, image.pos.y, image.size.x, image.size.y, 3.f);
+		nvgFillPaint(args.vg, nvgImagePattern(args.vg, image.pos.x, image.pos.y, image.size.x, image.size.y, 0.f, nvgImage, 1.f));
 		nvgFill(args.vg);
 	}
 	void onRemove(const RemoveEvent& e) override {
@@ -131,43 +176,15 @@ struct RampsPreviewWidget : TransparentWidget {
 struct RampsWidget : ModuleWidget {
 	RampsWidget(Ramps* module) {
 		using namespace rasterlab_panel;
-		const float W = 71.12f;
-		const float P = 13.f;
 		setModule(module);
 		setPanel(createPanel(asset::plugin(pluginInstance, "res/Ramps.svg")));
-		addPanelHeader(this, W, "06", "RAMPS");
+		addPanelHeader(this, kRampsPanelWidth, "06", "RAMPS");
 		auto* preview = new RampsPreviewWidget;
 		preview->module = module;
-		preview->box.pos = mm2px(Vec(W * 0.5f - 27.f, 19.f));
-		preview->box.size = mm2px(Vec(54.f, 36.f));
+		preview->box.pos = mm2px(Vec(kRampsPreview[0], kRampsPreview[1]));
+		preview->box.size = mm2px(Vec(kRampsPreview[2], kRampsPreview[3]));
 		addChild(preview);
-		for (int layer = 0; layer < 2; ++layer) {
-			const float y = layer == 0 ? 66.f : 84.f;
-			const char* labels[] = {layer == 0 ? "AXIS A" : "AXIS B", "FREQ", "PHASE", "WAVE"};
-			for (int i = 0; i < 4; ++i) {
-				const Vec pos(rowX(W, 5, i, P), y);
-				addKnobLabel(this, pos, labels[i]);
-				if (i == 0) addParam(createParamCentered<RoundBlackSnapKnob>(mm2px(pos), module, layer * 4 + i));
-				else addParam(createParamCentered<RoundBlackKnob>(mm2px(pos), module, layer * 4 + i));
-			}
-		}
-		const Vec mixPos(rowX(W, 5, 4, P), 66.f);
-		addKnobLabel(this, mixPos, "MIX");
-		addParam(createParamCentered<RoundBlackSnapKnob>(mm2px(mixPos), module, Ramps::MIX_PARAM));
-		// Each CV jack sits in the column of the knob it modulates (FREQ, PHASE, WAVE in columns 1 to 3):
-		// layer A on the first jack row (y 100), layer B on the second (y 116). Input i keeps cvLabels[i].
-		const char* cvLabels[] = {"FREQ A", "PHS A", "WAVE A", "FREQ B", "PHS B", "WAVE B"};
-		for (int i = 0; i < 6; ++i) {
-			const Vec pos(rowX(W, 5, 1 + i % 3, P), i < 3 ? 100.f : 116.f);
-			addJackLabel(this, pos, cvLabels[i]);
-			addInput(createInputCentered<PJ301MPort>(mm2px(pos), module, i));
-		}
-		// MOD IN and its amount, in the free first column: the jack on layer A's jack row, AMT under it.
-		addJackLabel(this, Vec(rowX(W, 5, 0, P), 100.f), "MOD IN");
-		addInput(createInputCentered<PJ301MPort>(mm2px(Vec(rowX(W, 5, 0, P), 100.f)), module, Ramps::MOD_INPUT));
-		addKnobLabel(this, Vec(rowX(W, 5, 0, P), 116.f), "AMT", R_SMALL);
-		addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(rowX(W, 5, 0, P), 116.f)), module, Ramps::MOD_AMOUNT_PARAM));
-		addPlatedOutput<PJ301MPort>(this, Vec(rowX(W, 5, 4, P), 116), "BUS", module, Ramps::VIDEO_BUS_OUTPUT);
+		PANEL_PLACE_ALL(RAMPS_LAYOUT)
 	}
 };
 

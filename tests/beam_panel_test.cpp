@@ -22,21 +22,38 @@ void require(bool ok, const std::string& message) {
 }
 
 void checkMode(app::ModuleWidget& panel, int id) {
-	// Each of these selectors starts at zero. Dispatch the action Rack sends
-	// for a click. A second release after the value has changed must do nothing.
+	// Test the headless click action from the parameter's real default value.
+	// A second release after the value has changed must do nothing.
 	auto* knob = panel.getParam(id);
 	auto* q = knob->getParamQuantity();
 	auto* history = APP->history;
 	const auto name = panel.model->slug + " " + q->name;
 	const int before = history->actionIndex;
-	require(q->getValue() == 0.f, name + " default");
+	const auto* stepped = dynamic_cast<app::Knob*>(knob);
+	require(stepped && (stepped->snap || q->snapEnabled), name + " stepped selector");
+	const float initial = (panel.model->slug == "ChromaKeyer" ||
+		((panel.model->slug == "VideoRouter" || panel.model->slug == "VideoLogic") && id == 5)) ? 1.f : 0.f;
+	require(q->getValue() == initial, name + " default");
+	const float expectedNext = initial >= q->getMaxValue() ? q->getMinValue() : initial + 1.f;
 	knob->onAction(event::Action{});
 	knob->onAction(event::Action{});
-	require(q->getValue() == 1.f && history->actionIndex == before + 1, name + " advance once");
+	require(q->getValue() == expectedNext && history->actionIndex == before + 1, name + " advance once");
 	history->undo();
-	require(q->getValue() == 0.f, name + " undo");
+	require(q->getValue() == initial, name + " undo");
 	history->redo();
-	require(q->getValue() == 1.f, name + " redo");
+	require(q->getValue() == expectedNext, name + " redo");
+	if (panel.model->slug == "ChromaKeyer") {
+		q->setValue(q->getMaxValue());
+		knob->initParamQuantity();
+		const int wrapBefore = history->actionIndex;
+		knob->onAction(event::Action{});
+		knob->onAction(event::Action{});
+		require(q->getValue() == q->getMinValue() && history->actionIndex == wrapBefore + 1, name + " wrap 3 -> 0");
+		history->undo();
+		require(q->getValue() == q->getMaxValue(), name + " wrap undo");
+		history->redo();
+		require(q->getValue() == q->getMinValue(), name + " wrap redo");
+	}
 }
 
 using rasterlab_panel::ThreeWayLabels;
@@ -100,7 +117,7 @@ void checkThreeWay(app::ModuleWidget& ui, ThreeWayLabels* labels) {
 }
 
 void checkPanel(Model* model, int hp, int params, int inputs, int outputs, std::initializer_list<int> modes,
-		std::set<int> threeWay = {}) {
+		std::set<int> threeWay = {}, int menuParams = 0) {
 	require(model, "Expected model missing");
 	const std::string name = model->slug;
 	// Rack also constructs a module-less widget for the browser.
@@ -113,7 +130,7 @@ void checkPanel(Model* model, int hp, int params, int inputs, int outputs, std::
 	require(size == preview->box.size && size == Vec(hp * RACK_GRID_WIDTH, RACK_GRID_HEIGHT), name + " grid size");
 	require(m->getNumParams() == params && m->getNumInputs() == inputs && m->getNumOutputs() == outputs, name + " IDs");
 	for (auto* panel : {ui.get(), preview.get()}) {
-		require(panel->getParams().size() == m->params.size() && panel->getInputs().size() == m->inputs.size()
+		require(panel->getParams().size() + menuParams == m->params.size() && panel->getInputs().size() == m->inputs.size()
 			&& panel->getOutputs().size() == m->outputs.size(), name + " panel counts");
 	}
 
@@ -128,7 +145,7 @@ void checkPanel(Model* model, int hp, int params, int inputs, int outputs, std::
 		for (const auto& previous : boxes) require(!rect.intersects(previous), key + " overlaps another control");
 		boxes.push_back(rect);
 	};
-	for (int i = 0; i < params; ++i) {
+	for (int i = 0; i < params - menuParams; ++i) {
 		auto* knob = ui->getParam(i);
 		check(knob, "param " + std::to_string(i));
 		require(knob->getParamQuantity() && knob->getParamQuantity() == m->getParamQuantity(i), name + " knob binding");
@@ -170,25 +187,57 @@ void checkPackage(const std::string& path) {
 	auto* models = json_object_get(root.get(), "modules");
 	std::set<std::string> registered;
 	for (auto* m : plugin.models) registered.insert(m->slug);
-	require(registered.size() == 29 && plugin.models.size() == 29 && json_array_size(models) == 29, "Model count");
+	const bool signalLayer = registered.count("CoordinateProcessor") || registered.count("VideoArithmetic");
+	const bool batchA = registered.count("ColorComponents") || registered.count("MatrixMixer") ||
+		registered.count("ChromaKeyer") || registered.count("BandSeparator");
+	const bool batchB = registered.count("VideoFilter") || registered.count("TextureGenerator") ||
+		registered.count("VideoRouter");
+	const bool waveformSampler = registered.count("WaveformSampler");
+	const bool videoLogic = registered.count("VideoLogic");
+	const bool camera = registered.count("Camera");
+	const size_t count = camera ? 41 : videoLogic ? 40 : waveformSampler ? 39 : (batchB ? 38 : (batchA ? 35 : (signalLayer ? 31 : 29)));
+	require(registered.size() == count && plugin.models.size() == count && json_array_size(models) == count, "Model count");
 	for (size_t i = 0; i < json_array_size(models); ++i) {
 		auto* slug = json_string_value(json_object_get(json_array_get(models, i), "slug"));
 		require(slug && registered.erase(slug) == 1, "Model missing from library or duplicated in manifest");
 	}
-	std::printf("VRU %s, 29 models registered\n", plugin.version.c_str());
+	std::printf("VRU %s, %zu models registered\n", plugin.version.c_str(), count);
+	if (signalLayer) {
+		checkPanel(plugin.getModel("CoordinateProcessor"), 16, 7, 7, 2, {});
+		checkPanel(plugin.getModel("VideoArithmetic"), 14, 5, 7, 1, {}, {3});
+	}
+	if (batchA) {
+		checkPanel(plugin.getModel("ColorComponents"), 16, 2, 7, 7, {}, {0});
+		checkPanel(plugin.getModel("MatrixMixer"), 18, 12, 15, 3, {});
+		checkPanel(plugin.getModel("ChromaKeyer"), 16, 6, 7, 2, {0});
+		checkPanel(plugin.getModel("BandSeparator"), 14, 4, 4, 3, {});
+	}
+	if (batchB) {
+		checkPanel(plugin.getModel("VideoFilter"), 14, 4, 4, 4, {}, {3});
+		checkPanel(plugin.getModel("TextureGenerator"), 16, 10, 10, 3, {});
+		checkPanel(plugin.getModel("VideoRouter"), 16, 8, 12, 2, {1, 5});
+	}
+	if (camera)
+		checkPanel(plugin.getModel("Camera"), 7, 3, 1, 1, {});
+	if (videoLogic)
+		checkPanel(plugin.getModel("VideoLogic"), 18, 9, 11, 4, {0, 5}, {2});
+	if (waveformSampler)
+		checkPanel(plugin.getModel("WaveformSampler"), 18, 10, 11, 2, {2}, {1, 3, 5});
 	// Also support checking the intermediate builds from the same series.
 	if (plugin.version == "2.6.0")
 		checkPanel(plugin.getModel("DeflectionYoke"), 20, 28, 29, 1, {});
 	else if (plugin.version == "2.7.0" || plugin.version == "2.8.0")
 		checkPanel(plugin.getModel("DeflectionYoke"), 37, 60, 39, 1, {28, 29, 30, 31, 32, 33, 34, 35, 40, 56});
-	else
+	else if (plugin.version == "2.8.1" || plugin.version == "2.8.2" || plugin.version == "2.8.3")
 		checkPanel(plugin.getModel("DeflectionYoke"), 37, 60, 39, 1, {32, 33, 34, 35, 40, 56}, {13, 28, 29, 30, 31});
+	else
+		checkPanel(plugin.getModel("DeflectionYoke"), 37, 61, 41, 1, {32, 33, 34, 35, 40, 56}, {13, 28, 29, 30, 31});
 	if (plugin.version == "2.6.0" || plugin.version == "2.7.0")
 		checkPanel(plugin.getModel("ScanProcessor"), 13, 12, 10, 2, {});
 	else if (plugin.version == "2.8.0")
 		checkPanel(plugin.getModel("ScanProcessor"), 39, 62, 32, 2, {5, 7, 8, 15, 25, 29, 30, 33, 35, 36});
 	else {
-		checkPanel(plugin.getModel("ScanProcessor"), 39, 62, 32, 2, {5, 7, 8, 15, 29, 30, 33, 35, 36}, {25});
+		checkPanel(plugin.getModel("ScanProcessor"), 39, 103, 32, 2, {5, 7, 8, 15, 29, 30, 33, 35, 36}, {25}, 41);
 		checkPanel(plugin.getModel("Keyer"), 10, 8, 6, 1, {}, {3});
 		checkPanel(plugin.getModel("Feedback"), 12, 10, 9, 1, {}, {8});
 		checkPanel(plugin.getModel("VideoMixer"), 30, 30, 18, 5, {}, {15});

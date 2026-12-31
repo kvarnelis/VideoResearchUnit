@@ -1,0 +1,16 @@
+{
+  "plugin": "VideoResearchUnit",
+  "model": "FrameDelay",
+  "version": "2.9.0",
+  "params": [
+    {
+      "id": 0,
+      "value": 10
+    },
+    {
+      "id": 1,
+      "value": 0.2
+    }
+  ],
+  "data": {}
+}

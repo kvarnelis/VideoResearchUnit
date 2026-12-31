@@ -11,6 +11,7 @@ struct DecodedFrame {
 	int height = 0;
 	std::vector<unsigned char> rgba;   // width * height * 4 bytes, top row first, no padding
 	double presentationSeconds = 0.0;  // time of this frame within the clip
+	double durationSeconds = 0.0;      // sample hold time; 0 when unknown
 };
 
 // Reads one local video file and yields frames in presentation order.
@@ -32,6 +33,7 @@ public:
 	// Returns false on failure; lastError() then gives a short reason. A later rewind() still
 	// starts at the first frame.
 	virtual bool seek(double seconds) = 0;
+	virtual double videoEndSeconds() const { return 0.0; }  // video track end in presentation time
 	virtual double durationSeconds() const = 0;  // 0 when unknown
 	virtual int width() const = 0;               // display size of the opened file; 0 before a successful open
 	virtual int height() const = 0;

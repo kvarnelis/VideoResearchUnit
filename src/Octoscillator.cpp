@@ -2,6 +2,7 @@
 #include "panel_style.hpp"
 #include "three_way_switch.hpp"
 #include "octoscillator_math.hpp"
+#include <mutex>
 
 struct Octoscillator : Module {
 	enum ParamId { SPEED_PARAM, SPREAD_PARAM, RELATE_PARAM, LEVEL_PARAM, RANGE_PARAM,
@@ -18,6 +19,28 @@ struct Octoscillator : Module {
 	float commonRate = 1.f, relationship = 0.f;
 	int range = 0;
 	bool controlsReady = false;
+
+	struct Snapshot {
+		std::array<LorenzState, 8> local;
+		LorenzState shared;
+		std::array<float, 8> rates, depths, offsets;
+		float commonRate, relationship;
+		int range;
+		uint32_t clock;
+		dsp::SchmittTrigger::State resetState;
+		bool controlsReady;
+	};
+	std::mutex snapshotMutex;
+	Snapshot snapshot;
+
+	void updateSnapshot() {
+		snapshot = {engine.local, engine.shared, rates, depths, offsets, commonRate, relationship,
+			range, controlDivider.getClock(), resetTrigger.s, controlsReady};
+	}
+	void publishSnapshot() {
+		std::lock_guard<std::mutex> lock(snapshotMutex);
+		updateSnapshot();
+	}
 
 	Octoscillator() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
@@ -38,11 +61,13 @@ struct Octoscillator : Module {
 		}
 		controlDivider.setDivision(32);
 		lightDivider.setDivision(256);
+		updateSnapshot();
 	}
 	void onReset(const ResetEvent& e) override {
 		Module::onReset(e);
 		engine.reset();
 		controlsReady = false;
+		publishSnapshot();
 	}
 	void process(const ProcessArgs& args) override {
 		if (resetTrigger.process(inputs[RESET_INPUT].getVoltage(), .1f, 2.f)) engine.reset();
@@ -53,8 +78,8 @@ struct Octoscillator : Module {
 			range = static_cast<int>(octoscillator::sane(params[RANGE_PARAM].getValue(), 0.f, 2.f));
 			for (int i = 0; i < 8; ++i) {
 				rates[i] = octoscillator::speed(speed, params[SPREAD_PARAM].getValue(), i, params[RATE_PARAMS + i].getValue());
-				depths[i] = params[DEPTH_PARAMS + i].getValue() * params[LEVEL_PARAM].getValue();
-				offsets[i] = params[OFFSET_PARAMS + i].getValue();
+				depths[i] = octoscillator::sane(params[DEPTH_PARAMS + i].getValue() * params[LEVEL_PARAM].getValue(), 0.f, 1.f);
+				offsets[i] = octoscillator::sane(params[OFFSET_PARAMS + i].getValue(), -5.f, 5.f);
 			}
 			controlsReady = true;
 		}
@@ -69,16 +94,37 @@ struct Octoscillator : Module {
 				lights[MOTION_LIGHTS + i * 2 + 1].setBrightness(std::max(-x, 0.f));
 			}
 		}
+		// Skip a publication if a save is copying the previous complete sample.
+		std::unique_lock<std::mutex> lock(snapshotMutex, std::try_to_lock);
+		if (lock.owns_lock()) updateSnapshot();
+	}
+	void processBypass(const ProcessArgs& args) override {
+		Module::processBypass(args);
+		for (auto& light : lights) light.setBrightness(0.f);
 	}
 	json_t* dataToJson() override {
+		Snapshot saved;
+		{
+			std::lock_guard<std::mutex> lock(snapshotMutex);
+			saved = snapshot;
+		}
 		json_t* root = json_object();
 		json_t* states = json_array();
 		for (int i = 0; i < 9; ++i) {
-			const auto& s = i == 8 ? engine.shared : engine.local[i];
+			const auto& s = i == 8 ? saved.shared : saved.local[i];
 			json_t* state = json_pack("[f,f,f]", s.x, s.y, s.z);
 			json_array_append_new(states, state);
 		}
 		json_object_set_new(root, "trajectories", states);
+		json_object_set_new(root, "resetState", json_integer(saved.resetState));
+		json_object_set_new(root, "controlClock", json_integer(saved.clock));
+		if (saved.controlsReady) {
+			json_t* heldChannels = json_array();
+			for (int i = 0; i < 8; ++i)
+				json_array_append_new(heldChannels, json_pack("[f,f,f]", saved.rates[i], saved.depths[i], saved.offsets[i]));
+			json_object_set_new(root, "heldControls", json_pack("{s:f,s:f,s:i,s:o}", "commonRate", saved.commonRate,
+				"relationship", saved.relationship, "range", saved.range, "channels", heldChannels));
+		}
 		return root;
 	}
 	void dataFromJson(json_t* root) override {
@@ -92,7 +138,53 @@ struct Octoscillator : Module {
 			LorenzState s{json_number_value(json_array_get(state, 0)), json_number_value(json_array_get(state, 1)), json_number_value(json_array_get(state, 2))};
 			if (octoscillator::validState(s)) (i == 8 ? engine.shared : engine.local[i]) = s;
 		}
+		resetTrigger.reset();
+		json_t* resetState = json_object_get(root, "resetState");
+		const auto state = json_integer_value(resetState);
+		if (json_is_integer(resetState) && state >= dsp::SchmittTrigger::LOW && state <= dsp::SchmittTrigger::UNINITIALIZED)
+			resetTrigger.s = static_cast<dsp::SchmittTrigger::State>(state);
+
+		controlDivider.reset();
 		controlsReady = false;
+		json_t* clockValue = json_object_get(root, "controlClock");
+		const auto clock = json_integer_value(clockValue);
+		if (json_is_integer(clockValue) && clock >= 0 && clock < controlDivider.getDivision()) {
+			controlDivider.clock = static_cast<uint32_t>(clock);
+			loadHeldControls(json_object_get(root, "heldControls"));
+		}
+		publishSnapshot();
+	}
+	void loadHeldControls(json_t* held) {
+		json_t* rangeValue = json_object_get(held, "range");
+		const auto savedRange = json_integer_value(rangeValue);
+		json_t* channels = json_object_get(held, "channels");
+		if (!json_is_integer(rangeValue) || savedRange < 0 || savedRange > 2
+			|| json_array_size(channels) != rates.size())
+			return;
+
+		float savedCommonRate, savedRelationship;
+		if (!loadBounded(json_object_get(held, "commonRate"), 1.f / 256.f, 128.f, savedCommonRate)
+			|| !loadBounded(json_object_get(held, "relationship"), 0.f, 1.f, savedRelationship))
+			return;
+		for (int i = 0; i < 8; ++i) {
+			json_t* channel = json_array_get(channels, i);
+			if (json_array_size(channel) != 3
+				|| !loadBounded(json_array_get(channel, 0), 1.f / 1024.f, 128.f, rates[i])
+				|| !loadBounded(json_array_get(channel, 1), 0.f, 1.f, depths[i])
+				|| !loadBounded(json_array_get(channel, 2), -5.f, 5.f, offsets[i]))
+				return;
+		}
+		commonRate = savedCommonRate;
+		relationship = savedRelationship;
+		range = static_cast<int>(savedRange);
+		controlsReady = true;
+	}
+	static bool loadBounded(json_t* number, float lo, float hi, float& value) {
+		if (!json_is_number(number)) return false;
+		const double decoded = json_number_value(number);
+		if (!std::isfinite(decoded) || decoded < lo || decoded > hi) return false;
+		value = static_cast<float>(decoded);
+		return true;
 	}
 };
 

@@ -26,28 +26,33 @@ constexpr float kWaveMax = 4.f / 3.f;   // WAVE 1 to 4/3 cross-fades from the sq
 constexpr int kMaxVoices = 8;
 constexpr float kTwoPi = 6.2831853f;
 
-inline float sane(float v, float lo, float hi, float fallback = 0.f) {
+template <typename T>
+inline T sane(T v, T lo, T hi, T fallback = T{}) {
 	return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
 }
 
 // Whole and simple ratios for the RATIO knob. Y frequency = X frequency x table value.
 constexpr int kRatioCount = 19;
-constexpr float kRatios[kRatioCount] = {
-	0.25f, 1.f / 3.f, 0.5f, 2.f / 3.f, 0.75f, 1.f, 5.f / 4.f, 4.f / 3.f, 3.f / 2.f, 5.f / 3.f,
-	2.f, 5.f / 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f};
+constexpr double kRatios[kRatioCount] = {
+	0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75, 1.0, 5.0 / 4.0, 4.0 / 3.0, 3.0 / 2.0, 5.0 / 3.0,
+	2.0, 5.0 / 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0};
 constexpr const char* kRatioNames[kRatioCount] = {
 	"1:4", "1:3", "1:2", "2:3", "3:4", "1:1", "5:4", "4:3", "3:2", "5:3",
 	"2:1", "5:2", "3:1", "4:1", "5:1", "6:1", "7:1", "8:1", "9:1"};
 constexpr int kRatioUnity = 5;
 
 inline int ratioIndex(float v) {
-	return std::clamp(static_cast<int>(std::lround(sane(v, 0.f, kRatioCount - 1.f, kRatioUnity))), 0, kRatioCount - 1);
+	return std::clamp(static_cast<int>(std::lround(sane(v, 0.f, kRatioCount - 1.f, static_cast<float>(kRatioUnity)))), 0, kRatioCount - 1);
 }
 
 // FINE moves Y off the chosen ratio: up to one semitone either way, finer near the middle.
-inline float fineFactor(float fine) {
+inline float fineSemitones(float fine) {
 	const float f = sane(fine, -1.f, 1.f);
-	return std::exp2(f * std::abs(f) / 12.f);
+	return f * std::abs(f);
+}
+
+inline double fineFactor(float fine) {
+	return std::exp2(fineSemitones(fine) / 12.0);
 }
 
 // A knob with its CV jack and attenuverter: the knob's value plus volts x amount x scale. amount is the
@@ -160,7 +165,7 @@ struct Settings {
 	float detune = 0.f;       // 0 to 1
 	float wave = 0.f;         // 0 to 1, X
 	float waveOffsetY = 0.f;  // -1 to 1, added to wave for Y
-	float ratio = 1.f;        // Y frequency over X frequency (already includes FINE)
+	double ratio = 1.0;       // Y frequency over X frequency (already includes FINE)
 	float phase = 0.f;        // Y phase against X, in turns
 	float level = 1.f;        // 0 to 1
 };
@@ -173,6 +178,8 @@ struct Engine {
 	std::array<double, kMaxVoices> phaseX{}, phaseY{};
 	float lastX = 0.f, lastY = 0.f, zState = 10.f;
 	bool primed = false;
+
+	Engine() { (void)letterTable(); }
 
 	void reset() {
 		phaseX.fill(0.0);
@@ -187,17 +194,21 @@ struct Engine {
 	Output process(const Settings& s, float sampleTime) {
 		const float fx = sane(s.freq, 1e-3f, 20000.f, 261.6256f);
 		const int n = std::clamp(s.voices, 1, kMaxVoices);
-		const float ratio = sane(s.ratio, .01f, 64.f, 1.f);
+		const double ratio = sane(s.ratio, .01, 64.0, 1.0);
 		const float octaves = detuneOctaves(s.detune);
 		const float skew = sane(s.detune, 0.f, 1.f);
 		const float waveX = sane(s.wave, 0.f, kWaveMax);
 		const float waveY = std::clamp(waveX + sane(s.waveOffsetY, -1.f, 1.f), 0.f, waveX > 1.f ? kWaveMax : 1.f);
 		const float turn = sane(s.phase, -4.f, 4.f);
+		// At zero detune render only the lead voice, then align every phase to it.
+		// This includes inactive voices so they can begin together when detuned again.
+		const int active = skew == 0.f ? 1 : n;
 		float sumX = 0.f, sumY = 0.f;
-		for (int k = 0; k < n; ++k) {
+		for (int k = 0; k < active; ++k) {
 			const float mult = std::exp2(octaves * voiceSpread(k, n));
-			const float stepX = std::min(fx * mult * sampleTime, .45f);
-			const float stepY = std::min(fx * mult * ratio * sampleTime, .45f);
+			const double baseStep = static_cast<double>(fx) * mult * sampleTime;
+			const double stepX = std::min(baseStep, .45);
+			const double stepY = std::min(baseStep * ratio, .45);
 			const float px = static_cast<float>(phaseX[k]) + skew * kSkewX[k];
 			const float py = static_cast<float>(phaseY[k]) + turn + skew * kSkewY[k];
 			float vx, vy;
@@ -209,7 +220,11 @@ struct Engine {
 			phaseX[k] -= std::floor(phaseX[k]);
 			phaseY[k] -= std::floor(phaseY[k]);
 		}
-		const float inv = 1.f / static_cast<float>(n);
+		if (skew == 0.f) {
+			phaseX.fill(phaseX[0]);
+			phaseY.fill(phaseY[0]);
+		}
+		const float inv = 1.f / static_cast<float>(active);
 		const float ux = std::clamp(sumX * inv, -1.f, 1.f);
 		const float uy = std::clamp(sumY * inv, -1.f, 1.f);
 		if (!primed) { lastX = ux; lastY = uy; primed = true; zState = 10.f; }

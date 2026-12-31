@@ -1,0 +1,389 @@
+{
+  "version": "2.6.6",
+  "zoom": 1.0,
+  "gridOffset": [
+    0,
+    0
+  ],
+  "modules": [
+    {
+      "id": 1,
+      "plugin": "VideoResearchUnit",
+      "model": "VideoOsc",
+      "version": "2.8.4",
+      "pos": [
+        0,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 3.0
+        },
+        {
+          "id": 1,
+          "value": 0.5
+        },
+        {
+          "id": 2,
+          "value": 0.22
+        },
+        {
+          "id": 3,
+          "value": 0.52
+        },
+        {
+          "id": 5,
+          "value": 1.15
+        },
+        {
+          "id": 6,
+          "value": 1.05
+        },
+        {
+          "id": 7,
+          "value": 1.35
+        },
+        {
+          "id": 8,
+          "value": 2.3
+        },
+        {
+          "id": 16,
+          "value": 0.79
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "plugin": "VideoResearchUnit",
+      "model": "ColorComponents",
+      "version": "2.8.4",
+      "pos": [
+        30,
+        0
+      ],
+      "params": []
+    },
+    {
+      "id": 3,
+      "plugin": "VideoResearchUnit",
+      "model": "FrameDelay",
+      "version": "2.8.4",
+      "pos": [
+        47,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 4
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "plugin": "VideoResearchUnit",
+      "model": "FrameDelay",
+      "version": "2.8.4",
+      "pos": [
+        55,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 11
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "plugin": "VideoResearchUnit",
+      "model": "ColorComponents",
+      "version": "2.8.4",
+      "pos": [
+        63,
+        0
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 2
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        80,
+        0
+      ],
+      "params": []
+    },
+    {
+      "id": 7,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        80,
+        1
+      ],
+      "params": []
+    },
+    {
+      "id": 8,
+      "plugin": "VideoResearchUnit",
+      "model": "ColorComponents",
+      "version": "2.8.4",
+      "pos": [
+        30,
+        1
+      ],
+      "params": [
+        {
+          "id": 1,
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "plugin": "Fundamental",
+      "model": "LFO",
+      "version": "2.6.6",
+      "pos": [
+        20,
+        1
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 1
+        },
+        {
+          "id": 2,
+          "value": -2.2
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "plugin": "Fundamental",
+      "model": "LFO",
+      "version": "2.6.6",
+      "pos": [
+        8,
+        1
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 0
+        },
+        {
+          "id": 2,
+          "value": 0.2
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "plugin": "VideoResearchUnit",
+      "model": "CoordinateProcessor",
+      "version": "2.8.4",
+      "pos": [
+        47,
+        1
+      ],
+      "params": []
+    },
+    {
+      "id": 12,
+      "plugin": "VideoResearchUnit",
+      "model": "ColorComponents",
+      "version": "2.8.4",
+      "pos": [
+        63,
+        1
+      ],
+      "params": [
+        {
+          "id": 0,
+          "value": 2
+        },
+        {
+          "id": 1,
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "plugin": "VideoResearchUnit",
+      "model": "Display",
+      "version": "2.8.4",
+      "pos": [
+        80,
+        2
+      ],
+      "params": []
+    },
+    {
+      "id": 14,
+      "plugin": "Core",
+      "model": "Notes",
+      "version": "2.6.6",
+      "pos": [
+        112,
+        0
+      ],
+      "params": [],
+      "data": {
+        "text": "LATE COLOR\n\nTop Display shows the live oscillator. The middle Display keeps its luma live and delays BLUE DIFF by four frames and RED DIFF by eleven. Watch the colour shift across the live edges.\n\nThe bottom Display gets the same live luma. Its two differences use Axes and pass through Coordinate Processor, where the LFO rotates them about neutral. Compare with the top Display."
+      }
+    }
+  ],
+  "cables": [
+    {
+      "id": 1,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 6,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 2,
+      "outputModuleId": 5,
+      "outputId": 0,
+      "inputModuleId": 7,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 3,
+      "outputModuleId": 12,
+      "outputId": 0,
+      "inputModuleId": 13,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 4,
+      "outputModuleId": 10,
+      "outputId": 0,
+      "inputModuleId": 1,
+      "inputId": 1,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 5,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 2,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 6,
+      "outputModuleId": 2,
+      "outputId": 4,
+      "inputModuleId": 5,
+      "inputId": 4,
+      "color": "#e0b831"
+    },
+    {
+      "id": 7,
+      "outputModuleId": 2,
+      "outputId": 5,
+      "inputModuleId": 3,
+      "inputId": 0,
+      "color": "#3764c7"
+    },
+    {
+      "id": 8,
+      "outputModuleId": 2,
+      "outputId": 6,
+      "inputModuleId": 4,
+      "inputId": 0,
+      "color": "#d25547"
+    },
+    {
+      "id": 9,
+      "outputModuleId": 3,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 5,
+      "color": "#3764c7"
+    },
+    {
+      "id": 10,
+      "outputModuleId": 4,
+      "outputId": 0,
+      "inputModuleId": 5,
+      "inputId": 6,
+      "color": "#d25547"
+    },
+    {
+      "id": 11,
+      "outputModuleId": 1,
+      "outputId": 0,
+      "inputModuleId": 8,
+      "inputId": 0,
+      "color": "#3d84c4"
+    },
+    {
+      "id": 12,
+      "outputModuleId": 8,
+      "outputId": 4,
+      "inputModuleId": 12,
+      "inputId": 4,
+      "color": "#e0b831"
+    },
+    {
+      "id": 13,
+      "outputModuleId": 8,
+      "outputId": 5,
+      "inputModuleId": 11,
+      "inputId": 0,
+      "color": "#3764c7"
+    },
+    {
+      "id": 14,
+      "outputModuleId": 8,
+      "outputId": 6,
+      "inputModuleId": 11,
+      "inputId": 1,
+      "color": "#d25547"
+    },
+    {
+      "id": 15,
+      "outputModuleId": 9,
+      "outputId": 2,
+      "inputModuleId": 11,
+      "inputId": 4,
+      "color": "#e64a35"
+    },
+    {
+      "id": 16,
+      "outputModuleId": 11,
+      "outputId": 0,
+      "inputModuleId": 12,
+      "inputId": 5,
+      "color": "#3764c7"
+    },
+    {
+      "id": 17,
+      "outputModuleId": 11,
+      "outputId": 1,
+      "inputModuleId": 12,
+      "inputId": 6,
+      "color": "#d25547"
+    }
+  ]
+}

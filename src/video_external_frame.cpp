@@ -3,6 +3,7 @@
 #include "video_slot_allocator.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -36,6 +37,11 @@ void videoExternalFrameRelease(int frameId) {
 }
 
 void videoExternalFramePublish(int frameId, const unsigned char* rgba, int width, int height, double timestampSeconds) {
+	videoExternalFramePublish(frameId, rgba, width, height, timestampSeconds, false, 1.f);
+}
+
+void videoExternalFramePublish(int frameId, const unsigned char* rgba, int width, int height, double timestampSeconds,
+							   bool preserveAspect, float pixelAspect) {
 	if (!validFrameId(frameId) || !rgba || width <= 0 || height <= 0) {
 		return;
 	}
@@ -46,6 +52,8 @@ void videoExternalFramePublish(int frameId, const unsigned char* rgba, int width
 	built->width = width;
 	built->height = height;
 	built->timestampSeconds = timestampSeconds;
+	built->preserveAspect = preserveAspect;
+	built->pixelAspect = std::isfinite(pixelAspect) && pixelAspect > 0.f ? pixelAspect : 1.f;
 
 	std::shared_ptr<const ExternalVideoFrame> displaced;
 	{

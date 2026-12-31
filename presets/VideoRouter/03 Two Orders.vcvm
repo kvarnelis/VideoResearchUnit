@@ -1,0 +1,40 @@
+{
+  "plugin": "VideoResearchUnit",
+  "model": "VideoRouter",
+  "version": "2.9.0",
+  "params": [
+    {
+      "id": 0,
+      "value": 1
+    },
+    {
+      "id": 1,
+      "value": 0
+    },
+    {
+      "id": 2,
+      "value": 0.13
+    },
+    {
+      "id": 3,
+      "value": 0.14
+    },
+    {
+      "id": 4,
+      "value": 1
+    },
+    {
+      "id": 5,
+      "value": 2
+    },
+    {
+      "id": 6,
+      "value": 0.21
+    },
+    {
+      "id": 7,
+      "value": 0.11
+    }
+  ],
+  "data": {}
+}

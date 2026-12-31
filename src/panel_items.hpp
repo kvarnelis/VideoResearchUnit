@@ -10,10 +10,11 @@
 // scripts/check-panel.py reads the same table to draw the panel to scale and to fail on any overlap, so the code and the
 // check cannot disagree about where a control is. X(kind, x, y, "label", id, extra), mm from the panel's top left:
 //   KNOB, SNAP, SMALL, TRIM   black knob, stepped black knob, small knob, trimmer; label above
-//   MODE     small stepped knob, displays the selected switch label and advances on click
+//   MODE     small stepped knob with a live label. Click advances it (extra: optional label radius in mm)
 //   STEP     small stepped knob with a fixed label
-//   SW2      two-position switch: "NAME|UP|DOWN", the name above, the word for lever up and for lever down beside it
+//   SW2      two-position switch: "NAME|UP|DOWN", the name above, the word for lever up and for lever down beside it (extra: optional label radius in mm; 0 uses R_SWITCH)
 //   SW3      three-position switch: "NAME|0|1|2" in saved value order, extra is the full width including the words
+//   BUTTON   momentary button, label above
 //   JACK     input jack, label above
 //   OUT      output jack on its dark plate, extra is the plate width; label in the plate
 //   LIGHT    green light, label above
@@ -25,7 +26,7 @@ namespace panel_items {
 // words match (scripts/check-panel.py uses the same rule and fails if a word is not inside its plate with 0.5 mm to spare).
 inline float plateTextMm(float plateWidthMm) { return std::min(rasterlab_panel::PLATE_TEXT_MM, 0.26f * plateWidthMm); }
 
-enum class Kind { KNOB, SNAP, SMALL, MODE, STEP, TRIM, SW2, SW3, JACK, OUT, LIGHT, TEXT, LEFT, RULE };
+enum class Kind { KNOB, SNAP, SMALL, MODE, STEP, TRIM, SW2, SW3, BUTTON, JACK, OUT, LIGHT, TEXT, LEFT, RULE };
 
 struct StepKnob : RoundSmallBlackKnob {
 	StepKnob() { snap = true; forceLinear = true; }
@@ -35,6 +36,10 @@ struct StepKnob : RoundSmallBlackKnob {
 // not count a mouse release twice if the drag already crossed a detent.
 struct ModeKnob : StepKnob {
 	float start = 0.f;
+	void initParamQuantity() override {
+		StepKnob::initParamQuantity();
+		if (auto* q = getParamQuantity()) start = q->getValue();
+	}
 	void onDragStart(const DragStartEvent& e) override {
 		if (auto* q = getParamQuantity()) start = q->getValue();
 		StepKnob::onDragStart(e);
@@ -57,8 +62,8 @@ struct ModeLabel : rasterlab_panel::PanelText {
 	ParamQuantity* quantity = nullptr;
 	float shown = -1e10f;
 	void step() override {
-		if (quantity && quantity->getValue() != shown) {
-			shown = quantity->getValue();
+		if (quantity && quantity->getDisplayValue() != shown) {
+			shown = quantity->getDisplayValue();
 			text = quantity->getDisplayValueString();
 		}
 		PanelText::step();
@@ -84,7 +89,8 @@ inline void place(ModuleWidget* w, Module* m, Kind kind, float x, float y, const
 		display->quantity = m ? m->getParamQuantity(id) : nullptr;
 		display->sizeMm = LABEL_MM;
 		display->box.size = mm2px(Vec(20.f, LABEL_MM * 2.f));
-		display->box.pos = mm2px(Vec(x, y - R_SMALL - 1.4f - 0.561f * LABEL_MM / 2.f)) - display->box.size * 0.5f;
+		const float labelRadius = extra > 0.f ? extra : R_SMALL;
+		display->box.pos = mm2px(Vec(x, y - labelRadius - 1.4f - 0.561f * LABEL_MM / 2.f)) - display->box.size * 0.5f;
 		w->addChild(display);
 		auto* control = createParamCentered<ModeKnob>(mm2px(Vec(x, y)), m, id);
 		if (display->quantity)
@@ -96,7 +102,7 @@ inline void place(ModuleWidget* w, Module* m, Kind kind, float x, float y, const
 	case Kind::SW2: {
 		const std::string text = label;
 		const size_t a = text.find('|'), b = text.find('|', a + 1);
-		addToggleLabels(w, Vec(x, y), text.substr(0, a), text.substr(a + 1, b - a - 1), text.substr(b + 1));
+		addToggleLabels(w, Vec(x, y), text.substr(0, a), text.substr(a + 1, b - a - 1), text.substr(b + 1), 1, extra > 0.f ? extra : R_SWITCH);
 		w->addParam(createParamCentered<CKSS>(mm2px(Vec(x, y)), m, id));
 		break;
 	}
@@ -107,6 +113,10 @@ inline void place(ModuleWidget* w, Module* m, Kind kind, float x, float y, const
 			{text.substr(a + 1, b - a - 1), text.substr(b + 1, c - b - 1), text.substr(c + 1)}, extra);
 		break;
 	}
+	case Kind::BUTTON:
+		if (label[0]) addKnobLabel(w, Vec(x, y), label, R_BUTTON);
+		w->addParam(createParamCentered<LEDButton>(mm2px(Vec(x, y)), m, id));
+		break;
 	case Kind::JACK:
 		if (label[0]) addJackLabel(w, Vec(x, y), label);
 		w->addInput(createInputCentered<PJ301MPort>(mm2px(Vec(x, y)), m, id));

@@ -94,6 +94,10 @@ bool build(State& s) {
 	static const float quad[8] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
 	glEnableVertexAttribArray(0);
 	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+	if (glGetError() != GL_NO_ERROR) {
+		fail("OpenGL reported an error during setup");
+		return false;
+	}
 	s.built = true;
 	return true;
 }
@@ -140,7 +144,8 @@ Target* targetFor(State& s, int width, int height, bool isFloat) {
 	glGenFramebuffersEXT(1, &t.fbo);
 	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, t.fbo);
 	glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, t.texture, 0);
-	if (glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) != GL_FRAMEBUFFER_COMPLETE_EXT || glGetError() != GL_NO_ERROR) {
+	const GLenum framebufferStatus = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+	if (glGetError() != GL_NO_ERROR || framebufferStatus != GL_FRAMEBUFFER_COMPLETE_EXT) {
 		glDeleteFramebuffersEXT(1, &t.fbo);
 		glDeleteTextures(1, &t.texture);
 		return nullptr;
@@ -189,7 +194,7 @@ void readBack(Target& target, int width, int height, GLenum type, void* dst, siz
 }
 
 bool render(VideoFrame& out, int width, int height, const ShapesParams& params, bool floatOut) {
-	if (!wanted.load(std::memory_order_relaxed) || failed.load(std::memory_order_relaxed) || !ready.load(std::memory_order_relaxed)) {
+	if (!wanted.load(std::memory_order_relaxed) || !ready.load(std::memory_order_acquire) || failed.load(std::memory_order_relaxed)) {
 		return false;
 	}
 	GLint maxSize = 0;
@@ -200,6 +205,10 @@ bool render(VideoFrame& out, int width, int height, const ShapesParams& params, 
 	}
 	GLFWwindow* const previous = glfwGetCurrentContext();
 	glfwMakeContextCurrent(s.window);
+	if (glfwGetCurrentContext() != s.window) {
+		glfwMakeContextCurrent(previous);
+		return false;
+	}
 	bool ok = false;
 	if (s.built || build(s)) {
 		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxSize);
@@ -210,6 +219,12 @@ bool render(VideoFrame& out, int width, int height, const ShapesParams& params, 
 			glViewport(0, 0, width, height);
 			s.gpu.setScene(scene, floatOut ? 255.f : 1.f);
 			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+			// The pixel buffer fallback only handles errors from readback.
+			if (glGetError() != GL_NO_ERROR) {
+				fail("OpenGL reported an error while drawing");
+				glfwMakeContextCurrent(previous);
+				return false;
+			}
 			const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 			if (floatOut) {
 				out.beginF32(count);
@@ -222,7 +237,7 @@ bool render(VideoFrame& out, int width, int height, const ShapesParams& params, 
 			}
 			ok = glGetError() == GL_NO_ERROR;
 			if (!ok) {
-				fail("OpenGL reported an error while drawing");
+				fail("OpenGL reported an error while reading the picture");
 			}
 			else if (!s.announced) {
 				s.announced = true;
@@ -263,7 +278,7 @@ void uiStep() {
 		return;
 	}
 	setShapesAccelerator(&render);
-	ready.store(true);
+	ready.store(true, std::memory_order_release);
 }
 
 const char* status() {

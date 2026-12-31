@@ -27,62 +27,102 @@ struct OneVoltCvOut : Module {
 		LIGHTS_LEN = CLIP_LIGHTS + kLaneCount
 	};
 
-	std::array<float, kLaneCount> smoothed {};
+	std::array<double, kLaneCount> smoothed {};
 
 	OneVoltCvOut() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
-		configSwitch(RANGE_PARAM, 0.f, 3.f, 0.f, "Output range", {"0-1 V", "+/-1 V", "0-5 V", "+/-5 V"});
-		configSwitch(CAL_PARAM, 0.f, 3.f, 0.f, "Calibration output", {"Off", "0 V", "0.5 V", "1 V"});
-		configSwitch(SAFE_PARAM, 0.f, 1.f, 0.f, "Safe mute", {"Run", "Mute"});
+		configSwitch(RANGE_PARAM, 0.f, 3.f, 0.f, "Output range", {"0-1 V", "+/-1 V", "0-5 V", "+/-5 V"})->description =
+			"Limits all eight Rack outputs immediately, including while slew is active.";
+		configSwitch(CAL_PARAM, 0.f, 3.f, 0.f, "Fixed voltage reference", {"Off", "0 V", "0.5 V", "1 V"})->description =
+			"Sends the selected Rack voltage to all eight outputs, bypassing lane controls. Use it to check downstream voltage.";
+		configSwitch(SAFE_PARAM, 0.f, 1.f, 0.f, "Safe mute", {"Run", "Mute"})->description =
+			"Mute sends 0 V to every Rack output immediately, even with CAL active. Initialize selects Run.";
+		for (int id : {RANGE_PARAM, CAL_PARAM, SAFE_PARAM}) {
+			paramQuantities[id]->randomizeEnabled = false;
+		}
 
 		for (int lane = 0; lane < kLaneCount; ++lane) {
-			configParam(levelParam(lane), 0.f, 1.f, 0.1f, string::f("Lane %c input scale", laneName(lane)));
-			configParam(offsetParam(lane), -1.f, 1.f, 0.f, string::f("Lane %c offset", laneName(lane)), " V");
-			configParam(slewParam(lane), 0.f, 1.f, 0.f, string::f("Lane %c slew", laneName(lane)));
-			configSwitch(invertParam(lane), 0.f, 1.f, 0.f, string::f("Lane %c invert", laneName(lane)), {"Off", "On"});
-			configInput(lane, string::f("Lane %c CV", laneName(lane)));
-			configOutput(lane, string::f("Lane %c scaled CV", laneName(lane)));
+			configParam(levelParam(lane), 0.f, 1.f, 0.1f, string::f("Lane %c input scale", laneName(lane)))->description =
+				"Multiplies the input voltage before adding offset. Defaults to 0.1.";
+			configParam(offsetParam(lane), -1.f, 1.f, 0.f, string::f("Lane %c offset", laneName(lane)), " V")->description =
+				"Adds a voltage after input scaling and inversion. Works with IN unpatched.";
+			configParam(slewParam(lane), 0.f, 1.f, 0.f, string::f("Lane %c slew", laneName(lane)))->description =
+				"Smooths changes in the limited output voltage. Zero bypasses smoothing.";
+			configSwitch(invertParam(lane), 0.f, 1.f, 0.f, string::f("Lane %c invert", laneName(lane)), {"Off", "On"})->description =
+				"Reverses the sign of the input contribution before offset is added.";
+			configInput(lane, string::f("Lane %c CV", laneName(lane)))->description =
+				"Reads only the first channel. An unpatched input contributes 0 V.";
+			configOutput(lane, string::f("Lane %c scaled CV", laneName(lane)))->description =
+				"Mono Rack CV. Green shows position within RANGE. Red indicates clipping or invalid lane data.";
+			configLight(OUTPUT_LIGHTS + lane, string::f("Lane %c output position", laneName(lane)));
+			configLight(CLIP_LIGHTS + lane, string::f("Lane %c clip or input fault", laneName(lane)));
 		}
 	}
 
+	void onReset(const ResetEvent& event) override {
+		Module::onReset(event);
+		smoothed.fill(0.0);
+	}
+
 	void process(const ProcessArgs& args) override {
-		const int range = static_cast<int>(clamp(std::round(params[RANGE_PARAM].getValue()), 0.f, 3.f));
-		const int cal = static_cast<int>(clamp(std::round(params[CAL_PARAM].getValue()), 0.f, 3.f));
-		const bool safeMute = params[SAFE_PARAM].getValue() > 0.5f;
+		const float rangeValue = params[RANGE_PARAM].getValue();
+		const float calValue = params[CAL_PARAM].getValue();
+		const float safeValue = params[SAFE_PARAM].getValue();
+		const bool validRange = std::isfinite(rangeValue);
+		const int range = validRange ? switchPosition(rangeValue) : 0;
+		const int cal = std::isfinite(calValue) ? switchPosition(calValue) : 0;
+		const bool safeMute = safeValue > 0.5f || !std::isfinite(safeValue)
+			|| !validRange || !std::isfinite(calValue);
 		const RangeLimits limits = rangeLimits(range);
+		const float sampleTime = std::isfinite(args.sampleTime) ? std::max(args.sampleTime, 0.f) : 0.f;
 
 		for (int lane = 0; lane < kLaneCount; ++lane) {
 			float target = 0.f;
 			bool clipped = false;
+			float slew = 0.f;
 
 			if (!safeMute && cal > 0) {
-				target = cal == 1 ? 0.f : (cal == 2 ? 0.5f : 1.f);
-				target = clamp(target, limits.min, limits.max);
+				target = (cal - 1) * 0.5f;
 			}
 			else if (!safeMute) {
 				float input = inputs[lane].isConnected() ? inputs[lane].getVoltage() : 0.f;
-				if (params[invertParam(lane)].getValue() > 0.5f) {
-					input = -input;
+				const float level = params[levelParam(lane)].getValue();
+				const float offset = params[offsetParam(lane)].getValue();
+				const float invert = params[invertParam(lane)].getValue();
+				slew = params[slewParam(lane)].getValue();
+				if (!std::isfinite(input) || !std::isfinite(level) || !std::isfinite(offset)
+					|| !std::isfinite(invert) || !std::isfinite(slew)) {
+					// Discard this lane's filter history so a bad input cannot leave a tail.
+					clipped = true;
+					slew = 0.f;
 				}
-				target = params[offsetParam(lane)].getValue() + input * params[levelParam(lane)].getValue();
-				const float unclipped = target;
-				target = clamp(target, limits.min, limits.max);
-				clipped = std::abs(unclipped - target) > 0.0001f;
+				else {
+					if (invert > 0.5f) {
+						input = -input;
+					}
+					const float requested = clamp(offset, -1.f, 1.f) + input * clamp(level, 0.f, 1.f);
+					target = clamp(requested, limits.min, limits.max);
+					clipped = std::abs(requested - target) > 0.0001f;
+					slew = clamp(slew, 0.f, 1.f);
+				}
 			}
 
-			const float slew = params[slewParam(lane)].getValue();
-			if (slew <= 0.0001f || safeMute || cal > 0) {
-				smoothed[lane] = target;
+			double& voltage = smoothed[lane];
+			if (slew <= 0.0001f) {
+				voltage = target;
 			}
 			else {
-				const float cutoff = 4.f + (1.f - slew) * 180.f;
-				const float amount = 1.f - std::exp(-cutoff * args.sampleTime);
-				smoothed[lane] += (target - smoothed[lane]) * clamp(amount, 0.f, 1.f);
+				// Start inside the new range on the very first sample after a range change.
+				voltage = std::clamp(voltage, double(limits.min), double(limits.max));
+				const double rate = 4.0 + (1.0 - slew) * 180.0;
+				const double amount = -std::expm1(-rate * sampleTime);
+				voltage += (target - voltage) * amount;
 			}
 
-			outputs[lane].setVoltage(smoothed[lane]);
-			lights[OUTPUT_LIGHTS + lane].setBrightnessSmooth(lightLevel(smoothed[lane], limits), args.sampleTime);
-			lights[CLIP_LIGHTS + lane].setBrightnessSmooth(clipped ? 1.f : 0.f, args.sampleTime);
+			const float output = clamp(static_cast<float>(voltage), limits.min, limits.max);
+			outputs[lane].setVoltage(output);
+			lights[OUTPUT_LIGHTS + lane].setBrightnessSmooth(lightLevel(output, limits), sampleTime);
+			lights[CLIP_LIGHTS + lane].setBrightnessSmooth(clipped ? 1.f : 0.f, sampleTime);
 		}
 	}
 
@@ -91,6 +131,10 @@ private:
 		float min = 0.f;
 		float max = 1.f;
 	};
+
+	static int switchPosition(float value) {
+		return static_cast<int>(std::round(clamp(value, 0.f, 3.f)));
+	}
 
 	static char laneName(int lane) {
 		return static_cast<char>('A' + lane);

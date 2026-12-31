@@ -119,6 +119,55 @@ void splatRound(EnergyField& field, const BeamSpot& spot, float px, float py, co
 	}
 }
 
+// Rotated Row spot: precomputed sparse taps per sub-pixel phase, Gaussian across the turned
+// scanline and linear/narrow along it.
+void splatRotated(EnergyField& field, const RotatedBeamSpot& spot, float px, float py, const float rgb[3], int rowLo, int rowHi) {
+	const int width = field.width();
+	const int height = field.height();
+	const float fx = std::floor(px);
+	const float fy = std::floor(py);
+	const int ix = static_cast<int>(fx);
+	const int iy = static_cast<int>(fy);
+	const int top = std::max(rowLo, 0);
+	const int bottom = std::min(rowHi, height);
+	if (iy + spot.maxDy() < top || iy + spot.minDy() >= bottom ||
+			ix + spot.maxDx() < 0 || ix + spot.minDx() >= width) {
+		return;
+	}
+	const int phaseX = std::clamp(static_cast<int>((px - fx) * RotatedBeamSpot::kPhases + 0.5f), 0, RotatedBeamSpot::kPhases);
+	const int phaseY = std::clamp(static_cast<int>((py - fy) * RotatedBeamSpot::kPhases + 0.5f), 0, RotatedBeamSpot::kPhases);
+	const RotatedBeamSpot::Tap* __restrict__ tap = spot.tapsBegin(phaseX, phaseY);
+	const RotatedBeamSpot::Tap* __restrict__ end = spot.tapsEnd(phaseX, phaseY);
+	const float r0 = rgb[0], r1 = rgb[1], r2 = rgb[2];
+	const ptrdiff_t rowStride = static_cast<ptrdiff_t>(width) * 3;
+	float* __restrict__ base = field.data();
+
+	if (iy + spot.minDy() >= top && iy + spot.maxDy() < bottom &&
+			ix + spot.minDx() >= 0 && ix + spot.maxDx() < width) {
+		float* __restrict__ origin = base + static_cast<ptrdiff_t>(iy) * rowStride + static_cast<ptrdiff_t>(ix) * 3;
+		for (; tap < end; ++tap) {
+			const float w = tap->w;
+			float* __restrict__ p = origin + static_cast<ptrdiff_t>(tap->dy) * rowStride + static_cast<ptrdiff_t>(tap->dx) * 3;
+			p[0] += w * r0;
+			p[1] += w * r1;
+			p[2] += w * r2;
+		}
+		return;
+	}
+	for (; tap < end; ++tap) {
+		const int row = iy + tap->dy;
+		const int col = ix + tap->dx;
+		if (row < top || row >= bottom || col < 0 || col >= width) {
+			continue;
+		}
+		const float w = tap->w;
+		float* __restrict__ p = base + static_cast<ptrdiff_t>(row) * rowStride + static_cast<ptrdiff_t>(col) * 3;
+		p[0] += w * r0;
+		p[1] += w * r1;
+		p[2] += w * r2;
+	}
+}
+
 // 1 - exp(-s) on [0, kMax], tabulated so the per-pixel tone map is a lookup.
 struct ToneLut {
 	static constexpr int kSteps = 4096;
@@ -225,6 +274,106 @@ BeamSpot::BeamSpot(float sigmaPx, Shape shape) : sigma_(std::max(0.f, sigmaPx)),
 		for (int j = 0; j < taps_; ++j) {
 			weights_[p][j] /= sum;
 		}
+	}
+}
+
+RotatedBeamSpot::RotatedBeamSpot(float sigmaPx, float cosAngle, float sinAngle) {
+	const float sigma = std::max(0.f, sigmaPx);
+	constexpr int kMaxRotRadius = 6;
+	const int radiusPerp = sigma > 0.f ? std::clamp(static_cast<int>(std::ceil(2.f * sigma)), 1, kMaxRotRadius) : 1;
+	const float rCut = static_cast<float>(radiusPerp) + 0.5f;
+	// At cardinal angles (0, 90, 180, 270 deg), a 1-px linear tent along the scanline matches
+	// Shape::Row identically and partitions unity on the pixel grid. At oblique angles (30, 45 deg),
+	// smoothly blend to a narrow Gaussian (sigma 0.55 px) along the scanline to suppress diagonal
+	// lattice beat while staying continuous through angle zero.
+	const float oblique = std::min(1.f, 2.f * std::abs(2.f * cosAngle * sinAngle));
+	constexpr float kParSigma = 0.55f;
+	constexpr float kInv2ParSigmaSq = 1.f / (2.f * kParSigma * kParSigma);
+	const float rPar = oblique > 0.f ? 1.5f : 1.f;
+	const int rx = static_cast<int>(std::ceil(rCut * std::abs(sinAngle) + rPar * std::abs(cosAngle))) + 1;
+	const int ry = static_cast<int>(std::ceil(rCut * std::abs(cosAngle) + rPar * std::abs(sinAngle))) + 1;
+	reach_ = std::max(rx, ry);
+
+	const float inv2SigmaSq = sigma > 0.f ? 1.f / (2.f * sigma * sigma) : 0.f;
+	taps_.reserve(static_cast<size_t>((kPhases + 1) * (kPhases + 1)) * static_cast<size_t>(2 * radiusPerp + 2) * 3u);
+	minDx_ = rx;
+	maxDx_ = -rx;
+	minDy_ = ry;
+	maxDy_ = -ry;
+
+	int phaseIdx = 0;
+	for (int py = 0; py <= kPhases; ++py) {
+		const float fy = static_cast<float>(py) / static_cast<float>(kPhases);
+		for (int px = 0; px <= kPhases; ++px) {
+			const float fx = static_cast<float>(px) / static_cast<float>(kPhases);
+			offset_[static_cast<size_t>(phaseIdx)] = static_cast<uint16_t>(taps_.size());
+			const size_t start = taps_.size();
+			float sum = 0.f;
+			for (int dy = -ry; dy <= ry; ++dy) {
+				const float ddy = static_cast<float>(dy) - fy;
+				for (int dx = -rx; dx <= rx; ++dx) {
+					const float ddx = static_cast<float>(dx) - fx;
+					// Unit vector along the turned scanline is (cos, -sin); across is (sin, cos).
+					const float dPar = ddx * cosAngle - ddy * sinAngle;
+					const float ap = std::abs(dPar);
+					if (ap >= rPar) {
+						continue;
+					}
+					const float dPerp = ddx * sinAngle + ddy * cosAngle;
+					const float aq = std::abs(dPerp);
+					if (aq > rCut) {
+						continue;
+					}
+					const float wTent = std::max(0.f, 1.f - ap);
+					const float wPar = oblique > 0.f
+						? (1.f - oblique) * wTent + oblique * std::exp(-(dPar * dPar) * kInv2ParSigmaSq)
+						: wTent;
+					const float wPerp = sigma > 0.f ? std::exp(-(dPerp * dPerp) * inv2SigmaSq) : std::max(0.f, 1.f - aq);
+					const float w = wPar * wPerp;
+					if (w > 1e-5f) {
+						taps_.push_back({static_cast<int8_t>(dx), static_cast<int8_t>(dy), w});
+						sum += w;
+						minDx_ = std::min(minDx_, dx);
+						maxDx_ = std::max(maxDx_, dx);
+						minDy_ = std::min(minDy_, dy);
+						maxDy_ = std::max(maxDy_, dy);
+					}
+				}
+			}
+			if (sum > 0.f) {
+				const float invSum = 1.f / sum;
+				for (size_t i = start; i < taps_.size(); ++i) {
+					taps_[i].w *= invSum;
+				}
+			}
+			++phaseIdx;
+		}
+	}
+	offset_[static_cast<size_t>(phaseIdx)] = static_cast<uint16_t>(taps_.size());
+	if (taps_.empty()) {
+		minDx_ = maxDx_ = minDy_ = maxDy_ = 0;
+	}
+}
+
+void depositPathRotated(EnergyField& field, const RotatedBeamSpot& spot, float x0, float y0, float x1, float y1, const float rgb[3], float energy, int rowLo, int rowHi) {
+	if (field.empty() || !(energy > 0.f) || !(rgb[0] > 0.f || rgb[1] > 0.f || rgb[2] > 0.f)) {
+		return;
+	}
+	const float dx = x1 - x0;
+	const float dy = y1 - y0;
+	const float lenSq = dx * dx + dy * dy;
+	if (lenSq <= kStepPx * kStepPx) {
+		const float weighted[3] = {rgb[0] * energy, rgb[1] * energy, rgb[2] * energy};
+		splatRotated(field, spot, x0 + dx * 0.5f, y0 + dy * 0.5f, weighted, rowLo, rowHi);
+		return;
+	}
+	const float length = std::sqrt(lenSq);
+	const int steps = std::clamp(static_cast<int>(std::ceil(length / kStepPx)), 1, kMaxSteps);
+	const float each = energy / static_cast<float>(steps);
+	const float weighted[3] = {rgb[0] * each, rgb[1] * each, rgb[2] * each};
+	for (int s = 0; s < steps; ++s) {
+		const float t = (static_cast<float>(s) + 0.5f) / static_cast<float>(steps);
+		splatRotated(field, spot, x0 + dx * t, y0 + dy * t, weighted, rowLo, rowHi);
 	}
 }
 

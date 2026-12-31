@@ -30,7 +30,7 @@ A candidate had to pass five tests:
    the Freeze Frame store pattern for state, the signal ring, or the beam
    layer. Shader rendering is a separate roadmap item and nothing here waits
    for it.
-5. It is not already covered. Ruled out for that reason: chroma key (Keyer),
+5. It is not already covered. Ruled out for that reason: luma key (Keyer),
    strobe and hold (Freeze Frame), Lissajous and scope traces (Scope Trace),
    audio-rate raster bends (Deflection Yoke), luma relief (Scan Processor, Line
    Field), posterize and solarize (Color Lab), level quantizing and mirroring
@@ -532,9 +532,8 @@ jacks for its 20 HP panel, and the Keyer's declares 13 for 10 HP. Between
 those two densities this panel is 20 to 36 HP wide, and 24 is a fair first
 guess. No panel has been drawn.
 
-Later, if wanted. A SUM mode with a level for each input, all four on screen
-at once in their colors, which is that plan outright. A BORDER in
-the key's flat color along the wipe's edge. A hue CV for each input.
+The proposed sum with a level for each input shipped as ALL. Other ideas were a BORDER in
+the key's flat color along the wipe's edge and a hue CV for each input.
 
 Size. M to L. It splits into two steps if wanted: the mixing and the color
 first, then the key.

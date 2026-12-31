@@ -6,7 +6,8 @@
 // A sweep runs for one scope window (see scopeWindowSeconds). While it runs, further triggers are
 // ignored (holdoff). When it ends the ramp snaps back to -5 V and waits for the next trigger; if
 // none arrives within one window it starts by itself, like a scope's AUTO mode, so there is
-// always a sweep to patch. The ramp runs in every display mode, XY and Polar included.
+// always a sweep to patch. In the unpatched demo, freeRun starts the next sweep without a wait.
+// The ramp runs in every display mode, XY and Polar included.
 //
 // Counting is done in whole samples. The window is a whole number of samples N when the caller's
 // dt is exact, but dt is a float, so every comparison allows half a sample of slack. Without it,
@@ -22,7 +23,7 @@ struct ScopeSweep {
 	// -5 V; the ramp then rises by 10 V / N per sample and the sample after the last step is the
 	// end: ramp back at -5 V, running false). A trigger on the end sample starts the next sweep
 	// on that same sample. A window that is not positive (or not a number) stops the sweep.
-	bool process(double dt, double windowSeconds, bool triggerEdge) {
+	bool process(double dt, double windowSeconds, bool triggerEdge, bool freeRun = false) {
 		if (!(windowSeconds > 0.0) || !(dt > 0.0)) {
 			stop();
 			return false;
@@ -41,14 +42,14 @@ struct ScopeSweep {
 			running = false;
 			phase = 0.0;
 			idle = 0.0;
-			if (triggerEdge) {
+			if (triggerEdge || freeRun) {
 				begin();
 				return true;
 			}
 			return false;
 		}
 		idle += dt;
-		if (triggerEdge || idle >= windowSeconds - 0.5 * dt) {
+		if (freeRun || triggerEdge || idle >= windowSeconds - 0.5 * dt) {
 			begin();
 			return true;
 		}

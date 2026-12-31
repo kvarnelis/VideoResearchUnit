@@ -60,7 +60,7 @@ def scan_landscape():
     sp = p.add(VRU, "ScanProcessor", 1, {0: 0.3, 4: 1.0, 5: 2, 6: 0.4, 8: 0, 9: 0.3, 10: 0.15, 11: 0.08})
     ro = p.add(VRU, "Rotator", 1, {0: 0.0, 1: 0.01, 7: 2})
     fb = p.add(VRU, "Feedback", 1, {0: 0.0, 1: 0.01, 4: 0.03, 5: 0.2, 8: 2, 9: 0})
-    lf = p.add(VRU, "LineField", 1, {0: 0.5, 5: 60, 6: 0.8, 7: 1.0})
+    lf = p.add(VRU, "LineField", 1, {0: 0.5, 5: (60 - 8) / 56, 6: 0.8, 7: 1.0})
     m3 = p.add(VRU, "BusMixer", 1, {0: 0.3, 1: 1})
     co = p.add(VRU, "Colorizer", 1, {0: 0.6, 1: 0.5, 2: 0.08, 3: 0.14, 4: 1, 5: 1, 6: 1, 7: 1, 8: 0.9, 9: 0})
     cl = p.add(VRU, "ColorLab", 1, {1: 1.0, 3: 1.5})
@@ -151,7 +151,7 @@ def keyed_colour():
             "coloured bars from a Video Oscillator; and a polygon ring from Shapes that acts as the matte. The Video Mixer cuts the polygon out of the rings and shows the bars through it; "
             "the Keyer then keys the result again, its threshold pushed around pixel by pixel by the bars. A Vector Oscillator drawn on the Scope Trace adds a glowing line layer "
             "that is screened over the top, and a light Feedback leaves an echo.\n"
-            "Octoscillator drifts the matte and the vector figure; Dual LFO Chaos shifts the key hue. The Video Probe measures the picture and steers the Keyer threshold through an attenuator.\n"
+            "Octoscillator drifts the matte and the vector figure. The Video Probe measures the picture and steers the Keyer threshold through an attenuator.\n"
             "Play: Video Mixer THRESH, Keyer THRESH, Colorizer BANDS.")
     chain(p, [ra, ws, c1, vm, ky, bm, fb, c2, fo, dp])
     p.cable(vo, 0, cl, 0); p.cable(cl, 0, vm, 5); p.cable(sh, 0, vm, 6)
@@ -175,8 +175,8 @@ def direct_video_ii():
     ra = p.add(VRU, "Ramps", 0, {0: 2, 1: 0.6, 4: 3, 5: 0.3, 8: 3})
     sh = p.add(VRU, "Shapes", 0, {0: 4, 1: 0.1, 3: 0.4, 8: 1, 9: 6, 10: 0.55, 13: 1})
     vm = p.add(VRU, "VideoMixer", 0, {0: 0.0, 1: 0.33, 2: 0.66, 3: 0.1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1.0, 25: 1.0, 26: 1.0, 27: 1.0, 28: 0.5, 29: 1})
-    ff = p.add(VRU, "FreezeFrame", 1, {1: 0.5, 2: 0.3})
-    bm = p.add(VRU, "BusMixer", 1, {0: 0.5, 1: 5})
+    ff = p.add(VRU, "FreezeFrame", 1, {0: 1.0, 1: 0.5, 2: 0.3})
+    bm = p.add(VRU, "BusMixer", 1, {0: 1.0, 1: 4})
     ws = p.add(VRU, "WaveShaper", 1, {0: 1.0, 3: 0.2, 4: 0.4, 7: 0.7})
     ky = p.add(VRU, "Keyer", 1, {0: 0.4, 1: 0.3, 3: 2, 6: 0.5})
     ro = p.add(VRU, "Rotator", 1, {0: 0.0, 1: 0.01, 7: 3, 8: 2})

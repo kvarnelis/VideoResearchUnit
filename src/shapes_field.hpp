@@ -5,11 +5,9 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <memory>
-#include <thread>
 #include <vector>
 
 // Shapes (VRU-21) picture maths. Pure float maths on ShapesParams, no Rack types, shared by renderShapes()
@@ -146,6 +144,9 @@ inline Poly makePoly(int m, float apothem, float point, float round) {
 	}
 	const float keep = 1.f - round;
 	p.r = round * c;
+	if (p.r == 0.f) {
+		return p;
+	}
 	p.cx = keep * vox;
 	p.cy = keep * voy;
 	p.outer = keep * corner + p.r;
@@ -155,7 +156,9 @@ inline Poly makePoly(int m, float apothem, float point, float round) {
 	const float tx = p.cx + p.r * nx;
 	const float ty = p.cy + p.r * ny;
 	const float run2 = (tx - rho) * (tx - rho) + ty * ty;
-	if (ty > 0.f && run2 > 1e-12f) {
+	// Scale the tolerance with the original edge for small shapes so that a tiny shape keeps its straight run.
+	const float minRun2 = 1e-12f * std::min(1.f, len * len);
+	if (ty > 0.f && run2 > minRun2) {
 		p.ex = tx - rho;
 		p.ey = ty;
 		p.invLen2 = 1.f / run2;
@@ -344,30 +347,32 @@ inline Polyline makePolyline(const Poly& p, float sx, float sy, float tol) {
 		}
 	}
 
-	// Drop points that lie on the straight line between their neighbours, such as the middle of a plain side.
+	// Drop isolated points that lie on the straight line between their neighbours, such as the middle of a
+	// plain side. Keep adjacent candidates: they can belong to a small rounded corner and dropping them
+	// together would join the straight runs across the corner.
 	const int total = static_cast<int>(vx.size());
 	std::vector<float> kx;
 	std::vector<float> ky;
 	kx.reserve(vx.size());
 	ky.reserve(vy.size());
-	for (int i = 0; i < total; ++i) {
-		const size_t a = static_cast<size_t>((i + total - 1) % total);
-		const size_t b = static_cast<size_t>(i);
-		const size_t c = static_cast<size_t>((i + 1) % total);
+	auto canDrop = [&](size_t a, size_t b, size_t c) {
 		const float cx = vx[c] - vx[a];
 		const float cy = vy[c] - vy[a];
 		const float bx = vx[b] - vx[a];
 		const float by = vy[b] - vy[a];
 		const float len2 = cx * cx + cy * cy;
-		bool drop = false;
-		if (len2 > 1e-12f) {
-			const float cross = cx * by - cy * bx;
-			const float along = cx * bx + cy * by;
-			drop = cross * cross <= 1e-10f * len2 && along >= 0.f && along <= len2;
-		}
-		if (!drop) {
-			kx.push_back(vx[b]);
-			ky.push_back(vy[b]);
+		const float cross = cx * by - cy * bx;
+		const float along = cx * bx + cy * by;
+		return len2 > 1e-12f && cross * cross <= 1e-10f * len2 && along >= 0.f && along <= len2;
+	};
+	std::vector<unsigned char> drop(vx.size());
+	for (int i = 0; i < total; ++i) {
+		drop[i] = canDrop((i + total - 1) % total, i, (i + 1) % total);
+	}
+	for (int i = 0; i < total; ++i) {
+		if (!drop[i] || drop[(i + total - 1) % total] || drop[(i + 1) % total]) {
+			kx.push_back(vx[i]);
+			ky.push_back(vy[i]);
 		}
 	}
 
@@ -900,7 +905,7 @@ inline float cutOffWobble(const Scene& S) {
 
 // Cuts the home cell into the table described at FieldTable. Squares are settled level by level from the coarsest.
 // Each level first picks the squares it can afford, then measures all the field values they need at once (shared
-// out over several threads when that is worth the start-up, which gives the same numbers whatever the thread
+// out on the render pool when there is enough work, which gives the same numbers whatever the thread
 // count), then decides each square in order. Once `budget` field evaluations are spent, every square still
 // undecided is left "exact". `evalNs` is a rough cost of one evaluation.
 inline std::shared_ptr<const FieldTable> buildFieldTable(const Scene& S, int budget, float evalNs) {
@@ -947,32 +952,16 @@ inline std::shared_ptr<const FieldTable> buildFieldTable(const Scene& S, int bud
 				node[static_cast<size_t>(idx)] = fieldFolded(S, nodeX(idx % W), nodeY(idx / W));
 			}
 		};
-		// Starting a thread takes tens of microseconds, so only a level with that much work to spare gets help.
-		const int threads = std::min(cores, static_cast<int>(static_cast<float>(n) * evalNs / 60000.f));
-		if (threads < 2) {
+		// Small levels finish faster without waking the pool.
+		if (cores < 2 || static_cast<float>(n) * evalNs < 120000.f) {
 			run(0, n);
 			return;
 		}
 		constexpr int kChunk = 8;
-		std::atomic<int> nextChunk{0};
-		auto worker = [&]() {
-			for (;;) {
-				const int a = nextChunk.fetch_add(kChunk);
-				if (a >= n) {
-					return;
-				}
-				run(a, std::min(n, a + kChunk));
-			}
-		};
-		std::vector<std::thread> pool;
-		pool.reserve(static_cast<size_t>(threads - 1));
-		for (int t = 1; t < threads; ++t) {
-			pool.emplace_back(worker);
-		}
-		worker();
-		for (std::thread& th : pool) {
-			th.join();
-		}
+		render_pool::parallelChunks((n + kChunk - 1) / kChunk, [&](int chunk) {
+			const int start = chunk * kChunk;
+			run(start, std::min(n, start + kChunk));
+		});
 	};
 	struct Square {
 		int i;

@@ -115,6 +115,32 @@ void testOverlappingSessions() {
 	}
 }
 
+void testRateChangeAndClock() {
+	AudioCaptureInput input;
+	Output output;
+	SessionOptions options;
+	options.makeSink = [&] { return std::make_unique<TestSink>(output); };
+	options.choosePath = [](std::string& p, std::string&) { p = "in-memory"; return true; };
+	options.audio = input.start(rate);
+	options.audioSampleRate = rate;
+	unsigned char picture[16] = {};
+	Session session(options, picture, 2, 2);
+	check(session.elapsedSeconds() == 0.0, "audio clock begins at zero while the encoder opens");
+	for (int i = 0; i < rate / 10; ++i) {
+		input.push(rate, .25f, -.25f);
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(30));
+	check(session.elapsedSeconds() == .1, "audio clock stops advancing when Rack pauses");
+	input.push(192000.f, .5f, -.5f);
+	input.push(rate, .75f, -.75f);
+	check(session.elapsedSeconds() == .1, "neither rate change nor later samples advance this take");
+	output.allowOpen.set_value();
+	check(session.waitUntilDone(5000) && session.state() == SessionState::Finished, "brief rate change ends the take");
+	check(session.stats().stoppedForRateChange, "rate change is reported even after the old rate returns");
+	check(output.audio.size() == rate / 5 && output.audio[output.audio.size() - 2] == .25f,
+		"the encoder receives only the original audio, including its tail");
+}
+
 void testProducerLifetime() {
 	AudioCaptureInput input;
 	std::atomic<bool> done{false};
@@ -144,5 +170,6 @@ void testProducerLifetime() {
 int main() {
 	testOverlappingSessions();
 	testProducerLifetime();
+	testRateChangeAndClock();
 	std::puts("display_recording_handoff_test: passed");
 }

@@ -4,7 +4,7 @@
 // each module's saved params and data with Module::fromJson, connects the patch's cables and runs every
 // process() at 48 kHz for the requested time. Each Display's selected input is then drawn with the same
 // RenderService the Display uses, and written as PNG frames. Modules from other plugins cannot run, so a
-// few stand-ins are provided (Fundamental LFO, VCO, Noise, VCA, 8vert) and everything else outputs 0 V.
+// few stand-ins are provided (Fundamental LFO, VCO, Noise, VCA, 8vert, Merge) and everything else outputs 0 V.
 // Every stand-in and every unsupported module is listed in the report.
 //
 // Not part of the plugin dylib. Build with `make build/vru-render-patch` (macOS, needs the Rack SDK).
@@ -17,6 +17,7 @@
 #include "video_graph_renderer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -141,6 +142,8 @@ struct Node {
 	// Stand-ins and Displays keep their own port values.
 	std::vector<float> in, out;
 	std::vector<char> inConnected;
+	std::array<float, 16> mergeOutput {};
+	int mergeChannels = 0;
 	std::function<void(Node&)> step;  // stand-in per-sample behaviour
 	std::string status;               // report line
 	bool isDisplay = false;
@@ -319,6 +322,10 @@ std::vector<RealModel> realModels() {
 		{"OneVoltCvOut", modelOneVoltCvOut}, {"Rotator", modelRotator}, {"Focus", modelFocus}, {"FrameDelay", modelFrameDelay}, {"ScanSync", modelScanSync}, {"Shapes", modelShapes},
 		{"VideoMixer", modelVideoMixer}, {"Octoscillator", modelOctoscillator}, {"VectorOsc", modelVectorOsc},
 		{"VideoProbe", modelVideoProbe}, {"Raster", modelRaster},
+		{"CoordinateProcessor", modelCoordinateProcessor}, {"ColorComponents", modelColorComponents},
+		{"VideoArithmetic", modelVideoArithmetic}, {"MatrixMixer", modelMatrixMixer},
+		{"ChromaKeyer", modelChromaKeyer}, {"BandSeparator", modelBandSeparator},
+		{"VideoLogic", modelVideoLogic}, {"WaveformSampler", modelWaveformSampler}, {"VideoFilter", modelVideoFilter}, {"TextureGenerator", modelTextureGenerator}, {"VideoRouter", modelVideoRouter}, {"Camera", modelCamera},
 	};
 }
 
@@ -350,12 +357,15 @@ struct Timing {
 	int calls = 0;
 	double total = 0.0;
 	double peak = 0.0;
+	size_t signalBytes = 0;
 };
 using ProfileKey = std::tuple<int, int, int, VideoBusNodeType>;
 std::map<ProfileKey, Timing> timings;
 
-void measureNode(int bus, VideoBusNodeType type, int width, int height, double ms) {
+void measureNode(int bus, VideoBusNodeType type, int width, int height, double ms, size_t signalBytes) {
 	Timing& t = timings[{width, height, bus, type}];
+	t.signalBytes = std::max(t.signalBytes, signalBytes);
+	if (ms < 0.0) return;
 	++t.calls;
 	t.total += ms;
 	t.peak = std::max(t.peak, ms);
@@ -365,7 +375,9 @@ const char* nodeName(VideoBusNodeType type) {
 	static constexpr const char* names[] = {
 		"Empty", "VideoOsc", "DeflectionYoke", "LineField", "ExternalFrame", "ScopeTrace",
 		"ColorLab", "Keyer", "BusMixer", "WaveShaper", "FreezeFrame", "ScanProcessor", "Colorizer",
-		"Ramps", "Feedback", "Rotator", "Shapes", "VideoMixer", "Focus", "FrameDelay", "Raster"
+		"Ramps", "Feedback", "Rotator", "Shapes", "VideoMixer", "Focus", "FrameDelay", "Raster",
+		"LayeredColorizer", "OutputTap", "CoordinateProcessor", "VideoArithmetic",
+		"ColorComponents", "MatrixMixer", "ChromaKeyer", "BandSeparator", "TextureGenerator", "VideoRouter", "VideoFilter", "VideoLogic", "WaveformSampler"
 	};
 	const size_t i = static_cast<size_t>(type);
 	return i < std::size(names) ? names[i] : "Unknown";
@@ -593,9 +605,16 @@ int main(int argc, char** argv) {
 			const bool uni = n->param(0) > 0.0, inv = n->param(1) > 0.0;
 			const double f = std::pow(2.0, n->param(2));
 			const double pw = std::min(0.99, std::max(0.01, n->param(4)));
-			auto phase = std::make_shared<double>(0.0);
-			n->step = [uni, inv, f, pw, phase](Node& self) {
-				const double p = *phase;
+			n->step = [uni, inv, f, pw, phase = 0.0, resetHigh = false](Node& self) mutable {
+				const float reset = self.inV(2);
+				if (!resetHigh && reset >= 1.f) {
+					phase = 0.0;
+					resetHigh = true;
+				}
+				else if (reset <= 0.1f) {
+					resetHigh = false;
+				}
+				const double p = phase;
 				double sine = std::sin(2.0 * kPi * p);
 				double tri = p < 0.5 ? 4.0 * p - 1.0 : 3.0 - 4.0 * p;
 				double saw = 2.0 * p - 1.0;
@@ -605,10 +624,10 @@ int main(int argc, char** argv) {
 					double o = 5.0 * v[k] * (inv ? -1.0 : 1.0);
 					self.out[k] = static_cast<float>(uni ? o + 5.0 : o);
 				}
-				*phase = std::fmod(p + f / kSampleRate, 1.0);
+				phase = std::fmod(p + f / kSampleRate, 1.0);
 			};
 			n->status = name + ": stand-in, sine/triangle/saw/square at " + hz(f) + (uni ? ", 0 to 10 V" : ", +-5 V") + (inv ? ", inverted" : "") +
-				", saved FREQ read; CV inputs ignored, starts at phase 0";
+				", saved FREQ read; RESET input followed, other CV inputs ignored, starts at phase 0";
 		}
 		else if (n->plugin == "Fundamental" && n->model == "VCO") {
 			n->defaults = {{2, 0}, {3, 0}, {5, 0.5}};
@@ -677,6 +696,20 @@ int main(int argc, char** argv) {
 			};
 			n->status = name + ": stand-in, each input (normalled down from 10 V) times its saved knob";
 		}
+		else if (n->plugin == "Fundamental" && n->model == "Merge") {
+			const json_t* setting = json_object_get(json_object_get(mj, "data"), "channels");
+			const int forcedChannels = json_is_integer(setting) ? static_cast<int>(std::clamp<json_int_t>(json_integer_value(setting), -1, 16)) : -1;
+			n->step = [forcedChannels](Node& self) {
+				int channels = 0;
+				for (int c = 0; c < 16; ++c) {
+					const bool connected = self.inUsed(c);
+					self.mergeOutput[c] = connected ? self.inV(c) : 0.f;
+					if (connected) channels = c + 1;
+				}
+				self.mergeChannels = forcedChannels >= 0 ? forcedChannels : channels;
+			};
+			n->status = name + ": stand-in, merges 16 mono inputs into one poly cable";
+		}
 		else if (n->plugin == "Core") {
 			n->status = name + ": Rack's own module, ignored (no signal offline)";
 		}
@@ -728,7 +761,7 @@ int main(int argc, char** argv) {
 			std::string ign;
 			for (const PatchCable& c : cables) {
 				if (c.inMod == n.id) {
-					const bool read = (n.model == "VCO" && c.inId == 0) || (n.model == "VCA") || (n.model == "8vert");
+					const bool read = (n.model == "VCO" && c.inId == 0) || (n.model == "VCA") || (n.model == "8vert") || (n.model == "Merge" && c.inId < 16);
 					if (!read) {
 						ign += (ign.empty() ? "" : ", ") + std::to_string(c.inId);
 					}
@@ -811,9 +844,19 @@ int main(int argc, char** argv) {
 		for (const PatchCable& c : cables) {
 			Node* on = byId[c.outMod];
 			Node* in = byId[c.inMod];
-			const float v = outVoltage(*on, c.outId);
+			const bool merged = on->plugin == "Fundamental" && on->model == "Merge" && c.outId == 0;
+			const float v = merged ? (on->mergeChannels > 0 ? on->mergeOutput[0] : 0.f) : outVoltage(*on, c.outId);
 			if (in->module) {
-				in->module->inputs[c.inId].setVoltage(v);
+				auto& input = in->module->inputs[c.inId];
+				const int channels = merged ? on->mergeChannels : on->module ? on->module->outputs[c.outId].getChannels() : 1;
+				input.setChannels(channels);
+				if (merged) {
+					for (int i = 0; i < channels; ++i) input.setVoltage(on->mergeOutput[i], i);
+				}
+				else if (on->module) {
+					for (int i = 0; i < channels; ++i) input.setVoltage(on->module->outputs[c.outId].getVoltage(i), i);
+				}
+				else input.setVoltage(v);
 			}
 			else {
 				in->in[c.inId] = v;
@@ -919,7 +962,8 @@ int main(int argc, char** argv) {
 			char line[192];
 			std::snprintf(line, sizeof line, "NODE %dx%d bus %d %s n=%d mean %.3f max %.3f ms",
 				w, h, bus, nodeName(type), t.calls, t.total / t.calls, t.peak);
-			lines.push_back(line);
+			lines.emplace_back(line);
+			if (t.signalBytes) lines.back() += ", signal buffer bytes " + std::to_string(t.signalBytes);
 		}
 	}
 	std::string text;

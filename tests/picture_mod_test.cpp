@@ -5,7 +5,8 @@
 // Keyer and Color Lab (MOD IN).
 //
 // The first section pins what the four modules draw with nothing patched, taken on the code as it was before
-// the modulation inputs existed. Those pictures must never change. Run with VRU_PRINT_GOLDEN=1 to print hashes.
+// the modulation inputs existed, except the plain oscillator whose phase now renders in double precision.
+// Run with VRU_PRINT_GOLDEN=1 to print hashes.
 // Needs no Rack SDK.
 
 #include "video_bus.hpp"
@@ -156,7 +157,7 @@ void testGoldens() {
 		videoBusPublish(kOsc, barsParams(false));
 		run("oscillator bars on rows", kOsc, 7881913668908791247ull, 17978759130444669420ull);
 		videoBusPublish(kOsc, plainOscParams());
-		run("oscillator plain pattern", kOsc, 5230586983350614617ull, 4511800935023455799ull);
+		run("oscillator plain pattern", kOsc, 12012388259549282942ull, 12139978213912395379ull);
 
 		videoBusPublishRamps(kRamp, rampParams());
 		run("ramps", kRamp, 9232605243366979170ull, 9232605243366979170ull);
@@ -671,6 +672,70 @@ void testDepth() {
 }
 
 // ---- Section 5: Ramps, Keyer, Color Lab: the measured offset ----
+void testRampsWaveMixAndAxes() {
+	std::printf("ramps: wave morph, mix levels, radial symmetry and angular seam\n");
+	constexpr int w = 128, h = 96;
+	RampsParams p;
+	VideoFrame frame;
+	RampsGeometry geometry;
+	auto sample = [&](int x, int y) { return frame.f[(static_cast<size_t>(y) * w + x) * 4u] / 255.f; };
+	auto render = [&]() { renderRamps(frame, w, h, p, true, nullptr, &geometry); };
+
+	const float shapes[] = {0.375f, 0.75f, 0.8535534f, 1.f};
+	for (int i = 0; i <= 6; ++i) {
+		p.waveA = i / 6.f;
+		render();
+		const float expected = (shapes[i / 2] + shapes[(i + 1) / 2]) * 0.5f;
+		check(std::abs(sample(48, 0) - expected) < 1e-5f, "WAVE reaches all four shapes and blends their midpoints");
+	}
+
+	p.waveA = 0.f;
+	p.phaseA = 0.125f;
+	p.phaseB = 0.625f;
+	const float mixes[] = {0.125f, 0.375f, 0.25f, 0.078125f};
+	for (int i = 0; i < 4; ++i) {
+		p.mix = i;
+		render();
+		check(std::abs(sample(0, 0) - mixes[i]) < 1e-5f, "MIX yields A, average, centered difference and product");
+	}
+
+	p = RampsParams {};
+	p.axisA = 2;
+	render();
+	check(std::abs(sample(79, 48) - sample(64, 63)) < 1e-5f, "radial brightness is equal at equal pixel distances on a 4:3 picture");
+
+	p.axisA = 3;
+	p.waveA = 2.f / 3.f;
+	render();
+	check(std::abs(sample(127, 47) - sample(127, 48)) < 0.001f, "angular sine joins across a whole cycle");
+	p.freqA = 1.25f;
+	render();
+	check(std::abs(sample(127, 47) - sample(127, 48)) > 0.45f, "fractional angular frequency creates a seam at the angle wrap");
+}
+
+void testRampsWholeCycleModulation() {
+	std::printf("ramps: whole-cycle modulation and layer B\n");
+	constexpr int w = 4, h = 1;
+	RampsParams p;
+	p.phaseA = 0.125f;
+	p.phaseB = 0.25f;
+	p.mix = 1;
+	const float modLuma[w] = {0.f, 0.5f, 1.f, 0.625f};
+	VideoFrame dry, wet;
+	renderRamps(dry, w, h, p, true);
+	for (float amount : {-1.f, 1.f}) {
+		p.modAmount = amount;
+		renderRamps(wet, w, h, p, true, modLuma);
+		for (int x = 0; x < 3; ++x) {
+			check(std::abs(wet.f[x * 4] - dry.f[x * 4]) < 1e-4f, "black, mid grey and white return to the dry phase at full amount");
+		}
+		// At x = 3 A starts at 0.875 and shifts by ±0.25; B stays at 0.25.
+		const float shiftedA = amount > 0.f ? 0.125f : 0.625f;
+		const float expected = (shiftedA + 0.25f) * 0.5f;
+		check(std::abs(wet.f[3 * 4] / 255.f - expected) < 1e-5f, "intermediate brightness shifts A while leaving B in place");
+	}
+}
+
 void testRampsModOffset() {
 	std::printf("ramps: MOD IN offsets layer A's phase by amount x 2 x (luma - 0.5) cycles\n");
 	clearBuses();
@@ -905,6 +970,8 @@ int main() {
 	testLoops();
 	testSharedTap();
 	testDepth();
+	testRampsWaveMixAndAxes();
+	testRampsWholeCycleModulation();
 	testRampsModOffset();
 	testKeyerModOffset();
 	testColorLabModOffset();
